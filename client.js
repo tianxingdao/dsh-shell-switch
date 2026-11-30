@@ -572,6 +572,17 @@ window.__ModuleLoader__.load({
       const [adv, setAdv] = React.useState({ label: '', hidden: false, args: '', env: '', pathPrepend: '' });
       const [advMsg, setAdvMsg] = React.useState(null);
       const advApplied = React.useRef(null);
+      // Which shell the message in the form belongs to: the confirmation is
+      // dropped when the dropdown moves to another entry, not when the form is
+      // refilled from the reply to a save.
+      const advMessageShell = React.useRef(null);
+      // The entry the dropdown currently shows. It is computed *here*, above the
+      // `state === null` early return below, because the effect that refills
+      // the advanced form closes over it: a `const` declared past that return
+      // would still be uninitialized when the effect first runs, which blanks
+      // the whole page with a ReferenceError.
+      const currentValue = optionValue(state?.selected ?? {});
+      const activeValue = draft === '' ? currentValue : draft;
 
       /** Install or remove the embedded Niubash, then refresh the shell list. */
       const embeddedAction = async (action) => {
@@ -729,7 +740,9 @@ window.__ModuleLoader__.load({
       // pending value guards against a background re-read wiping edits in
       // progress: only a *change of shell* refills the form.
       React.useEffect(() => {
-        if (advApplied.current === activeValue) return;
+        const shellChanged = advMessageShell.current !== activeValue;
+        if (!shellChanged && advApplied.current === activeValue) return;
+        advMessageShell.current = activeValue;
         advApplied.current = activeValue;
         const shell = Array.isArray(state?.shells)
           ? state.shells.find((entry) => optionValue(entry) === activeValue)
@@ -742,7 +755,7 @@ window.__ModuleLoader__.load({
           env: envLines(stored.env),
           pathPrepend: Array.isArray(stored.pathPrepend) ? stored.pathPrepend.join('\n') : '',
         });
-        setAdvMsg(null);
+        if (shellChanged) setAdvMsg(null);
       }, [activeValue, state]);
 
       /** Store (or clear) the advanced settings of the shown entry. */
@@ -897,8 +910,6 @@ window.__ModuleLoader__.load({
       }
 
       const all = Array.isArray(state.shells) ? state.shells : [];
-      const currentValue = optionValue(state.selected ?? {});
-      const activeValue = draft === '' ? currentValue : draft;
       // An entry hidden through its advanced settings stays out of the picker
       // unless it is the one currently chosen — hiding the active shell would
       // look like an empty selector.

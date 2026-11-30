@@ -126,7 +126,9 @@ export function buildBackgroundTools(deps) {
         ok: true,
         jobId: publicJob.id,
         status: publicJob.status,
-        pid: publicJob.pid,
+        // Tool results are validated as lossless JSON: an absent key, never
+        // `pid: undefined` (a promoted job has no pid of its own).
+        ...Number.isInteger(publicJob.pid) ? { pid: publicJob.pid } : {},
         cwd: publicJob.cwd,
         shellLabel: publicJob.shellLabel,
         logPath: publicJob.logPath,
@@ -253,7 +255,7 @@ export function buildBackgroundTools(deps) {
         jobId: job.id,
         label: job.label,
         status: job.status,
-        pid: job.pid,
+        ...Number.isInteger(job.pid) ? { pid: job.pid } : {},
         sessionId: job.sessionId,
         startedAt: job.startedAt,
         // A job a foreground `bash` call handed over at its timeout; listing it

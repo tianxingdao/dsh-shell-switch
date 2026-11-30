@@ -203,6 +203,25 @@ test('kill() stops a promoted job through its own handle', async () => {
   sessions.dispose();
 });
 
+test('the public view of a promoted job is JSON-clean (no undefined pid)', () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const fake = fakeExecution();
+  const job = sessions.adopt({ process: fake.handle, command: 'npm run build', cwd: tempHome });
+  try {
+    // An adopted process has no pid of this manager's own; the key has to be
+    // absent rather than `undefined`, or a JSON tool result is rejected.
+    assert.equal('pid' in job, false, 'no pid key at all');
+    for (const [key, value] of Object.entries(job)) {
+      assert.notEqual(value, undefined, `${key} must be JSON-representable`);
+    }
+    // It also survives a round trip, which is what the tool layer does.
+    assert.deepEqual(JSON.parse(JSON.stringify(job)), job);
+  } finally {
+    fake.exit(0);
+    sessions.dispose();
+  }
+});
+
 test('a promoted job cannot outlive a host restart', () => {
   const dir = path.join(tempHome, 'shell-switch-jobs');
   fs.mkdirSync(dir, { recursive: true });
@@ -220,4 +239,45 @@ test('a promoted job cannot outlive a host restart', () => {
   // A detached job keeps the old reconciliation (dead pid → exited here).
   assert.equal(sessions.get('bgdetached')?.status, 'exited');
   sessions.dispose();
+});
+
+test('bg_list output is lossless JSON for a promoted job', async () => {
+  // The tool layer validates a result as JSON, and `undefined` is not a JSON
+  // value: a promoted job (no pid of its own) used to fail the whole call with
+  // "value is not lossless JSON". The payload builder, not the manager, was
+  // where the undefined came back in.
+  const { buildBackgroundTools } = await import('../background-tools.js');
+  const dir = path.join(tempHome, 'shell-switch-jobs');
+  fs.mkdirSync(dir, { recursive: true });
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const fake = fakeExecution();
+  const job = sessions.adopt({
+    process: fake.handle,
+    command: 'npm run build',
+    cwd: tempHome,
+    sessionId: 'agent-1',
+    startedAt: Date.now(),
+  });
+  assert.equal('pid' in job, false, 'a promoted job has no pid');
+  try {
+    const tools = buildBackgroundTools({
+      sessions,
+      resolve: async () => ({ argv: ['bash', '-c', 'true'], cwd: tempHome, shellLabel: 'test bash' }),
+      defineTool: (definition) => definition,
+      ToolArgsError: class extends Error {},
+    });
+    const list = tools.find((tool) => tool.name === 'bg_list');
+    const value = await list.execute({ this_conversation: true }, { agent: { id: 'agent-1' } });
+    for (const entry of value.jobs) {
+      for (const [key, field] of Object.entries(entry)) {
+        assert.notEqual(field, undefined, `${key} must be a JSON value`);
+      }
+    }
+    assert.deepEqual(JSON.parse(JSON.stringify(value)), value, 'the result round-trips');
+    assert.equal(value.jobs.some((entry) => entry.jobId === job.id), true, 'the promoted job is listed');
+    assert.equal(value.jobs.find((entry) => entry.jobId === job.id)?.promoted, true, 'and marked as promoted');
+  } finally {
+    fake.exit(0);
+    sessions.dispose();
+  }
 });

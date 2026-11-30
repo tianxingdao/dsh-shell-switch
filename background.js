@@ -605,7 +605,9 @@ export class BackgroundSessions {
     const record = {
       id,
       kind: 'bg',
-      label: String(input.label ?? input.command ?? '').slice(0, 200) || id,
+      // A job label is one line: a promoted command can be multi-line, and the
+      // panel (and a model reading bg_list) should not get a paragraph.
+      label: String(input.label ?? input.command ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) || id,
       command: input.command,
       shellLabel: input.shellLabel ?? '',
       cwd: input.cwd,
@@ -727,14 +729,16 @@ export class BackgroundSessions {
       // public view already means "survived a restart", so the two are kept
       // apart on purpose.
       promoted: true,
-      label: String(input.label ?? input.command ?? '').slice(0, 200) || id,
+      // A job label is one line: a promoted command can be multi-line, and the
+      // panel (and a model reading bg_list) should not get a paragraph.
+      label: String(input.label ?? input.command ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) || id,
       command: input.command,
       shellLabel: input.shellLabel ?? '',
       cwd: input.cwd,
       sessionId: input.sessionId ?? '',
       sessionCwd: input.sessionCwd ?? input.cwd,
       argv: [],
-      pid: Number.isInteger(input.pid) ? input.pid : undefined,
+      ...Number.isInteger(input.pid) ? { pid: input.pid } : {},
       logPath,
       startedAt: Number.isFinite(input.startedAt) ? input.startedAt : Date.now(),
       endedAt: undefined,
@@ -879,7 +883,7 @@ export class BackgroundSessions {
     const durationMs = record.endedAt === undefined
       ? Math.max(0, Date.now() - (record.startedAt ?? Date.now()))
       : Math.max(0, record.endedAt - (record.startedAt ?? record.endedAt));
-    return {
+    const view = {
       id: record.id,
       kind: record.kind,
       label: record.label,
@@ -888,7 +892,11 @@ export class BackgroundSessions {
       cwd: record.cwd,
       sessionId: record.sessionId,
       sessionCwd: record.sessionCwd,
-      pid: record.pid,
+      // A promoted job has no pid of its own (the process belongs to the
+      // managed subprocess service). The key is omitted rather than set to
+      // `undefined`, because these snapshots travel through tool results that
+      // must be lossless JSON.
+      ...Number.isInteger(record.pid) ? { pid: record.pid } : {},
       status,
       adopted,
       /** True when this job was a foreground call adopted at its timeout. */
@@ -905,6 +913,12 @@ export class BackgroundSessions {
       logPath: record.logPath,
       error: record.error ?? null,
     };
+    // A promoted job rides on a process the manager did not spawn, so it may
+    // have no pid at all. An `undefined` field cannot survive a JSON tool
+    // result (the list tool would be rejected as lossless-JSON breakage), so the
+    // key is dropped instead of carried as undefined.
+    if (!Number.isFinite(view.pid)) delete view.pid;
+    return view;
   }
 
   /** One job's public snapshot, or undefined. */

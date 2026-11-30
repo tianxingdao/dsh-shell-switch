@@ -1663,7 +1663,8 @@ function expiredHandle(timeoutMs) {
  */
 function promotedResult(jobId, timeoutMs, out, err) {
   const notice = `[still running after ${timeoutMs}ms; moved to background job ${jobId}]\n`
-    + `[read it with bg_output ${jobId} · stop it with bg_kill ${jobId}]`;
+    + `[read it with bg_output ${jobId} · stop it with bg_kill ${jobId}]\n`
+    + '[the output above was returned here; the job log continues from this point]';
   const body = String(out?.text ?? '');
   const text = body.length === 0 ? notice : `${body}${body.endsWith('\n') ? '' : '\n'}${notice}`;
   return {

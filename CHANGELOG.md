@@ -39,6 +39,18 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **The Shell settings page rendered blank.** The effect that refills the
+  per-shell advanced form closed over the dropdown's active value, which was
+  declared *after* the early return for "state not loaded yet" — on a cold visit
+  that binding was still uninitialized when the effect ran, so the page died
+  with a `ReferenceError` and the settings pane stayed empty. The value is now
+  computed above the early return.
+- **`bg_list` failed with "value is not lossless JSON" whenever a promoted job
+  existed.** A promoted job has no pid of its own and the tool payload passed
+  `pid: undefined`, which the tool-result validator rejects. The key is now
+  omitted instead of set to undefined, in the manager's snapshot and in both
+  tool payloads, and a regression test drives `bg_list` over a promoted job to
+  assert the whole result round-trips through JSON.
 - **Windows PowerShell 5.1 produced no output at all.** Its source travelled on
   stdin as base64, but the UTF-8 prologue initializes `[Console]`, after which a
   redirected `Console.In` no longer yields the piped program — the bootstrap
