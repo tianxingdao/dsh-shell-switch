@@ -449,8 +449,47 @@ Or disable the `shell-switch` row. After that:
 | The selected entry is "not bash-compatible" | Choose a shell from the "Bash-compatible" group |
 | A WSL distribution is labelled "no bash" and cannot be selected | That distro has no bash (e.g. `docker-desktop`); `wsl -d <name> -e bash -c 'exit 0'` fails there. Use a distro that ships bash, or Niubash / Git Bash |
 | A freshly installed Git Bash or WSL distro does not appear | Press Rescan; a Scoop git needs `$SCOOP` or a default scoop root, and WSL must list the distro in `wsl -l -v` |
-| A command reports a file denial | That is the session sandbox policy, not the plugin; follow DSH's permission guidance |
+| A command reports a file denial | That is the session sandbox policy, not the plugin; follow DSH's permission guidance. For `SetNamedSecurityInfoW ... Win32 5`, see "Workspace permissions" below |
 | `pwsh` is still there | That session predates the filter: open a new session, or wait for the next model request to rebuild the catalog |
+
+### Windows: the workspace blocks the command (`Win32 5`)
+
+Symptom:
+
+```text
+sandbox-local: windows-acl workspace grant failed: Win32Error:
+SetNamedSecurityInfoW failed (Win32 5): grantWrite(D:\_workspace\...).
+The command did not run
+```
+
+**This is not a shell or plugin problem.** Before running a command, DSH adds its sandbox access rules to your **session workspace directory** (a write ACE plus a Low integrity label). That is itself a permission change, so it needs "change permissions" (`WRITE_DAC`) on that directory; `Win32 5` is access denied, which is why the command never ran. Any shell — bundled Niubash, scoop niubash, Git Bash, WSL — fails the same way.
+
+The plugin appends the check and repair steps to that error automatically. The essentials:
+
+- Your own account needs an explicit `(F)` (full control) entry on that directory, **or** you must be its **owner** (an owner always has implicit `WRITE_DAC`);
+- `BUILTIN\Authenticated Users:(M)` is not enough — `Modify` excludes "change permissions"; `BUILTIN\Administrators:(F)` does not help either, because it is deny-only in a non-elevated UAC token.
+
+Check (normal terminal):
+
+```cmd
+icacls "D:\_workspace\your-dir"
+powershell -c "(Get-Acl 'D:\_workspace\your-dir').Owner"
+```
+
+Fix (once, in an elevated terminal; replace `%USERNAME%` with your account):
+
+```cmd
+takeown /F "D:\_workspace\your-dir" /R /D Y
+icacls "D:\_workspace\your-dir" /grant "%USERNAME%":(OI)(CI)F /T
+```
+
+Alternatively, have the Agent load DSH's bundled skill **`diagnose-windows-sandbox-acl`**, which diagnoses and repairs in one command (it asks for one approval; it does not elevate).
+
+Run the command again afterwards. Once it succeeds, that directory gains **three DSH access entries** (`Everyone:(CI)(DENY)(DC)`, `S-1-4-...:(OI)(CI)(W,D,DC)`, `Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)`). That is expected; later calls hit the idempotent check and no longer need `WRITE_DAC`.
+
+> Temporary workaround: switch the session to **full access / `danger-full-access`**. That mode does no ACL grant and runs commands with your own user rights; the cost is losing the sandbox isolation.
+
+A second kind of `Win32 5` appears on the lock file under `%TEMP%\dsh-acl-locks` (DSH creates a per-path lock before granting): that means `TEMP` is not writable, or a security product blocked it. Check `echo %TEMP%` and `icacls "%TEMP%"`, or point `TEMP`/`TMP` back at your own user temp directory.
 
 Logs: `%TEMP%\dsh-shell-switch-debug.log` (written only on mount, tool activation and pwsh filtering).
 

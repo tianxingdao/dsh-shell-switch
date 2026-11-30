@@ -452,8 +452,47 @@ plugin_manager remove_bundle  target = dsh-shell-switch
 | 选中项显示「不是 bash 方言」 | 换一个「可用于 bash」分组里的 shell |
 | 某个 WSL 发行版标注「无 bash」且不能选 | 该发行版里没有 bash（例如 `docker-desktop`）；`wsl -d <名称> -e bash -c 'exit 0'` 会失败。换一个带 bash 的发行版，或改用 Niubash / Git Bash |
 | 刚装的 Git Bash / WSL 发行版没出现 | 点「重新扫描」；Scoop 的 git 需要 `$SCOOP` 或默认 scoop 目录，WSL 需要 `wsl -l -v` 能列出它 |
-| 命令报文件拒绝 | 属于会话沙箱策略，不是插件；按 DSH 的权限提示处理 |
+| 命令报文件拒绝 | 属于会话沙箱策略，不是插件；按 DSH 的权限提示处理；若报 `SetNamedSecurityInfoW ... Win32 5`，见下方「工作区权限」 |
 | pwsh 还在 | 该会话是在屏蔽前创建的：新开一个会话，或等下一次模型请求重算工具目录 |
+
+### Windows：工作区权限导致命令不执行（`Win32 5`）
+
+现象：
+
+```text
+sandbox-local: windows-acl workspace grant failed: Win32Error:
+SetNamedSecurityInfoW failed (Win32 5): grantWrite(D:\_workspace\...).
+The command did not run
+```
+
+**这不是 shell 或本插件的问题**：执行命令前，DSH 要先给你的**会话工作区目录**添加沙箱权限（写 ACL + 降完整性标签），而当前账户对该目录没有「更改权限」（`WRITE_DAC`），`Win32 5` 就是「拒绝访问」，所以命令根本没跑。换任何 shell（内置 Niubash / scoop niubash / Git Bash / WSL）都会一样。
+
+插件会在这种报错**后面自动追加排查与修复命令**，通常直接照着做即可。要点：
+
+- 需要**你自己的账户**在该目录上有一条显式 `(F)`（完全控制），或你是该目录的**所有者**（所有者天生带隐式 `WRITE_DAC`）；
+- 只有 `BUILTIN\Authenticated Users:(M)` 不够 —— `Modify` 不含「更改权限」；`BUILTIN\Administrators:(F)` 在未提权的 UAC 令牌里是 deny-only，也不生效。
+
+自查（普通终端）：
+
+```cmd
+icacls "D:\_workspace\你的目录"
+powershell -c "(Get-Acl 'D:\_workspace\你的目录').Owner"
+```
+
+修复（管理员终端执行一次；`%USERNAME%` 换成你的账户名）：
+
+```cmd
+takeown /F "D:\_workspace\你的目录" /R /D Y
+icacls "D:\_workspace\你的目录" /grant "%USERNAME%":(OI)(CI)F /T
+```
+
+也可以让 Agent 加载 DSH 内置技能 **`diagnose-windows-sandbox-acl`**：它用一条命令诊断并修复（会请求一次审批，不提权）。
+
+修好后再跑一次命令。成功之后该目录会**多出三条 DSH 自己的授权记录**（`Everyone:(CI)(DENY)(DC)`、`S-1-4-...:(OI)(CI)(W,D,DC)`、`Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)`）——这是正常现象，且后续调用走幂等检查，不再需要 `WRITE_DAC`。
+
+> 临时绕过：把本会话访问模式切到 **完全权限 / `danger-full-access`**。该模式不做 ACL 授权，命令直接用你的用户权限执行，代价是没有沙箱隔离。
+
+另有一种 `Win32 5` 出在 `%TEMP%\dsh-acl-locks` 的锁文件上（DSH 授权前先建锁）：那是 `TEMP` 目录不可写，或被杀毒/安全软件拦截，检查 `echo %TEMP%` 与 `icacls "%TEMP%"`，或把 `TEMP`/`TMP` 指回你自己的用户临时目录。
 
 日志：`%TEMP%\dsh-shell-switch-debug.log`（只在挂载、工具激活、屏蔽时写入）。
 

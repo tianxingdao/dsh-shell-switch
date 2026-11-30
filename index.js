@@ -28,6 +28,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { BackgroundSessions, DEFAULT_MAX_JOBS, DEFAULT_MAX_LOG_BYTES, DEFAULT_AUTO_CLEANUP_KEEP } from './background.js';
 import { buildBackgroundTools } from './background-tools.js';
+import { augmentAclFailure } from './acl-hint.js';
 import { installTerminalIntegration, terminalPathForShell } from './terminal.js';
 import {
   assetFor as embeddedAssetFor,
@@ -1515,7 +1516,13 @@ async function shellSwitchExecutor() {
      */
     async confine(command, policy, signal, workdir, selectedShell) {
       const shell = selectedShell ?? (await this.current()).shell;
-      return this.ctx.sandbox.confine(this.argvFor(shell, command, policy, workdir), policy, signal);
+      try {
+        return await this.ctx.sandbox.confine(this.argvFor(shell, command, policy, workdir), policy, signal);
+      } catch (error) {
+        // A Windows ACL preparation failure is a file-permission problem the
+        // person has to fix once; say how, instead of leaving the raw Win32 code.
+        throw augmentAclFailure(error, policy?.workspaceRoot ?? workdir);
+      }
     }
 
     /**

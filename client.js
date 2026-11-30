@@ -1362,22 +1362,24 @@ window.__ModuleLoader__.load({
       const [logFollow, setLogFollow] = React.useState(true); // auto-scroll to newest
       const [logFull, setLogFull] = React.useState(false); // fullscreen modal
       const [busy, setBusy] = React.useState({});
-      const [autoCleanup, setAutoCleanup] = React.useState({ enabled: false, keep: 20 });
+      const [autoCleanup, setAutoCleanup] = React.useState({ enabled: true, keep: 50 });
       // Quick one-shot commands (finished successfully within seconds) are noise
       // for this panel: it exists to watch long-running services. Hidden by
-      // default, and the choice sticks across sessions.
-      const [showQuick, setShowQuick] = React.useState(() => {
-        try { return window.localStorage.getItem('dsh-shell-switch:showQuick') === '1'; } catch { return false; }
+      // default, and the choice sticks across sessions. The state mirrors the
+      // checkbox label ("hide …"): checked means hiding is on, so the checkbox
+      // never reads unchecked while rows are actually being hidden.
+      const [hideQuick, setHideQuick] = React.useState(() => {
+        try { return window.localStorage.getItem('dsh-shell-switch:hideQuick') !== '0'; } catch { return true; }
       });
-      const toggleShowQuick = () => setShowQuick((value) => {
+      const toggleHideQuick = () => setHideQuick((value) => {
         const next = !value;
-        try { window.localStorage.setItem('dsh-shell-switch:showQuick', next ? '1' : '0'); } catch { /* private mode */ }
+        try { window.localStorage.setItem('dsh-shell-switch:hideQuick', next ? '1' : '0'); } catch { /* private mode */ }
         return next;
       });
       /** Split a job list into what the panel shows and what it hides. */
       const splitQuick = (jobs) => {
         if (!Array.isArray(jobs)) return { visible: [], hidden: 0 };
-        if (showQuick) return { visible: jobs, hidden: 0 };
+        if (!hideQuick) return { visible: jobs, hidden: 0 };
         const visible = jobs.filter((job) => job.quickSuccess !== true);
         return { visible, hidden: jobs.length - visible.length };
       };
@@ -1703,12 +1705,12 @@ window.__ModuleLoader__.load({
         // services, so one-shot commands that already succeeded are folded away.
         h('div', { style: jobStyles.autoRow },
           h('label', { style: jobStyles.autoLabel, title: t('bgQuickOnly') },
-            h('input', { type: 'checkbox', checked: showQuick, onChange: toggleShowQuick }),
+            h('input', { type: 'checkbox', checked: hideQuick, onChange: toggleHideQuick }),
             h('span', null, t('bgHideQuick'))),
           hiddenQuick > 0
             ? h('span', { style: jobStyles.autoLabel },
               h('span', null, `${hiddenQuick} ${t('bgQuickHidden')}`),
-              h('button', { type: 'button', style: jobStyles.minibtn, onClick: () => toggleShowQuick() }, t('bgQuickShow')))
+              h('button', { type: 'button', style: jobStyles.minibtn, onClick: () => toggleHideQuick() }, t('bgQuickShow')))
             : null),
         h('div', { style: jobStyles.scroller }, body));
     }
