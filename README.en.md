@@ -341,6 +341,13 @@ Resolution order: the Settings choice → `shellPath` → `shell` → auto-detec
 }
 ```
 
+`%DSH_HOME%\shell-switch-scan.json` holds the detection cache (registry uninstall
+entries, WSL distributions, per-shell versions). It exists only so the Settings
+page opens instantly: every probe spawns a process (`reg query /s` ≈ 3 s, a
+stopped WSL distro's first `bash -c` measured 4.7 s), so results are reused for
+ten minutes and rescanned in the background. Deleting it costs one extra probe
+round on the next visit and nothing else.
+
 ## HTTP API
 
 Host-internal endpoints, reachable only from the same origin (used by the Settings page; opening the GUI through a LAN address or a reverse proxy works too):
@@ -376,9 +383,15 @@ Abridged `/state` example:
   "selected": null,
   "effective": { "label": "Niubash bash", "version": "5.3.0" },
   "sandbox": { "mode": "workspace-write", "workspaceRoot": "<session workspace>" },
-  "pwsh": { "hidden": true, "restrictedAgents": 1, "errorCode": null }
+  "pwsh": { "hidden": true, "restrictedAgents": 1, "errorCode": null },
+  "pending": { "scan": false, "versions": false }
 }
 ```
+
+`pending` says what the reply had to leave out while a probe keeps running in the
+background: `scan` means the registry/WSL scan is still going (≈ 3 s), `versions`
+means some shells have no probed version yet. The page reads again by itself, so
+the endpoint never waits for a probe — ~45 ms on a cold start, a few ms warm.
 
 ## Shell detection and compatibility
 

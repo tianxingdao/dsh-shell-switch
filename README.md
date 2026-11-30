@@ -344,6 +344,11 @@ profile patch 中的 `shell-switch` 行：
 }
 ```
 
+`%DSH_HOME%\shell-switch-scan.json` 是检测缓存（注册表卸载项、WSL 发行版、各 shell 版本），
+只用来让设置页秒开：每次探测都要起进程（`reg query /s` 约 3 s、停着的 WSL 发行版首次
+`bash -c` 实测 4.7 s），缓存 10 分钟后在后台重扫。删掉它只是让下一次打开多等一次探测，
+不影响任何选择。
+
 ## HTTP 接口
 
 Host 内部接口，仅同源页面可访问（供设置页使用；通过局域网 IP 或反向代理打开 GUI 同样可用）：
@@ -379,9 +384,14 @@ Host 内部接口，仅同源页面可访问（供设置页使用；通过局域
   "selected": null,
   "effective": { "label": "Niubash bash", "version": "5.3.0" },
   "sandbox": { "mode": "workspace-write", "workspaceRoot": "<会话工作目录>" },
-  "pwsh": { "hidden": true, "restrictedAgents": 1, "errorCode": null }
+  "pwsh": { "hidden": true, "restrictedAgents": 1, "errorCode": null },
+  "pending": { "scan": false, "versions": false }
 }
 ```
+
+`pending` 说明这次回复缺了什么、后台还在补：`scan` 表示注册表/WSL 扫描仍在跑（约 3 s），
+`versions` 表示还有 shell 没探到版本。设置页据此自行再读一次，所以接口本身永远不等探测
+——冷启动首次约 45 ms，热态几毫秒。
 
 ## Shell 检测与兼容性
 

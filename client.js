@@ -31,6 +31,51 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** Where this browser keeps the last shell list it rendered. */
+    const STATE_CACHE_KEY = 'dsh-shell-switch.state.v1';
+    /** A cached list older than this is not worth painting. */
+    const STATE_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+    /**
+     * The shell state this browser rendered last time, or null.
+     *
+     * The host probes lazily (a cold WSL distro costs seconds), so a fresh page
+     * would otherwise start from an empty screen. Reusing the previous answer
+     * makes the visited page open with the list already on screen; the live
+     * reply replaces it as soon as it arrives.
+     * @returns {Record<string, unknown> | null} a previous state payload.
+     */
+    function readStateCache() {
+      try {
+        if (typeof localStorage === 'undefined') return null;
+        const raw = localStorage.getItem(STATE_CACHE_KEY);
+        if (raw === null) return null;
+        const parsed = JSON.parse(raw);
+        if (parsed === null || typeof parsed !== 'object') return null;
+        if (!Number.isFinite(parsed.at) || Date.now() - parsed.at > STATE_CACHE_MAX_AGE_MS) return null;
+        const cached = parsed.state;
+        if (cached === null || typeof cached !== 'object' || !Array.isArray(cached.shells)) return null;
+        return cached;
+      } catch {
+        return null;
+      }
+    }
+
+    /**
+     * Remember one state payload for the next visit (best effort — private mode
+     * and a full quota simply skip it).
+     * @param {Record<string, unknown>} state - the payload just rendered.
+     * @returns {void}
+     */
+    function writeStateCache(state) {
+      try {
+        if (typeof localStorage === 'undefined') return;
+        localStorage.setItem(STATE_CACHE_KEY, JSON.stringify({ at: Date.now(), state }));
+      } catch {
+        // Not being able to cache only costs one slow first paint.
+      }
+    }
+
     /** English copy for the Shell selector page. */
     const en = {
       nav: 'Shell',
@@ -424,7 +469,10 @@ window.__ModuleLoader__.load({
     /** The Shell selector page registered into the Settings panel. */
     function ShellSection(props) {
       const t = typeof props.t === 'function' ? props.t : (key) => key;
-      const [state, setState] = React.useState(null);
+      // Paint the list this browser saw last time straight away: the host's
+      // reply re-renders it a moment later, but the page never shows "detecting
+      // local shells" again once it has an answer.
+      const [state, setState] = React.useState(readStateCache);
       const [draft, setDraft] = React.useState('');
       const [busy, setBusy] = React.useState(false);
       const [message, setMessage] = React.useState(null);
@@ -435,6 +483,10 @@ window.__ModuleLoader__.load({
       const [embOp, setEmbOp] = React.useState(null);
       const [manualPath, setManualPath] = React.useState('');
       const betterSidebar = useBetterSidebarPresent();
+      // Follow-up reads while the host is still probing (see `load`).
+      const retryTimer = React.useRef(null);
+      const retries = React.useRef(0);
+      const mounted = React.useRef(true);
 
       /** Install or remove the embedded Niubash, then refresh the shell list. */
       const embeddedAction = async (action) => {
@@ -526,13 +578,20 @@ window.__ModuleLoader__.load({
         }
       };
 
-      const load = React.useCallback(async (force, settle) => {
-        setBusy(true);
+      /**
+       * Read the host state.
+       * @param {boolean} [force] - bypass the host's discovery cache.
+       * @param {boolean} [settle] - also wait for the host's scans (rescan button).
+       * @param {boolean} [quiet] - follow-up read: keep the controls enabled.
+       */
+      const load = React.useCallback(async (force, settle, quiet) => {
+        if (quiet !== true) setBusy(true);
         setError(null);
         try {
           const tail = settle === true ? '/state?refresh=1&settle=1' : force === true ? '/state?refresh=1' : '/state';
           const next = await request(tail);
           setState(next);
+          writeStateCache(next);
           syncTerminalPreference(next);
           setDraft(next.selected?.path ?? next.effective?.path ?? '');
           // Surface a startup update-check result without requiring a click.
@@ -540,22 +599,46 @@ window.__ModuleLoader__.load({
           if (lc && typeof lc === 'object' && typeof lc.status === 'string') {
             setEmbCheck((prev) => (prev === 'busy' ? prev : lc));
           }
+          // The host answers from its caches and reports anything it still left
+          // out (`pending`), so a short quiet follow-up picks up the
+          // registry-only installs and the shell versions — and a warm visit
+          // never asks twice.
+          if (retryTimer.current !== null) {
+            clearTimeout(retryTimer.current);
+            retryTimer.current = null;
+          }
+          const waiting = next?.pending;
+          const more = waiting !== null && waiting !== undefined
+            && (waiting.scan === true || waiting.versions === true);
+          if (more && retries.current < 8 && mounted.current) {
+            retries.current += 1;
+            retryTimer.current = setTimeout(() => {
+              retryTimer.current = null;
+              if (mounted.current) void load(false, false, true);
+            }, 700);
+          } else if (!more) {
+            retries.current = 0;
+          }
         } catch (failure) {
           setError(`${t('loadFailed')}：${failure.message}`);
+          retries.current = 0;
         } finally {
-          setBusy(false);
+          if (quiet !== true) setBusy(false);
         }
       }, [t]);
 
       React.useEffect(() => { load(false); }, [load]);
 
-      // Versions are probed in the background by the host, so the first response
-      // carries none. Re-read once shortly after the list appears instead of
-      // making the user hit "Rescan" for them.
+      // Stop the follow-up loop when the page goes away (and restart it on a
+      // remount, which a StrictMode double-mount does).
       React.useEffect(() => {
-        const timer = setTimeout(() => { load(false); }, 1200);
-        return () => clearTimeout(timer);
-      }, [load]);
+        mounted.current = true;
+        return () => {
+          mounted.current = false;
+          if (retryTimer.current !== null) clearTimeout(retryTimer.current);
+          retryTimer.current = null;
+        };
+      }, []);
 
       const save = async () => {
         if (draft === '') return;

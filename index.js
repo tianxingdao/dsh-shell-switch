@@ -19,7 +19,7 @@
  *
  * @module dsh-shell-switch
  */
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -388,86 +388,147 @@ function removeCustomPath(shellPath) {
   return next;
 }
 
-/** Installed programs whose `InstallLocation` names a shell family. */
+// ---------------------------------------------------------------------------
+// Probe caches
+//
+// Every probe below spawns a process, and a real machine pays seconds for some
+// of them: one `reg query /s` of a hive measured 1.4 s (three hives ≈ 3 s), and
+// a stopped WSL distro answers its first `bash -c` only after 4.7 s. Spawning
+// them *synchronously* is what made the Settings page sit on "detecting local
+// shells": the probe ran on the host's event loop, so the request that
+// triggered it — and even its already-computed response — could not be written
+// until the last probe had finished.
+//
+// So: probes spawn asynchronously, the HTTP surface only ever reads a cache,
+// and a scan that is still running is reported as `pending` so the page can
+// come back for the result instead of waiting for it. The caches are persisted
+// next to the selection file, so a host restart does not pay for them again.
+// ---------------------------------------------------------------------------
+
+const SCAN_CACHE_FILE = 'shell-switch-scan.json';
+const SCAN_TTL_MS = 10 * 60 * 1000;
+
+/** The machine-local probe cache, next to the selection file. */
+function scanCacheFile() {
+  return path.join(path.dirname(selectionFile()), SCAN_CACHE_FILE);
+}
+
+/**
+ * Promisified `execFile` that never throws.
+ * @param {string} file - executable to spawn.
+ * @param {string[]} args - its arguments.
+ * @param {Record<string, unknown>} [options] - node exec options.
+ * @returns {Promise<{ok: boolean, stdout: string|Buffer, error: Error|null}>} the outcome.
+ */
+function runFile(file, args, options = {}) {
+  return new Promise((resolve) => {
+    try {
+      execFile(file, args, { windowsHide: true, ...options }, (error, stdout) => {
+        resolve({ ok: error === null || error === undefined, stdout: stdout ?? '', error: error ?? null });
+      });
+    } catch (error) {
+      resolve({ ok: false, stdout: '', error });
+    }
+  });
+}
+
+/** Hives that list installed programs. */
+const UNINSTALL_KEYS = [
+  'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+  'HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+  'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+];
+
 /**
  * Installed programs whose `InstallLocation` names a shell family.
  *
- * Querying each hive recursively costs seconds on a real machine (HKLM alone
- * measured ~5 s), so it is warmed once in the background and cached for ten
- * minutes. The first page load may therefore show only the well-known and PATH
- * shells; the next refresh adds registered installs.
- * @param {boolean} [wait] - block until the scan finishes (only for explicit rescans).
+ * Both families matter: Niubash/Winuxsh for `winuxcmd`, Git for Windows (stored
+ * as "Git version 2.4x.x") for `bin`/`usr\bin`, which is how a scoop or
+ * portable install is found when it is not in a standard path.
+ * @param {string} output - raw output of one `reg query <hive> /s`.
  * @returns {Array<{family: string, display: string, location: string}>} install locations of shell-family programs.
  */
-let registryCache = { at: 0, locations: [], promise: null };
-
-function registryScan() {
-  if (!isWin) return { at: Date.now(), locations: [] };
-  const keys = [
-    'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
-    'HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
-    'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
-  ];
+function parseUninstallDump(output) {
   const locations = [];
-  for (const key of keys) {
-    let output = '';
-    try {
-      output = execFileSync('reg.exe', ['query', key, '/s'], {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 8000,
-        maxBuffer: 16 * 1024 * 1024,
-      });
-    } catch {
-      continue;
-    }
-    for (const block of output.split(/\r?\n\s*\r?\n/)) {
-      // Both families matter: Niubash/Winuxsh for `winuxcmd`, Git for Windows
-      // (stored as "Git version 2.4x.x") for `bin`/`usr/bin`, which is how a
-      // scoop or portable install is found when it is not in a standard path.
-      const family = /niubash|winuxsh/i.test(block)
-        ? 'niubash'
-        : /displayname\s+REG_SZ\s+git version/i.test(block)
-          ? 'git'
-          : null;
-      if (family === null) continue;
-      const display = /DisplayName\s+REG_SZ\s+(.+)/i.exec(block)?.[1].trim() ?? family;
-      const match = /InstallLocation\s+REG_SZ\s+(.+)/i.exec(block);
-      const location = match !== null && match[1].trim().length > 0 ? match[1].trim() : '';
-      if (location.length > 0) locations.push({ family, display, location });
-    }
+  for (const block of String(output).split(/\r?\n\s*\r?\n/)) {
+    const family = /niubash|winuxsh/i.test(block)
+      ? 'niubash'
+      : /displayname\s+REG_SZ\s+git version/i.test(block)
+        ? 'git'
+        : null;
+    if (family === null) continue;
+    const display = /DisplayName\s+REG_SZ\s+(.+)/i.exec(block)?.[1].trim() ?? family;
+    const match = /InstallLocation\s+REG_SZ\s+(.+)/i.exec(block);
+    const location = match !== null && match[1].trim().length > 0 ? match[1].trim() : '';
+    if (location.length > 0) locations.push({ family, display, location });
+  }
+  return locations;
+}
+
+/** Last successful hive scan, and the pass currently in flight (if any). */
+let registryCache = { at: 0, locations: [] };
+let registryPending = null;
+
+/** Is a hive scan running right now? */
+function registryScanPending() {
+  return registryPending !== null;
+}
+
+/**
+ * One full hive scan, asynchronously — the three hives take ~3 s together, and
+ * none of that may be spent on the event loop of the host process.
+ * @returns {Promise<{at: number, locations: Array<object>}>} the fresh cache value.
+ */
+async function scanUninstall() {
+  if (!isWin) return { at: Date.now(), locations: [] };
+  const locations = [];
+  for (const key of UNINSTALL_KEYS) {
+    const { ok, stdout } = await runFile('reg.exe', ['query', key, '/s'], {
+      encoding: 'utf8',
+      timeout: 8000,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    if (!ok || typeof stdout !== 'string') continue;
+    locations.push(...parseUninstallDump(stdout));
   }
   return { at: Date.now(), locations };
 }
 
 /**
- * Non-blocking view of the registry scan: start one pass if the cache is cold,
- * return whatever is known right now.
- * @returns {Array<{family: string, display: string, location: string}>} cached install locations (empty while the first scan runs).
+ * Start a hive scan unless one is already running.
+ * @returns {Promise<Array<object>>} the locations once the scan is done.
+ */
+function ensureRegistryScan() {
+  if (!isWin) return Promise.resolve([]);
+  if (registryPending !== null) return registryPending;
+  registryPending = scanUninstall()
+    .catch(() => ({ at: Date.now(), locations: [] }))
+    .then((next) => {
+      registryCache = next;
+      registryPending = null;
+      // The list that was served before this scan finished may be missing a
+      // registry-only install, so the next read has to rebuild it.
+      discovery = { at: 0, shells: [] };
+      saveScanCache();
+      return next.locations;
+    });
+  return registryPending;
+}
+
+/**
+ * Non-blocking view of the hive scan: the cached result, refreshed in the
+ * background when it is stale. Never waits — its caller is the request path.
+ * @returns {Array<{family: string, display: string, location: string}>} cached install locations.
  */
 function uninstallLocations() {
   if (!isWin) return [];
-  const fresh = Date.now() - registryCache.at < 600000;
-  if (fresh || registryCache.promise !== null) return registryCache.locations;
-  registryCache.promise = new Promise((resolve) => {
-    setImmediate(() => {
-      try {
-        registryCache = registryScan();
-      } catch {
-        registryCache = { at: Date.now(), locations: [] };
-      } finally {
-        if (registryCache.promise !== null) registryCache.promise = null;
-        resolve(undefined);
-      }
-    });
-  });
+  if (Date.now() - registryCache.at >= SCAN_TTL_MS) void ensureRegistryScan();
   return registryCache.locations;
 }
 
-/** Wait for the registry scan (explicit rescan only). */
+/** Wait for a fresh hive scan (explicit rescan only). */
 async function uninstallLocationsSettled() {
-  uninstallLocations();
-  if (registryCache.promise !== null) await registryCache.promise;
+  await ensureRegistryScan();
   return registryCache.locations;
 }
 
@@ -483,6 +544,13 @@ async function uninstallLocationsSettled() {
  *   `bash` is null until probed.
  */
 let wslCache = { at: 0, distros: [] };
+/** The distro scan currently in flight (if any). */
+let wslPending = null;
+
+/** Is a `wsl -l` scan running right now? */
+function wslScanPending() {
+  return wslPending !== null;
+}
 
 /**
  * Sanitize a WSL distribution name decoded from `wsl.exe` output.
@@ -509,21 +577,21 @@ function cleanDistroName(raw) {
     .trim();
 }
 
-function wslDistros(refresh = false) {
-  if (!isWin) return [];
-  if (!refresh && Date.now() - wslCache.at < 600000) return wslCache.distros;
-  let verbose = '';
-  try {
-    const raw = execFileSync('wsl.exe', ['-l', '-v'], {
-      encoding: 'buffer',
-      windowsHide: true,
-      timeout: 5000,
-      maxBuffer: 1024 * 1024,
-    });
-    verbose = raw.includes(0) ? raw.toString('utf16le') : raw.toString('utf8');
-  } catch {
-    verbose = '';
-  }
+/**
+ * One `wsl.exe -l` pass, asynchronously.
+ * @returns {Promise<{at: number, distros: Array<{name: string, running: boolean, bash: boolean|null}>}>} the fresh cache value.
+ */
+async function scanWslDistros() {
+  if (!isWin) return { at: Date.now(), distros: [] };
+  const verboseResult = await runFile('wsl.exe', ['-l', '-v'], {
+    encoding: 'buffer',
+    timeout: 5000,
+    maxBuffer: 1024 * 1024,
+  });
+  const verbose =
+    verboseResult.ok && Buffer.isBuffer(verboseResult.stdout)
+      ? (verboseResult.stdout.includes(0) ? verboseResult.stdout.toString('utf16le') : verboseResult.stdout.toString('utf8'))
+      : '';
   let distros = [];
   if (verbose.length > 0) {
     // Rows are "  NAME  STATE  VERSION", the default one prefixed by "*".
@@ -537,27 +605,65 @@ function wslDistros(refresh = false) {
     }
   }
   if (distros.length === 0) {
-    let quiet = '';
-    try {
-      const raw = execFileSync('wsl.exe', ['-l', '-q'], {
-        encoding: 'buffer',
-        windowsHide: true,
-        timeout: 5000,
-        maxBuffer: 1024 * 1024,
-      });
-      quiet = raw.includes(0) ? raw.toString('utf16le') : raw.toString('utf8');
-    } catch {
-      quiet = '';
-    }
+    const quietResult = await runFile('wsl.exe', ['-l', '-q'], {
+      encoding: 'buffer',
+      timeout: 5000,
+      maxBuffer: 1024 * 1024,
+    });
+    const quiet =
+      quietResult.ok && Buffer.isBuffer(quietResult.stdout)
+        ? (quietResult.stdout.includes(0) ? quietResult.stdout.toString('utf16le') : quietResult.stdout.toString('utf8'))
+        : '';
     distros = quiet
       .split(/\r?\n/)
       .map((line) => cleanDistroName(line.replace(/\u0000/g, '').replace(/^\*/, '').trim()))
       .filter((name) => name.length > 0 && !/^docker-desktop/i.test(name))
       .map((name) => ({ name, running: false, bash: null }));
   }
-  wslCache = { at: Date.now(), distros };
   debug('wsl-distros', JSON.stringify(distros));
-  return distros;
+  return { at: Date.now(), distros };
+}
+
+/**
+ * Start a distro scan unless one is already running.
+ * @returns {Promise<Array<object>>} the distributions once the scan is done.
+ */
+function ensureWslScan() {
+  if (!isWin) return Promise.resolve([]);
+  if (wslPending !== null) return wslPending;
+  wslPending = scanWslDistros()
+    .catch(() => ({ at: Date.now(), distros: [] }))
+    .then((next) => {
+      wslCache = next;
+      wslPending = null;
+      discovery = { at: 0, shells: [] };
+      saveScanCache();
+      return next.distros;
+    });
+  return wslPending;
+}
+
+/**
+ * Non-blocking view of the distro list: the cached result, refreshed in the
+ * background when it is stale.
+ * @returns {Array<{name: string, running: boolean, bash: boolean|null}>} cached distributions.
+ */
+function wslDistros() {
+  if (!isWin) return [];
+  if (Date.now() - wslCache.at >= SCAN_TTL_MS) void ensureWslScan();
+  return wslCache.distros;
+}
+
+/**
+ * The distro list, waiting for the scan only when the cache is cold — that is
+ * one `wsl.exe -l` (~80 ms), cheap enough to answer the first page load with a
+ * complete list.
+ * @returns {Promise<Array<{name: string, running: boolean, bash: boolean|null}>>} the distributions.
+ */
+async function wslDistrosAsync() {
+  if (!isWin) return [];
+  if (Date.now() - wslCache.at < SCAN_TTL_MS) return wslCache.distros;
+  return ensureWslScan();
 }
 
 /**
@@ -569,20 +675,18 @@ function wslDistros(refresh = false) {
  * the distro cache; an unprobed or unknown result stays `null` and the entry is
  * still offered.
  * @param {{name: string, bash: boolean|null}} distro - a cached distro record.
- * @returns {boolean|null} whether bash exists there.
+ * @returns {Promise<boolean|null>} whether bash exists there.
  */
-function probeDistroBash(distro) {
+async function probeDistroBash(distro) {
   if (distro.bash !== null) return distro.bash;
-  try {
-    execFileSync('wsl.exe', ['-d', distro.name, '-e', 'bash', '-c', 'exit 0'], {
-      windowsHide: true,
-      timeout: 8000,
-      stdio: 'ignore',
-    });
-    distro.bash = true;
-  } catch {
-    distro.bash = false;
-  }
+  // Spawning a stopped distro means booting its VM: measured 4.7 s on this
+  // machine for the first `bash -c`. It must never run on the request path.
+  const { ok } = await runFile('wsl.exe', ['-d', distro.name, '-e', 'bash', '-c', 'exit 0'], {
+    timeout: 8000,
+    stdio: 'ignore',
+  });
+  distro.bash = ok;
+  saveScanCache();
   return distro.bash;
 }
 
@@ -875,13 +979,22 @@ function embeddedShellEntry() {
 async function discoverShells(refresh = false) {
   if (!refresh && Date.now() - discovery.at < 15000) return discovery.shells;
   if (refresh) {
-    wslCache = { at: 0, distros: [] };
-    registryCache = { at: 0, locations: [], promise: null };
+    // Force a fresh `wsl -l`, but keep the registry results on screen while the
+    // new hive scan runs — it is the expensive one (~3 s) and it is awaited
+    // only by an explicit rescan, never by a page load.
+    wslCache = { at: 0, distros: wslCache.distros };
+    registryCache = { at: 0, locations: registryCache.locations };
   }
-  // Wait for the registry scan only while it is on its very first pass: the
-  // result is what lets a Niubash install be discovered at all, and waiting
-  // once (a few seconds) is better than a list that silently misses it.
-  if (registryCache.at === 0) await uninstallLocationsSettled();
+  // A cold distro list costs one `wsl.exe -l` (~80 ms), so waiting for it keeps
+  // the first reply complete. The hive scan is *not* awaited outside an
+  // explicit rescan: it runs in the background and `pending.scan` tells the
+  // page to come back for it.
+  await wslDistrosAsync();
+  if (refresh) {
+    await uninstallLocationsSettled();
+  } else if (registryCache.at === 0) {
+    void ensureRegistryScan();
+  }
   const t0 = Date.now();
   const tKnown = Date.now();
   const known = knownShells();
@@ -1010,19 +1123,102 @@ async function discoverShells(refresh = false) {
   return shells;
 }
 
+/** Per-shell version probe results, keyed by `path#distro`. */
 const versions = new Map();
-let versionsWarming = false;
+
+/** The probe key for one shell. */
+function versionKey(shell) {
+  return `${shell.path}#${shell.distro ?? ''}`;
+}
+
+// ---------------------------------------------------------------------------
+// Persisted probe cache
+//
+// The registry scan, the WSL distro list and the per-shell versions all cost
+// process spawns. Keeping them on disk means a restarted host answers the
+// first Settings visit from the previous run instead of re-paying ~5 s of
+// spawns (a cold WSL VM alone is 4.7 s).
+// ---------------------------------------------------------------------------
+
+let scanCacheLoaded = false;
+let scanCacheTimer = null;
+
+/** Read the persisted probe cache once (best effort; a miss is not an error). */
+function loadScanCache() {
+  if (scanCacheLoaded) return;
+  scanCacheLoaded = true;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(scanCacheFile(), 'utf8'));
+    if (Number.isFinite(parsed?.registry?.at) && Array.isArray(parsed.registry.locations)) {
+      registryCache = {
+        at: parsed.registry.at,
+        locations: parsed.registry.locations.filter((entry) => entry !== null
+          && typeof entry?.family === 'string'
+          && typeof entry?.location === 'string'),
+      };
+    }
+    if (Number.isFinite(parsed?.wsl?.at) && Array.isArray(parsed.wsl.distros)) {
+      wslCache = {
+        at: parsed.wsl.at,
+        distros: parsed.wsl.distros
+          .filter((distro) => typeof distro?.name === 'string' && distro.name.length > 0)
+          .map((distro) => ({
+            name: distro.name,
+            running: distro.running === true,
+            bash: distro.bash === true ? true : distro.bash === false ? false : null,
+          })),
+      };
+    }
+    if (parsed?.versions !== null && typeof parsed?.versions === 'object') {
+      for (const [key, value] of Object.entries(parsed.versions)) {
+        if (typeof key === 'string' && Number.isFinite(value?.at) && typeof value?.version === 'string') {
+          versions.set(key, { at: value.at, version: value.version });
+        }
+      }
+    }
+  } catch {
+    // A missing or corrupt cache simply means "probe again".
+  }
+}
+
+/** Schedule one write of the probe cache (coalesced; never throws). */
+function saveScanCache() {
+  if (scanCacheTimer !== null) return;
+  scanCacheTimer = setTimeout(() => {
+    scanCacheTimer = null;
+    try {
+      const file = scanCacheFile();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const payload = {
+        at: Date.now(),
+        registry: { at: registryCache.at, locations: registryCache.locations },
+        wsl: { at: wslCache.at, distros: wslCache.distros },
+        versions: Object.fromEntries(versions),
+      };
+      fs.writeFileSync(file, `${JSON.stringify(payload)}\n`, 'utf8');
+    } catch {
+      // The cache is an optimisation; failing to write it must not surface.
+    }
+  }, 1000);
+  scanCacheTimer.unref?.();
+}
+
+// The previous run's answers, so the very first Settings visit after a restart
+// is already complete.
+loadScanCache();
 
 /**
  * Best-effort version probe for one shell; cached for ten minutes.
  * @param {Record<string, unknown>} shell - a detected shell.
- * @returns {string} the version, or an empty string when it cannot be read.
+ * @returns {Promise<string>} the version, or an empty string when it cannot be read.
  */
-function probeVersion(shell) {
-  const cacheKey = `${shell.path}#${shell.distro ?? ''}`;
+async function probeVersion(shell) {
+  const cacheKey = versionKey(shell);
   const cached = versions.get(cacheKey);
-  if (cached !== undefined && Date.now() - cached.at < 600000) return cached.version;
+  if (cached !== undefined && Date.now() - cached.at < SCAN_TTL_MS) return cached.version;
   let version = '';
+  // Never block the event loop here: a spawned shell can take seconds
+  // (PowerShell measured 0.6 s, a cold WSL distro 4.7 s).
   try {
     if (isWslLauncher(shell)) {
       // Probe the bash version INSIDE the distro. Never run `wsl.exe --version`:
@@ -1038,69 +1234,93 @@ function probeVersion(shell) {
         [...target, '--', 'bash', '-c', 'printf %s "$BASH_VERSION"'],
       ];
       for (const argv of probeArgv) {
-        try {
-          const output = execFileSync('wsl.exe', argv, {
-            encoding: 'buffer',
-            windowsHide: true,
-            timeout: 6000,
-            maxBuffer: 64 * 1024,
-          });
-          const text = output.includes(0) ? output.toString('utf16le') : output.toString('utf8');
-          const matched = /([0-9]+\.[0-9]+(?:\.[0-9]+)?)/.exec(text)?.[1];
-          if (matched) { version = matched; break; }
-        } catch {
-          // try the next argv form
-        }
+        const { ok, stdout } = await runFile('wsl.exe', argv, {
+          encoding: 'buffer',
+          timeout: 6000,
+          maxBuffer: 64 * 1024,
+        });
+        if (!ok || !Buffer.isBuffer(stdout)) continue;
+        const text = stdout.includes(0) ? stdout.toString('utf16le') : stdout.toString('utf8');
+        const matched = /([0-9]+\.[0-9]+(?:\.[0-9]+)?)/.exec(text)?.[1];
+        if (matched) { version = matched; break; }
       }
     } else if (shell.kind === 'bash') {
-      const output = execFileSync(shell.path, ['--version'], {
+      const { ok, stdout } = await runFile(shell.path, ['--version'], {
         encoding: 'utf8',
-        windowsHide: true,
         timeout: 1200,
         maxBuffer: 64 * 1024,
       });
-      version = /version\s+([0-9][^\s(]*)/i.exec(output)?.[1] ?? (output.split(/\r?\n/)[0] ?? '').trim();
+      if (ok && typeof stdout === 'string') {
+        version = /version\s+([0-9][^\s(]*)/i.exec(stdout)?.[1] ?? (stdout.split(/\r?\n/)[0] ?? '').trim();
+      }
     } else if (isPowerShell(shell)) {
-      const output = execFileSync(
+      const { ok, stdout } = await runFile(
         shell.path,
         ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', '$PSVersionTable.PSVersion.ToString()'],
-        { encoding: 'utf8', windowsHide: true, timeout: 4000, maxBuffer: 64 * 1024 },
+        { encoding: 'utf8', timeout: 4000, maxBuffer: 64 * 1024 },
       );
-      version = output.trim().split(/\r?\n/).pop() ?? '';
+      if (ok && typeof stdout === 'string') version = stdout.trim().split(/\r?\n/).pop() ?? '';
     }
   } catch {
     version = '';
   }
   versions.set(cacheKey, { at: Date.now(), version });
+  saveScanCache();
   return version;
+}
+
+/** Shells waiting for a version probe, and whether the pump is running. */
+const versionQueue = [];
+let versionPumpRunning = false;
+
+/**
+ * Probe queued shells one at a time, off the request path.
+ * @returns {Promise<void>} resolves when the queue drains.
+ */
+async function pumpVersions() {
+  if (versionPumpRunning) return;
+  versionPumpRunning = true;
+  try {
+    while (versionQueue.length > 0) {
+      const shell = versionQueue.shift();
+      try {
+        await probeVersion(shell);
+      } catch {
+        // A probe failing is normal (a shell may refuse to run); it is cached
+        // as an empty version by `probeVersion` itself.
+      }
+    }
+  } finally {
+    versionPumpRunning = false;
+  }
+}
+
+/** Are any of these shells still waiting for a version? */
+function versionsPending(shells) {
+  return shells.some((shell) => shell.compatible && !versions.has(versionKey(shell)));
 }
 
 /**
  * Fill in versions for compatible shells without blocking the request.
  *
- * Running `bash --version` costs tens of milliseconds per shell and the probe
- * is synchronous, so probing inside the request makes the page wait every time
- * it opens. Instead the response carries whatever is cached (empty on the first
- * call) and one background pass fills the cache; the page's next refresh shows
- * the versions.
+ * Each probe spawns the shell (tens of milliseconds, up to 4.7 s for a stopped
+ * WSL distro), so it is queued and awaited between requests instead of being
+ * run inside the response. The reply carries whatever is cached, and `pending`
+ * in the payload tells the page to come back for the rest.
  * @param {Array<Record<string, unknown>>} shells - detected shells.
  * @returns {Array<Record<string, unknown>>} shells annotated with cached versions.
  */
 function withVersions(shells) {
-  const keyOf = (shell) => `${shell.path}#${shell.distro ?? ''}`;
-  const pending = shells.filter((shell) => shell.compatible && !versions.has(keyOf(shell)));
-  if (pending.length > 0 && !versionsWarming) {
-    versionsWarming = true;
-    setImmediate(() => {
-      try {
-        for (const shell of pending) probeVersion(shell);
-      } finally {
-        versionsWarming = false;
-      }
-    });
+  for (const shell of shells) {
+    if (!shell.compatible) continue;
+    const key = versionKey(shell);
+    if (versions.has(key)) continue;
+    if (versionQueue.some((queued) => versionKey(queued) === key)) continue;
+    versionQueue.push(shell);
   }
+  if (versionQueue.length > 0) void pumpVersions();
   return shells.map((shell) => {
-    const cached = versions.get(keyOf(shell));
+    const cached = versions.get(versionKey(shell));
     return { ...shell, version: cached?.version ?? '' };
   });
 }
@@ -1130,6 +1350,9 @@ function findByPath(shells, candidate, distro) {
   return classifyManualShell(real);
 }
 
+/** Memo for `classifyManualShell`, keyed by path plus file stamp. */
+const manualClassCache = new Map();
+
 /**
  * Classify a manually-entered shell path.
  *
@@ -1138,6 +1361,11 @@ function findByPath(shells, candidate, distro) {
  * executable name and a cheap `--version` probe, so a `cmd.exe` or a random
  * binary is rejected rather than treated as bash. Returns a synthetic shell
  * entry (source `custom`) or `undefined` when the path is not usable.
+ *
+ * The probe spawns the candidate (60 ms for niubash, 600 ms for PowerShell), and
+ * this runs on the discovery path, i.e. on every Settings page load. Its result
+ * is therefore memoised against the file's mtime and size: replacing the binary
+ * re-probes, a page refresh does not.
  * @param {string} realPath - an existing absolute path.
  * @returns {Record<string, unknown> | undefined} a shell entry, or undefined.
  */
@@ -1147,6 +1375,25 @@ function classifyManualShell(realPath) {
   const looksBash = /(bash|sh|niu)(\.exe)?$/.test(base);
   // Hard-reject known non-shells even if a probe happens to "succeed".
   if (/^(cmd|notepad|bash\.exe\.bak)(\.exe)?$/.test(base)) return undefined;
+  let stamp = 'missing';
+  try {
+    const stat = fs.statSync(realPath);
+    stamp = `${stat.mtimeMs}:${stat.size}`;
+  } catch {
+    // A path that cannot be stat'ed is still classified; `missing` just means
+    // the memo entry is invalidated by any later successful stat.
+  }
+  const cacheKey = `${realPath.toLowerCase()}#${stamp}`;
+  if (manualClassCache.has(cacheKey)) {
+    const cached = manualClassCache.get(cacheKey);
+    return cached === null ? undefined : { ...cached };
+  }
+  /** Remember one outcome (including "not a shell") and return it. */
+  const remember = (entry) => {
+    if (manualClassCache.size > 32) manualClassCache.clear();
+    manualClassCache.set(cacheKey, entry ?? null);
+    return entry;
+  };
   // Probe a version to confirm it really runs (guards against a bogus binary).
   let version = '';
   let probedVersion = false;
@@ -1167,16 +1414,16 @@ function classifyManualShell(realPath) {
     }
   } catch {
     // If the name does not look like a shell AND the probe failed, refuse it.
-    if (!isPs && !looksBash) return undefined;
+    if (!isPs && !looksBash) return remember(undefined);
   }
   if (isPs) {
-    return { path: realPath, id: 'custom-pwsh', label: base, kind: 'powershell', dialect: 'powershell', compatible: true, source: 'custom', version };
+    return remember({ path: realPath, id: 'custom-pwsh', label: base, kind: 'powershell', dialect: 'powershell', compatible: true, source: 'custom', version });
   }
   // bash-family: accept a bash-ish NAME, or a binary whose --version had a
   // real version number. A random binary that neither looks like bash nor
   // reports a version is refused.
-  if (!looksBash && !probedVersion) return undefined;
-  return { path: realPath, id: 'custom', label: base, kind: 'bash', compatible: true, source: 'custom', version };
+  if (!looksBash && !probedVersion) return remember(undefined);
+  return remember({ path: realPath, id: 'custom', label: base, kind: 'bash', compatible: true, source: 'custom', version });
 }
 
 /**
@@ -1688,14 +1935,11 @@ async function readJson(req, limit = 16 * 1024) {
  * @param {import('@deepseek-ai/cordis').Context} ctx - the plugin context.
  * @param {Record<string, unknown>} config - the row config.
  * @param {boolean} refresh - bypass the discovery cache.
- * @param {boolean} settle - wait for the registry scan (explicit rescan only).
+ * @param {boolean} settle - wait for the scans (explicit rescan only).
  * @returns {Promise<object>} the payload.
  */
 async function statePayload(ctx, config, refresh, settle = false) {
-  if (settle) {
-    await uninstallLocationsSettled();
-    refresh = true;
-  }
+  if (settle) refresh = true; // `discoverShells(true)` re-runs and awaits both scans.
   const shells = withVersions(await discoverShells(refresh));
   const selected = readSelection();
   const decision = resolveShell(config, shells);
@@ -1752,6 +1996,13 @@ async function statePayload(ctx, config, refresh, settle = false) {
       agentsAttached: diagnostics.attached,
       toolMounted: diagnostics.tool,
       error: diagnostics.error,
+    },
+    // What the reply had to leave out because a probe is still running. The page
+    // re-reads while something is pending instead of blocking on it, which is
+    // what keeps this endpoint in the low milliseconds even on a cold start.
+    pending: {
+      scan: registryScanPending() || wslScanPending(),
+      versions: versionsPending(shells),
     },
   };
 }
@@ -1857,7 +2108,11 @@ function registerRoutes(ctx, config) {
             refilterTools();
             return json(res, 200, await statePayload(ctx, config, false));
           }
-          const shells = await discoverShells(true);
+          // Saving a choice does not need a fresh scan: the paths in the request
+          // came from the list the page just rendered, and a fresh scan would
+          // spend ~3 s on hive queries for nothing (that is what the rescan
+          // button is for). `pending` in the reply covers a scan still running.
+          const shells = await discoverShells(false);
           const customPath = typeof body?.path === 'string' ? body.path.trim() : '';
           const hit = findByPath(shells, customPath, body?.distro);
           if (hit === undefined) {
@@ -2372,23 +2627,29 @@ export function apply(ctx, config) {
       };
     }, 'dsh-shell-switch: terminal controller integration');
   });
-  // Warm the registry scan and the version cache at mount so the first visit to
-  // the Settings page is answered from cache instead of waiting for them.
+  // Warm the probe caches at mount so the first visit to the Settings page is
+  // answered from memory instead of spawning anything. Every step below is
+  // asynchronous — a synchronous probe here would freeze the whole host (and
+  // with it the page that is waiting to be served) for the duration.
   ctx.effect(() => {
     let cancelled = false;
-    uninstallLocations();
+    void ensureRegistryScan();
     const timer = setTimeout(() => {
       if (cancelled) return;
       void (async () => {
         try {
-          // Distro presence first: it decides which WSL entries exist and
-          // whether each can run bash at all.
-          const distros = wslDistros();
-          for (const distro of distros) probeDistroBash(distro);
-          if (cancelled) return;
           const shells = await discoverShells(true);
+          if (cancelled) return;
+          // Whether each distro can run bash at all. A stopped one boots its VM
+          // for this (4.7 s measured), which is exactly why it happens here and
+          // not on a request.
+          for (const distro of wslDistros()) {
+            if (cancelled) return;
+            await probeDistroBash(distro);
+          }
           for (const shell of shells) {
-            if (shell.compatible) probeVersion(shell);
+            if (cancelled) return;
+            if (shell.compatible) await probeVersion(shell);
           }
           if (cancelled) return;
           // Drop the cached list so the page's next read reflects the probes.

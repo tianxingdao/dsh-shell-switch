@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **The Shell settings page opens immediately.** It used to sit on "detecting
+  local shells" for seconds because the host probed synchronously — one `reg
+  query /s` per hive (~3 s), a stopped WSL distro's first `bash -c` (4.7 s
+  measured) and each shell's `--version` all ran on the event loop, so even the
+  already-computed response could not be written until the last probe finished.
+  Every probe now spawns asynchronously, the HTTP surface only reads a cache,
+  and the reply reports what it had to leave out (`pending`) so the page comes
+  back for it. The same page now answers in ~45 ms cold and ~4 ms warm; the
+  first load of the day also starts from the previous run's results, which are
+  persisted in `$DSH_HOME/shell-switch-scan.json`.
+- **The page no longer flashes an empty screen.** It paints the last list this
+  browser rendered (kept in `localStorage`) and replaces it with the live one as
+  soon as it arrives.
+- **Saving a shell no longer triggers a full rescan** of the registry (the
+  rescan button still does). The path came from the list the page had just
+  rendered, so the ~3 s was spent for nothing.
+- **Manually-added shell paths are validated once**, not on every page load: the
+  `--version` probe that guards against a bogus binary is memoised against the
+  file's mtime and size.
+
 ## [0.4.5] — 2026-11-30
 
 ### Fixed
