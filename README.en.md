@@ -207,6 +207,22 @@ With [`dsh-better-sidebar`](https://github.com/omdsh-dev/DSH-better-sidebar) ins
 
 When `dsh-better-sidebar` is installed, this page also shows **New sidebar terminals follow this shell selection**, enabled by default. The terminal dropdown lists the same detected shells (including separate WSL distributions); following affects only newly opened terminals, and an explicit terminal-dropdown selection takes precedence. If better-sidebar is absent the checkbox is hidden and the rest of the plugin is unaffected; installing it later activates the integration automatically.
 
+### Advanced settings per shell
+
+**Advanced settings for this shell**, below the selector, applies to **whichever entry the dropdown currently shows**. It is stored per `path#distro`, so entries do not affect each other, and it covers foreground calls, background jobs and promoted jobs alike.
+
+| Field | Effect | Example |
+|---|---|---|
+| Display name | Renames the picker entry (empty keeps the detected name) | `JDK 17 bash` |
+| Hide from the picker | Collapses the entry in the list; an already saved choice keeps working | hiding `cmd.exe` / Windows PowerShell |
+| Extra arguments | Inserted at the position each dialect expects (see below) | `--noprofile`, `--norc`, `-l` |
+| Environment | `KEY=VALUE`, one per line, merged into that shell's process environment | `MSYS=winsymlinks:nativestrict`, `JAVA_HOME=...` |
+| PATH prefixes | One directory per line, prepended to `PATH` (case-insensitive) | `C:\tools\bin` |
+
+Where the arguments land differs per dialect: bundled Niubash before `--ec`, plain bash before `-c`, WSL after `bash` inside the distribution (with the environment applied through `env`), PowerShell before `-NoLogo`. A mistake cannot make a shell unusable — every value is capped (16 arguments, 32 variables, 12 PATH entries) and an invalid `KEY` is dropped.
+
+The settings live in `%DSH_HOME%\shell-switch.json` under `shellConfigs`; **Clear** deletes that entry.
+
 ### Embedded Niubash (bundled bash, cross-platform)
 
 The plugin can **carry its own bash** so a machine with no bash at all works out of the box:
@@ -341,7 +357,16 @@ Resolution order: the Settings choice → `shellPath` → `shell` → auto-detec
   },
   "followTerminal": true,
   "autoCleanup": true,
-  "autoCleanupKeep": 50
+  "autoCleanupKeep": 50,
+  "shellConfigs": {
+    "<shell path>#<distro>": {
+      "label": "JDK 17 bash",
+      "hidden": false,
+      "args": ["--noprofile"],
+      "env": { "JAVA_HOME": "C:\\jdk17" },
+      "pathPrepend": ["C:\\tools\\bin"]
+    }
+  }
 }
 ```
 
@@ -362,6 +387,7 @@ Host-internal endpoints, reachable only from the same origin (used by the Settin
 | `POST` | `/api/dsh-shell-switch/select` | `{ "path": "…" }` to select; `{ "action": "reset" }` to reset |
 | `POST` | `/api/dsh-shell-switch/custom/add` | `{ "path": "…" }` validate and add a manual path to the picker without selecting it |
 | `POST` | `/api/dsh-shell-switch/custom/remove` | `{ "path": "…" }` remove a manual picker entry |
+| `POST` | `/api/dsh-shell-switch/shell/config` | `{ "path": "…", "distro": "…", "config": { "label", "hidden", "args", "env", "pathPrepend" } }` store one shell's advanced settings; an empty `config` clears them |
 | `POST` | `/api/dsh-shell-switch/terminal/follow` | `{ "follow": true }` enable/disable terminal following; persists across restarts |
 | `GET` | `/api/dsh-shell-switch/jobs?session=<id>` | Background jobs grouped: this conversation + others |
 | `GET` | `/api/dsh-shell-switch/jobs?all=1` | All background jobs (flat list) |
@@ -510,10 +536,37 @@ A second kind of `Win32 5` appears on the lock file under `%TEMP%\dsh-acl-locks`
 
 Logs: `%TEMP%\dsh-shell-switch-debug.log` (written only on mount, tool activation and pwsh filtering).
 
+## Tests
+
+`npm test` runs two files; `npm run check` runs them plus the packaging check.
+
+**`test/matrix.test.mjs` — the shell × sandbox × execution-path matrix**
+
+| | foreground `bash` | background `bg_start` | timeout promotion |
+|---|---|---|---|
+| Bundled Niubash | `[exe, --ec, base64]`, command restored byte for byte | same (writes to an inherited fd, no self-redirect) | same argv, process handed to the job manager |
+| Git Bash / MSYS2 / Cygwin | `[exe, -c, cmd]` | same + self-redirect + `usr/bin`, `mingw64/bin` on PATH | same as foreground |
+| WSL distribution | `wsl [-d X] bash -lc`, command and cwd translated to `/mnt/<drive>/...` | same | same as foreground |
+| pwsh / Windows PowerShell | base64 source over stdin with `-Command` | base64 folded into `-Command` (no stdin) | same as foreground |
+
+The sandbox mode (`read-only` / `workspace-write` / `danger-full-access`) changes none of those cells: a mode only decides whether the command is wrapped in a confined runner, and the matrix asserts "argv identical under all three modes" so no mode can quietly change shell semantics.
+
+It also covers:
+
+- **payload fidelity** — quotes, metacharacters, `$(…)` and non-ASCII survive on both paths for every dialect;
+- **what a sandbox failure says** — `SANDBOX_PREPARATION_FAILED` is classified, the path extracted, the hint offers the `icacls` check, the `takeown` repair and the `danger-full-access` way out, and the same error never gets the hint twice; a temp-lock failure takes the separate `TEMP` route;
+- **where advanced settings land** — argument position per dialect, environment and PATH merging (case-insensitive `Path`/`PATH`), capping and dropping of invalid values;
+- **a real run** — every shell present on this machine executes a command through the argv the plugin built, in both the foreground and detached form; a missing shell or an environment that forbids spawning is skipped with the reason stated.
+
+**`test/background.test.mjs`** — the adoption path of the job manager (log mirroring, no duplicated output, normal and failed settlement, `bg_kill`, host-restart reconciliation).
+
+The Windows ACL kernel enforcement itself is not in the matrix: that belongs to the harness sandbox. The plugin's side of that contract is the classification and repair guidance, and that is what is tested.
+
 ## Development
 
 - After an edit: `plugin_manager set_plugin` with `false` then `true` triggers a hot reload (the client half needs a page refresh);
-- Syntax check: `npm run check` (equivalent to `node --check index.js && node --check client.js`);
+- Syntax check: `npm run check` (syntax + packaging integrity + `npm test`);
+- Tests: `npm test`;
 - Debug endpoint: `GET /api/dsh-shell-switch/state` (on the machine running DSH).
 
 ## License

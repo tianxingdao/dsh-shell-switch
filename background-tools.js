@@ -116,6 +116,9 @@ export function buildBackgroundTools(deps) {
         dialect: resolved.dialect,
         shellDialect: resolved.dialect,
         extraPath: resolved.extraPath,
+        // The shell's advanced settings, so the job sees the same environment
+        // a foreground command in that shell would.
+        env: resolved.env,
         wslDistro: resolved.wslDistro,
         wslLauncher: resolved.wslLauncher,
       });

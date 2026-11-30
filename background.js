@@ -499,6 +499,7 @@ export class BackgroundSessions {
    * @param {string} [input.shellLabel] - which shell ran it.
    * @param {string} [input.sessionId] - the owning conversation id.
    * @param {string} [input.sessionCwd] - the owning conversation's cwd.
+   * @param {Record<string, string>} [input.env] - extra environment variables for the child.
    * @returns {object} the public job snapshot.
    */
   start(input) {
@@ -516,7 +517,10 @@ export class BackgroundSessions {
     // by the caller from the resolved shell dialect.
     const selfRedirect = input.selfRedirect === true;
     let spawnArgv = input.argv;
-    let spawnEnv = { ...process.env };
+    // Per-shell advanced settings: the caller passes the same env map the
+    // foreground executor uses, so a job sees the variables and PATH prefix its
+    // shell is configured with.
+    let spawnEnv = { ...process.env, ...(input.env ?? {}) };
     // Extra PATH dirs (e.g. Git Bash's usr/bin + mingw64/bin) so a detached
     // Git Bash still finds its own coreutils (`sleep`, `ls`, `date`, …).
     if (Array.isArray(input.extraPath) && input.extraPath.length > 0) {

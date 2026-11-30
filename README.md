@@ -175,6 +175,22 @@ bash: {
 
 安装 `dsh-better-sidebar` 后，本页还会显示「**新建侧边终端跟随这里的 Shell 选择**」，默认勾选。终端下拉列出同一份检测结果（含独立的 WSL 发行版）；跟随只影响新建终端，在终端下拉里手动选择仍优先。未安装 better-sidebar 时勾选框隐藏，其余功能不受影响；之后再安装会自动接入。
 
+### 每个 shell 的高级配置
+
+选择器下方「**此 shell 的高级配置**」作用于**下拉框当前显示的那一个** shell，按 `路径#发行版` 单独保存，互不影响；前台命令、后台任务、超时接管一视同仁。
+
+| 项目 | 作用 | 例子 |
+|---|---|---|
+| 显示名 | 改掉选择器里显示的名字（留空则用检测到的） | `JDK 17 bash` |
+| 在选择器中隐藏 | 条目从列表里收起，但已保存的选择仍然生效 | 藏掉 `cmd.exe` / Windows PowerShell |
+| 附加参数 | 插到该方言约定的位置（见下） | `--noprofile`、`--norc`、`-l` |
+| 环境变量 | `KEY=VALUE`，一行一个，合并进该 shell 的进程环境 | `MSYS=winsymlinks:nativestrict`、`JAVA_HOME=...` |
+| PATH 前缀 | 一行一个目录，追加到 `PATH` 最前面（大小写不敏感） | `C:\tools\bin` |
+
+附加参数的落点按方言区分：内置 Niubash 在 `--ec` 之前，普通 bash 在 `-c` 之前，WSL 在发行版内的 `bash` 之后（并同时用 `env` 生效环境变量），PowerShell 在 `-NoLogo` 之前。设错了不会让 shell 起不来：所有值都会裁剪（参数 16 条、环境变量 32 条、PATH 12 条），非法 `KEY` 直接丢弃。
+
+高级配置存在 `%DSH_HOME%\shell-switch.json` 的 `shellConfigs` 字段里；「清除」即删除该条目。
+
 ### 内置 Niubash（自带 bash，跨平台）
 
 插件可以**自带一份 bash**，让机器上没装任何 bash 也能开箱即用：
@@ -346,7 +362,16 @@ profile patch 中的 `shell-switch` 行：
   },
   "followTerminal": true,
   "autoCleanup": true,
-  "autoCleanupKeep": 50
+  "autoCleanupKeep": 50,
+  "shellConfigs": {
+    "<shell 路径>#<发行版>": {
+      "label": "JDK 17 bash",
+      "hidden": false,
+      "args": ["--noprofile"],
+      "env": { "JAVA_HOME": "C:\\jdk17" },
+      "pathPrepend": ["C:\\tools\\bin"]
+    }
+  }
 }
 ```
 
@@ -365,6 +390,7 @@ Host 内部接口，仅同源页面可访问（供设置页使用；通过局域
 | `POST` | `/api/dsh-shell-switch/select` | `{ "path": "…" }` 选择；`{ "action": "reset" }` 恢复默认 |
 | `POST` | `/api/dsh-shell-switch/custom/add` | `{ "path": "…" }` 校验并添加手动路径到选择器，不自动选中 |
 | `POST` | `/api/dsh-shell-switch/custom/remove` | `{ "path": "…" }` 移除手动添加的选择器条目 |
+| `POST` | `/api/dsh-shell-switch/shell/config` | `{ "path": "…", "distro": "…", "config": { "label", "hidden", "args", "env", "pathPrepend" } }` 保存某个 shell 的高级配置；`config` 为空即清除 |
 | `POST` | `/api/dsh-shell-switch/terminal/follow` | `{ "follow": true }` 开关终端跟随；重启后仍有效 |
 | `GET` | `/api/dsh-shell-switch/jobs?session=<id>` | 本会话 + 其它会话分组的后台任务 |
 | `GET` | `/api/dsh-shell-switch/jobs?all=1` | 全部后台任务（扁平列表） |
@@ -512,10 +538,37 @@ icacls "D:\_workspace\你的目录" /grant "%USERNAME%":(OI)(CI)F /T
 
 日志：`%TEMP%\dsh-shell-switch-debug.log`（只在挂载、工具激活、屏蔽时写入）。
 
+## 测试
+
+`npm test` 跑两个文件，`npm run check` 会把它们一起跑完再校验打包完整性。
+
+**`test/matrix.test.mjs` ——「Shell × 沙箱 × 执行方式」矩阵**
+
+| | 前台 `bash` | 后台 `bg_start` | 超时接管 |
+|---|---|---|---|
+| 内置 Niubash | `[exe, --ec, base64]`，命令逐字节还原 | 同左（可靠写继承 fd，无需自重定向） | 与前台同 argv，进程交给后台管理器 |
+| Git Bash / MSYS2 / Cygwin | `[exe, -c, cmd]` | 同左 + 自重定向 + `usr/bin`、`mingw64/bin` 进 PATH | 同前台 |
+| WSL 发行版 | `wsl [-d X] bash -lc`，命令与工作目录翻译成 `/mnt/<盘>/...` | 同左 | 同前台 |
+| pwsh / Windows PowerShell | `-Command` + base64 走 stdin | base64 折进 `-Command`（无 stdin） | 同前台 |
+
+沙箱模式（`read-only` / `workspace-write` / `danger-full-access`）不改变上面任何一格的 argv：模式只决定是否在命令外面套一层受限运行器，矩阵里显式断言了「三种模式下 argv 完全一致」，避免某一种模式跑出不同的 shell 语义。
+
+矩阵同时覆盖：
+
+- **命令载荷保真**：引号、元字符、`$(…)`、非 ASCII 在每种方言的两条执行路径上都逐字节还原；
+- **沙箱失败的表述**：`SANDBOX_PREPARATION_FAILED` 被识别、路径被取出、提示里给出 `icacls` 检查、`takeown` 修复与 `danger-full-access` 退路，且同一条错误不会重复追加；临时锁文件失败走另一套 `TEMP` 提示；
+- **高级配置的落点**：每种方言的参数插入位置、环境变量与 PATH 前缀的合并（`Path`/`PATH` 大小写不敏感）、裁剪与非法值丢弃；
+- **真实执行冒烟**：在本机存在的 shell 上用构建出的 argv 真跑一条命令（前台与后台两种形态各一次），本机没有或当前环境禁止起进程时自动跳过并说明原因。
+
+**`test/background.test.mjs`**：后台管理器的接管路径（日志镜像、已读输出不重复、正常/失败落定、`bg_kill`、宿主重启对账）。
+
+Windows ACL 的实际内核强制不在矩阵里——那是 harness 沙箱自己的职责，本插件只负责失败时的识别与修复指引。
+
 ## 开发
 
 - 修改后：`plugin_manager set_plugin` 先 `false` 再 `true` 触发热重载（客户端需刷新页面）；
-- 语法检查：`npm run check`（等价于 `node --check index.js && node --check client.js`）；
+- 语法检查：`npm run check`（语法 + 打包完整性 + `npm test`）；
+- 测试：`npm test`；
 - 调试端点：`GET /api/dsh-shell-switch/state`（在 DSH 进程所在机器上）。
 
 ## License

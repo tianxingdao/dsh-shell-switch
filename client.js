@@ -95,6 +95,21 @@ window.__ModuleLoader__.load({
       sandbox: 'Sandbox',
       sandboxHint: 'Commands still run under the session file policy; the sandbox is not changed by this page.',
       refresh: 'Rescan',
+      advTitle: 'Advanced settings for this shell',
+      advHint: 'Applies to every command this shell runs — foreground and background alike. Other shells keep their own.',
+      advLabel: 'Display name',
+      advLabelPlaceholder: 'e.g. JDK 17 bash (empty: the detected name)',
+      advHidden: 'Hide this entry from the picker',
+      advArgs: 'Extra arguments (one per line)',
+      advArgsPlaceholder: '--noprofile\n--norc',
+      advEnv: 'Extra environment (KEY=VALUE, one per line)',
+      advEnvPlaceholder: 'MSYS=winsymlinks:nativestrict',
+      advPath: 'PATH prefixes (one directory per line)',
+      advPathPlaceholder: 'C:\\tools\\bin',
+      advSave: 'Save advanced',
+      advClear: 'Clear',
+      advSaved: 'Advanced settings saved.',
+      advIgnored: 'ignored (no KEY=VALUE): ',
       save: 'Save',
       saving: 'Saving…',
       reset: 'Use default',
@@ -229,6 +244,21 @@ window.__ModuleLoader__.load({
       sandbox: '沙箱',
       sandboxHint: '命令仍受会话文件策略约束；本页不会改动沙箱设置。',
       refresh: '重新扫描',
+      advTitle: '此 shell 的高级配置',
+      advHint: '作用于这个 shell 的所有命令（前台与后台），其它 shell 互不影响。',
+      advLabel: '显示名',
+      advLabelPlaceholder: '例如 JDK 17 bash（留空则用检测到的名字）',
+      advHidden: '在选择器中隐藏这个条目',
+      advArgs: '附加参数（一行一个）',
+      advArgsPlaceholder: '--noprofile\n--norc',
+      advEnv: '环境变量（KEY=VALUE，一行一个）',
+      advEnvPlaceholder: 'MSYS=winsymlinks:nativestrict',
+      advPath: 'PATH 前缀（一行一个目录）',
+      advPathPlaceholder: 'C:\\tools\\bin',
+      advSave: '保存高级配置',
+      advClear: '清除',
+      advSaved: '高级配置已保存。',
+      advIgnored: '已忽略（缺少 KEY=VALUE）：',
       save: '保存',
       saving: '保存中…',
       reset: '恢复默认',
@@ -366,6 +396,41 @@ window.__ModuleLoader__.load({
       return { path: value.slice(0, index), distro: value.slice(index + 1) };
     }
 
+    /** Split a textarea value into non-empty trimmed lines. */
+    function lines(text) {
+      return String(text ?? '')
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+    }
+
+    /**
+     * Parse `KEY=VALUE` lines into an env object.
+     * @param {string} text - the textarea value.
+     * @returns {{ env: Record<string, string>, ignored: string[] }} parsed values and ignored lines.
+     */
+    function parseEnvLines(text) {
+      const env = {};
+      const ignored = [];
+      for (const line of lines(text)) {
+        const index = line.indexOf('=');
+        const key = index > 0 ? line.slice(0, index).trim() : '';
+        if (key.length === 0 || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+          ignored.push(line);
+          continue;
+        }
+        env[key] = line.slice(index + 1);
+      }
+      return { env, ignored };
+    }
+
+    /** Render an env object back into `KEY=VALUE` lines. */
+    function envLines(env) {
+      return Object.entries(env ?? {})
+        .map(([key, value]) => `${key}=${value}`)
+        .join('\n');
+    }
+
     /** Resolve the API prefix against the page's base so sub-path deployments work. */
     function apiBase() {
       const fallback = '/api/dsh-shell-switch';
@@ -403,6 +468,20 @@ window.__ModuleLoader__.load({
         fontSize: '13px',
       },
       row: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' },
+      textarea: {
+        width: '100%',
+        boxSizing: 'border-box',
+        minHeight: '56px',
+        padding: '8px 10px',
+        borderRadius: '8px',
+        border: '1px solid var(--dsw-alias-border-l1)',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        color: 'var(--dsw-alias-label-primary)',
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+        fontSize: '12px',
+        lineHeight: 1.5,
+        resize: 'vertical',
+      },
       input: {
         flex: '1 1 260px',
         minWidth: '200px',
@@ -489,6 +568,10 @@ window.__ModuleLoader__.load({
       const retryTimer = React.useRef(null);
       const retries = React.useRef(0);
       const mounted = React.useRef(true);
+      // Per-shell advanced settings, edited for the entry the dropdown shows.
+      const [adv, setAdv] = React.useState({ label: '', hidden: false, args: '', env: '', pathPrepend: '' });
+      const [advMsg, setAdvMsg] = React.useState(null);
+      const advApplied = React.useRef(null);
 
       /** Install or remove the embedded Niubash, then refresh the shell list. */
       const embeddedAction = async (action) => {
@@ -642,6 +725,67 @@ window.__ModuleLoader__.load({
         };
       }, []);
 
+      // Load the advanced settings of whichever entry the dropdown shows. The
+      // pending value guards against a background re-read wiping edits in
+      // progress: only a *change of shell* refills the form.
+      React.useEffect(() => {
+        if (advApplied.current === activeValue) return;
+        advApplied.current = activeValue;
+        const shell = Array.isArray(state?.shells)
+          ? state.shells.find((entry) => optionValue(entry) === activeValue)
+          : undefined;
+        const stored = shell?.advanced ?? {};
+        setAdv({
+          label: typeof stored.label === 'string' ? stored.label : '',
+          hidden: stored.hidden === true,
+          args: Array.isArray(stored.args) ? stored.args.join('\n') : '',
+          env: envLines(stored.env),
+          pathPrepend: Array.isArray(stored.pathPrepend) ? stored.pathPrepend.join('\n') : '',
+        });
+        setAdvMsg(null);
+      }, [activeValue, state]);
+
+      /** Store (or clear) the advanced settings of the shown entry. */
+      const saveAdvanced = async (clear) => {
+        const shell = Array.isArray(state?.shells)
+          ? state.shells.find((entry) => optionValue(entry) === activeValue)
+          : undefined;
+        if (shell === undefined) return;
+        setBusy(true);
+        setError(null);
+        setAdvMsg(null);
+        try {
+          const parsed = clear === true ? { env: {}, ignored: [] } : parseEnvLines(adv.env);
+          const next = await request('/shell/config', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              path: shell.path,
+              distro: shell.distro,
+              config: clear === true
+                ? {}
+                : {
+                  label: adv.label,
+                  hidden: adv.hidden,
+                  args: lines(adv.args),
+                  env: parsed.env,
+                  pathPrepend: lines(adv.pathPrepend),
+                },
+            }),
+          });
+          setState(next);
+          writeStateCache(next);
+          advApplied.current = null; // refill from what the host actually stored
+          setAdvMsg(parsed.ignored.length > 0
+            ? `${t('advSaved')} · ${t('advIgnored')}${parsed.ignored.join(' , ')}`
+            : t('advSaved'));
+        } catch (failure) {
+          setError(`${t('loadFailed')}：${failure.message}`);
+        } finally {
+          setBusy(false);
+        }
+      };
+
       const save = async () => {
         if (draft === '') return;
         setBusy(true);
@@ -752,7 +896,14 @@ window.__ModuleLoader__.load({
         return h('div', { style: styles.page }, h('p', { style: styles.description }, busy || error === null ? t('loading') : error));
       }
 
-      const shells = Array.isArray(state.shells) ? state.shells : [];
+      const all = Array.isArray(state.shells) ? state.shells : [];
+      const currentValue = optionValue(state.selected ?? {});
+      const activeValue = draft === '' ? currentValue : draft;
+      // An entry hidden through its advanced settings stays out of the picker
+      // unless it is the one currently chosen — hiding the active shell would
+      // look like an empty selector.
+      const keep = (shell) => shell.hidden !== true || optionValue(shell) === activeValue;
+      const shells = all.filter(keep);
       const isPs = (shell) => shell.dialect === 'powershell' || shell.kind === 'powershell';
       const isEmbedded = (shell) => shell.id === 'embedded-niu' || shell.source === 'embedded';
       const isManual = (shell) => shell.manual === true;
@@ -764,7 +915,7 @@ window.__ModuleLoader__.load({
       const compatible = shells.filter((shell) => shell.compatible === true && !isPs(shell) && !isEmbedded(shell) && !isManual(shell));
       const powershell = shells.filter((shell) => shell.compatible === true && isPs(shell) && !isManual(shell));
       const others = shells.filter((shell) => shell.compatible !== true);
-      const currentValue = optionValue(state.selected ?? {});
+      const activeShell = all.find((shell) => optionValue(shell) === activeValue) ?? null;
       const dirty = draft !== currentValue;
 
       const groups = [];
@@ -813,6 +964,62 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', style: styles.primary, disabled: busy || !dirty, onClick: save }, busy ? t('saving') : t('save')),
           h('button', { type: 'button', style: styles.button, disabled: busy, onClick: reset }, t('reset')),
           h('button', { type: 'button', style: styles.button, disabled: busy, onClick: () => load(false, true) }, t('refresh'))),
+        // Advanced settings of the entry the dropdown shows: a display name,
+        // hiding it from the list, extra arguments, extra environment and PATH
+        // prefixes. Collapsed by default so the page stays short.
+        activeShell !== null
+          ? h('details', { style: styles.field },
+            h('summary', { style: styles.label }, t('advTitle')),
+            h('p', { style: styles.hint }, t('advHint')),
+            h('label', { style: styles.label, htmlFor: 'shell-adv-label' }, t('advLabel')),
+            h('input', {
+              id: 'shell-adv-label',
+              type: 'text',
+              style: styles.input,
+              placeholder: t('advLabelPlaceholder'),
+              value: adv.label,
+              spellCheck: false,
+              onChange: (event) => setAdv({ ...adv, label: event.target.value }),
+            }),
+            h('label', { style: styles.toggle },
+              h('input', {
+                type: 'checkbox',
+                checked: adv.hidden,
+                onChange: (event) => setAdv({ ...adv, hidden: event.target.checked }),
+              }),
+              h('span', null, t('advHidden'))),
+            h('label', { style: styles.label, htmlFor: 'shell-adv-args' }, t('advArgs')),
+            h('textarea', {
+              id: 'shell-adv-args',
+              style: styles.textarea,
+              placeholder: t('advArgsPlaceholder'),
+              value: adv.args,
+              spellCheck: false,
+              onChange: (event) => setAdv({ ...adv, args: event.target.value }),
+            }),
+            h('label', { style: styles.label, htmlFor: 'shell-adv-env' }, t('advEnv')),
+            h('textarea', {
+              id: 'shell-adv-env',
+              style: styles.textarea,
+              placeholder: t('advEnvPlaceholder'),
+              value: adv.env,
+              spellCheck: false,
+              onChange: (event) => setAdv({ ...adv, env: event.target.value }),
+            }),
+            h('label', { style: styles.label, htmlFor: 'shell-adv-path' }, t('advPath')),
+            h('textarea', {
+              id: 'shell-adv-path',
+              style: styles.textarea,
+              placeholder: t('advPathPlaceholder'),
+              value: adv.pathPrepend,
+              spellCheck: false,
+              onChange: (event) => setAdv({ ...adv, pathPrepend: event.target.value }),
+            }),
+            h('div', { style: styles.row },
+              h('button', { type: 'button', style: styles.primary, disabled: busy, onClick: () => saveAdvanced(false) }, t('advSave')),
+              h('button', { type: 'button', style: styles.button, disabled: busy, onClick: () => saveAdvanced(true) }, t('advClear'))),
+            advMsg !== null ? h('p', { style: styles.message }, advMsg) : null)
+          : null,
         betterSidebar
           ? h('div', { style: styles.field },
             h('label', { style: styles.toggle },

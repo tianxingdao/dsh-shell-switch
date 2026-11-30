@@ -1,0 +1,320 @@
+/**
+ * dsh-shell-switch — shell argv builders, and the per-shell advanced config
+ * they consume.
+ *
+ * Everything here is pure: no Cordis context, no process spawning, no file
+ * system. That is deliberate. The "which argv runs this command in which shell"
+ * decision is the part most likely to regress, and the part a stuck user is
+ * least able to see, so it is kept importable from a test and covered by
+ * `test/argv.test.mjs` across the shell × sandbox × execution-path matrix.
+ *
+ * @module dsh-shell-switch/argv
+ */
+
+import path from 'node:path';
+
+/**
+ * Bootstrap that reads UTF-8 source from stdin and runs it in a script block.
+ *
+ * The source never appears on the command line: a quoting mistake becomes a
+ * syntax error instead of executing part of the command, and non-ASCII text
+ * survives intact. `-EncodedCommand` is not used because it would need UTF-16.
+ */
+export const POWERSHELL_STDIN_BOOTSTRAP =
+  "$__dsh_source = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String([Console]::In.ReadToEnd())); "
+  + '& ([ScriptBlock]::Create($__dsh_source))';
+
+/**
+ * Prologue that makes PowerShell's output and native-command encoding UTF-8.
+ *
+ * Without it, output from a non-ASCII path or a native program is decoded as
+ * the OEM code page and arrives as mojibake. `UTF8Encoding($false)` keeps a BOM
+ * off any stdin a native child would receive.
+ */
+export const POWERSHELL_UTF8_PREFACE =
+  "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+  + "if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }";
+
+/** Is this shell a PowerShell dialect rather than bash? */
+export function isPowerShell(shell) {
+  return shell?.dialect === 'powershell' || shell?.kind === 'powershell';
+}
+
+/**
+ * Is this the WSL launcher (`%SystemRoot%\System32\wsl.exe`)?
+ *
+ * That binary does not run bash on Windows: it starts bash inside the default
+ * WSL distro, where `C:\` does not exist. Everything Windows passes it must be
+ * rewritten first.
+ * @param {Record<string, unknown>} shell - the resolved shell.
+ * @returns {boolean} true when the command has to be translated for WSL.
+ */
+export function isWslLauncher(shell) {
+  if (shell?.id === 'wsl') return true;
+  const resolved = String(shell?.path ?? '').replace(/\\/g, '/').toLowerCase();
+  return /\/windows\/system32\/bash\.exe$/.test(resolved) || /\/windows\/system32\/wsl\.exe$/.test(resolved);
+}
+
+/**
+ * Is this the embedded Niubash launcher? It runs bash, but its argv is the
+ * encoded-command handoff `[niu, '--ec', base64]` instead of `-c`, which the
+ * project documents as the agent-safe way to pass a command through layers.
+ * @param {Record<string, unknown>} shell - the resolved shell.
+ * @returns {boolean} whether to use the `--ec` form.
+ */
+export function isNiu(shell) {
+  return shell?.dialect === 'niu' || shell?.id === 'embedded-niu';
+}
+
+/**
+ * Translate a Windows path to its WSL form: `C:\a\b` becomes `/mnt/c/a/b`.
+ * Already-POSIX paths, UNC paths and anything unparsable pass through unchanged.
+ * @param {string} value - the Windows path.
+ * @returns {string} the path usable inside WSL.
+ */
+export function toWslPath(value) {
+  const match = /^([A-Za-z]):[\\/](.*)$/.exec(value);
+  if (match === null) return value;
+  return `/mnt/${match[1].toLowerCase()}/${match[2].replace(/\\/g, '/')}`;
+}
+
+/**
+ * The bin directories a Windows bash needs on PATH when launched detached (its
+ * `usr/bin` holds the coreutils, `mingw64/bin` the winpty/helpers). Derived from
+ * `<root>/usr/bin/bash.exe` → [`<root>/usr/bin`, `<root>/mingw64/bin`]. Returns
+ * undefined for a path that does not look like a Git/MSYS tree.
+ * @param {string} bashPath - the bash.exe path.
+ * @returns {string[] | undefined} extra PATH directories.
+ */
+export function bashExtraPath(bashPath) {
+  const normalized = String(bashPath ?? '');
+  const match = /^(.*)[\\/]usr[\\/]bin[\\/]bash\.exe$/i.exec(normalized);
+  if (match === null) return undefined;
+  const binDir = path.dirname(normalized);
+  const root = path.dirname(path.dirname(binDir)); // <root>
+  return [binDir, path.join(root, 'mingw64', 'bin')];
+}
+
+/** The key one shell's advanced config is stored under (`path#distro`). */
+export function shellConfigKey(shell) {
+  return `${String(shell?.path ?? '').toLowerCase()}#${String(shell?.distro ?? '').toLowerCase()}`;
+}
+
+/** Limits on one shell's advanced config; a typo cannot make a spawn unusable. */
+const MAX_ARGS = 16;
+const MAX_ARG_LENGTH = 500;
+const MAX_ENV_ENTRIES = 32;
+const MAX_ENV_VALUE = 4000;
+const MAX_PATH_DIRS = 12;
+const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Coerce a stored (or posted) advanced config into its canonical shape.
+ *
+ * Only what is understood survives; anything else is dropped rather than passed
+ * to a spawn. Every list is trimmed and capped, environment keys must look like
+ * environment keys, and a display label is capped at what a picker row can show.
+ * @param {unknown} raw - the stored or posted value.
+ * @returns {{label: string, hidden: boolean, args: string[], env: Record<string, string>, pathPrepend: string[]}} the canonical config.
+ */
+export function normalizeShellConfig(raw) {
+  const source = raw !== null && typeof raw === 'object' ? raw : {};
+  const strings = (value, max) => (Array.isArray(value)
+    ? value
+      .filter((entry) => typeof entry === 'string' && entry.trim().length > 0)
+      .map((entry) => entry.trim().slice(0, MAX_ARG_LENGTH))
+      .slice(0, max)
+    : []);
+  const env = {};
+  const rawEnv = source.env !== null && typeof source.env === 'object' && !Array.isArray(source.env) ? source.env : {};
+  for (const [key, value] of Object.entries(rawEnv)) {
+    if (Object.keys(env).length >= MAX_ENV_ENTRIES) break;
+    if (typeof key !== 'string' || !ENV_KEY.test(key)) continue;
+    if (typeof value !== 'string') continue;
+    env[key] = value.slice(0, MAX_ENV_VALUE);
+  }
+  return {
+    label: typeof source.label === 'string' ? source.label.trim().slice(0, 120) : '',
+    hidden: source.hidden === true,
+    args: strings(source.args, MAX_ARGS),
+    env,
+    pathPrepend: strings(source.pathPrepend, MAX_PATH_DIRS),
+  };
+}
+
+/** Does this config change anything (i.e. is it worth storing)? */
+export function isEmptyShellConfig(config) {
+  const value = normalizeShellConfig(config);
+  return value.label.length === 0
+    && value.hidden === false
+    && value.args.length === 0
+    && Object.keys(value.env).length === 0
+    && value.pathPrepend.length === 0;
+}
+
+/** Find `PATH` in an env map without caring about its casing (`Path` on Windows). */
+function pathKeyOf(env) {
+  return Object.keys(env ?? {}).find((key) => key.toLowerCase() === 'path');
+}
+
+/**
+ * The environment one shell runs with: the caller's env, this shell's extra
+ * variables, and its PATH prefix.
+ *
+ * A prepended directory is joined with the machine's separator and lands in the
+ * existing `PATH` entry whatever its casing, because Windows treats `Path` and
+ * `PATH` as the same variable but a plain object does not.
+ * @param {Record<string, unknown>} shell - the resolved shell.
+ * @param {unknown} config - its advanced config (unnormalized is fine).
+ * @param {Record<string, string>} [base] - the env to layer on top of.
+ * @returns {Record<string, string>} the merged env.
+ */
+export function shellEnv(shell, config, base = {}) {
+  const advanced = normalizeShellConfig(config);
+  const merged = { ...(base ?? {}), ...advanced.env };
+  if (advanced.pathPrepend.length === 0) return merged;
+  const key = pathKeyOf(merged) ?? 'PATH';
+  const current = String(merged[key] ?? '');
+  merged[key] = current.length > 0
+    ? `${advanced.pathPrepend.join(path.delimiter)}${path.delimiter}${current}`
+    : advanced.pathPrepend.join(path.delimiter);
+  return merged;
+}
+
+/**
+ * Build the argv that runs one command through WSL.
+ *
+ * Two translations are required, because the child process is inside the
+ * distro: the command itself (absolute Windows paths written in the command
+ * must become `/mnt/<drive>/...`), and the working directory, which Windows
+ * resolves but Linux cannot. `-l` gives a login shell so the distro's PATH and
+ * aliases are present, matching what a terminal in WSL would see.
+ * @param {string} shellPath - the WSL launcher path.
+ * @param {string} command - the bash command source.
+ * @param {string} workdir - the host working directory.
+ * @param {string} [distro] - a specific distribution (`wsl -d`), or the default.
+ * @param {string[]} [extraArgs] - bash arguments inside the distro.
+ * @param {Record<string, string>} [env] - variables to set inside the distro.
+ * @returns {string[]} argv for the launcher.
+ */
+export function wslCommand(shellPath, command, workdir, distro, extraArgs = [], env = {}) {
+  const translated = command.replace(
+    /(^|[^\w:])([A-Za-z]):[\\/]([^\s'"`;|&<>()]*)/g,
+    (_match, prefix, drive, rest) => `${prefix}/mnt/${drive.toLowerCase()}/${rest.replace(/\\/g, '/')}`,
+  );
+  const cd = `cd ${JSON.stringify(toWslPath(workdir))} 2>/dev/null || cd ~`;
+  const target = typeof distro === 'string' && distro.length > 0 ? ['-d', distro] : [];
+  const vars = Object.entries(env).map(([key, value]) => `${key}=${value}`);
+  // Run the distro's bash explicitly as a login shell: `bash -lc <cmd>`.
+  // Do NOT pass `-l` to the WSL launcher itself — `wsl.exe -l` means "list
+  // distributions" and rejects `-c` with E_INVALIDARG. The `-l/-c` flags belong
+  // to bash inside the distro, so they go after `bash`.
+  // Extra variables go through `-e env`, which sets them for bash itself rather
+  // than only for a child of it.
+  const launcher = [...target, ...(vars.length > 0 ? ['-e', 'env', ...vars] : [])];
+  return [shellPath, ...launcher, 'bash', ...extraArgs, '-lc', `${cd} && ${translated}`];
+}
+
+/**
+ * The argv for one command under the embedded Niubash: UTF-8 source, base64,
+ * passed as `--ec`. This has no quoting layer, so a command can contain any
+ * shell metacharacter or quote and arrive verbatim.
+ * @param {string} exePath - the niu launcher.
+ * @param {string} command - the bash command source.
+ * @param {string[]} [extraArgs] - arguments inserted before `--ec`.
+ * @returns {string[]} argv.
+ */
+export function niuCommand(exePath, command, extraArgs = []) {
+  return [exePath, ...extraArgs, '--ec', Buffer.from(command, 'utf8').toString('base64')];
+}
+
+/**
+ * Build the argv and stdin for one PowerShell command.
+ *
+ * The source travels as base64 on stdin and is rebuilt into a script block, so
+ * a command can carry any quote or non-ASCII text without a quoting layer. The
+ * `-NoLogo -NoProfile -NonInteractive` flags keep a managed shell out of
+ * interactive and profile behaviour; `-NoProfile` is dropped when the user asks
+ * for their profile.
+ * A detached process has no stdin pipe, so its source is folded into
+ * `-Command` as base64 instead.
+ * @param {Record<string, unknown>} shell - the resolved PowerShell.
+ * @param {string} command - the PowerShell source.
+ * @param {{loadProfile?: boolean, extraArgs?: string[], detached?: boolean}} [options] - invocation shape.
+ * @returns {{argv: string[], stdin?: string}} the invocation.
+ */
+export function powershellCommand(shell, command, options = {}) {
+  const loadProfile = options.loadProfile === true;
+  const extraArgs = Array.isArray(options.extraArgs) ? options.extraArgs : [];
+  const source = `${POWERSHELL_UTF8_PREFACE}\n${command}`;
+  const flags = ['-NoLogo', loadProfile ? null : '-NoProfile', '-NonInteractive'].filter((flag) => flag !== null);
+  // Windows PowerShell 5.1: once the UTF-8 prologue has touched `[Console]`, its
+  // redirected `Console.In` no longer yields the piped source, and the bootstrap
+  // decodes an empty string. The 5.1 line therefore always carries the source in
+  // the command line; PowerShell 7 keeps the stdin handoff (no command-line
+  // length limit).
+  const embed = options.detached === true || /(^|[\\/])powershell\.exe$/i.test(String(shell.path ?? ''));
+  if (embed) {
+    const encoded = Buffer.from(source, 'utf8').toString('base64');
+    const bootstrap = `$__dsh_src = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${encoded}')); `
+      + '& ([ScriptBlock]::Create($__dsh_src))';
+    return { argv: [shell.path, ...extraArgs, ...flags, '-Command', bootstrap] };
+  }
+  return {
+    argv: [shell.path, ...extraArgs, ...flags, '-Command', POWERSHELL_STDIN_BOOTSTRAP],
+    stdin: Buffer.from(source, 'utf8').toString('base64'),
+  };
+}
+
+/**
+ * The argv, stdin and detached-launch facts for one command in one shell.
+ *
+ * This is the single place that decides how a shell is invoked. The executor
+ * (`bash` tool) and the background manager (`bg_start`) both go through it, so a
+ * shell behaves the same in the foreground and in the background; the matrix in
+ * `test/argv.test.mjs` covers every dialect on both paths.
+ * @param {Record<string, unknown>} shell - the resolved shell.
+ * @param {string} command - the command source.
+ * @param {object} [options] - invocation context.
+ * @param {string} [options.workdir] - working directory (translated for WSL).
+ * @param {boolean} [options.loadProfile] - keep the PowerShell profile.
+ * @param {boolean} [options.detached] - build a form that needs no stdin pipe.
+ * @param {unknown} [options.config] - this shell's advanced config.
+ * @param {string} [options.niuExe] - the embedded launcher, when it differs from `shell.path`.
+ * @returns {{argv: string[], stdin?: string, dialect: string, selfRedirect: boolean, extraPath?: string[], wslDistro?: string, wslLauncher?: string}} the invocation.
+ */
+export function shellArgv(shell, command, options = {}) {
+  const advanced = normalizeShellConfig(options.config);
+  const dir = options.workdir ?? process.cwd();
+  if (isPowerShell(shell)) {
+    const invocation = powershellCommand(shell, command, {
+      loadProfile: options.loadProfile === true,
+      extraArgs: advanced.args,
+      detached: options.detached === true,
+    });
+    return { ...invocation, dialect: 'powershell', selfRedirect: true };
+  }
+  if (isWslLauncher(shell)) {
+    return {
+      argv: wslCommand(shell.path, command, dir, shell.distro, advanced.args, advanced.env),
+      dialect: 'wsl',
+      selfRedirect: true,
+      wslDistro: shell.distro,
+      wslLauncher: shell.path,
+    };
+  }
+  if (isNiu(shell)) {
+    const exe = typeof options.niuExe === 'string' && options.niuExe.length > 0 ? options.niuExe : shell.path;
+    // Bundled Niu reliably writes to an inherited detached fd — no self-redirect.
+    return { argv: niuCommand(exe, command, advanced.args), dialect: 'niu', selfRedirect: false };
+  }
+  // Plain bash-family (Git Bash / MSYS2 / Cygwin). These need self-redirect
+  // (they don't write to an inherited detached fd), and a detached Git Bash
+  // needs its own coreutils dirs on PATH or `sleep`/`ls`/`date` go missing.
+  return {
+    argv: [shell.path, ...advanced.args, '-c', command],
+    dialect: 'bash',
+    selfRedirect: true,
+    extraPath: bashExtraPath(shell.path),
+  };
+}

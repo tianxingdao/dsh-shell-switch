@@ -26,6 +26,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import {
+  isNiu,
+  isPowerShell,
+  isWslLauncher,
+  isEmptyShellConfig,
+  normalizeShellConfig,
+  POWERSHELL_UTF8_PREFACE,
+  shellArgv,
+  shellConfigKey,
+  shellEnv,
+} from './argv.js';
 import { BackgroundSessions, DEFAULT_MAX_JOBS, DEFAULT_MAX_LOG_BYTES, DEFAULT_AUTO_CLEANUP_KEEP } from './background.js';
 import { buildBackgroundTools } from './background-tools.js';
 import { augmentAclFailure } from './acl-hint.js';
@@ -294,6 +305,7 @@ function readStore() {
   if (storeCache.at === stamp) return storeCache.value;
   let shell = null;
   let customPaths = [];
+  let shellConfigs = {};
   let followTerminal = true;
   let autoCleanup;
   let autoCleanupKeep;
@@ -311,6 +323,13 @@ function readStore() {
       if (Array.isArray(parsed?.customPaths)) {
         customPaths = parsed.customPaths.filter((p) => typeof p === 'string' && p.length > 0);
       }
+      if (parsed?.shellConfigs !== null && typeof parsed?.shellConfigs === 'object' && !Array.isArray(parsed.shellConfigs)) {
+        for (const [key, value] of Object.entries(parsed.shellConfigs)) {
+          if (typeof key !== 'string' || key.length === 0) continue;
+          const advanced = normalizeShellConfig(value);
+          if (!isEmptyShellConfig(advanced)) shellConfigs[key] = advanced;
+        }
+      }
       // Absent means enabled for existing installs; only an explicit false
       // disables terminal following.
       if (parsed?.followTerminal === false) followTerminal = false;
@@ -320,7 +339,7 @@ function readStore() {
       // A corrupt file behaves like an empty one.
     }
   }
-  storeCache = { at: stamp, value: { shell, customPaths, followTerminal, autoCleanup, autoCleanupKeep } };
+  storeCache = { at: stamp, value: { shell, customPaths, shellConfigs, followTerminal, autoCleanup, autoCleanupKeep } };
   return storeCache.value;
 }
 
@@ -342,6 +361,12 @@ function writeStore(patch) {
   if (Array.isArray(next.customPaths) && next.customPaths.length > 0) {
     payload.customPaths = next.customPaths;
   }
+  // Per-shell advanced settings, keyed by `path#distro`. Only entries that
+  // actually change something are written.
+  const configs = Object.fromEntries(
+    Object.entries(next.shellConfigs ?? {}).filter(([, value]) => !isEmptyShellConfig(value)),
+  );
+  if (Object.keys(configs).length > 0) payload.shellConfigs = configs;
   payload.followTerminal = next.followTerminal !== false;
   if (typeof next.autoCleanup === 'boolean') payload.autoCleanup = next.autoCleanup;
   if (Number.isFinite(next.autoCleanupKeep)) payload.autoCleanupKeep = Math.max(0, Math.floor(next.autoCleanupKeep));
@@ -1127,6 +1152,16 @@ async function discoverShells(refresh = false) {
     shells.push(entry);
     knownPaths.add(String(real).toLowerCase());
   }
+  // Per-shell advanced settings: a display label, hiding an entry from the
+  // picker, and the invocation extras (arguments, environment, PATH prefixes)
+  // the executor and the background manager both apply.
+  const configs = readShellConfigs();
+  for (const shell of shells) {
+    const advanced = normalizeShellConfig(configs[shellConfigKey(shell)]);
+    if (advanced.label.length > 0) shell.label = advanced.label;
+    if (advanced.hidden === true) shell.hidden = true;
+    shell.advanced = advanced;
+  }
   discovery = { at: Date.now(), shells };
   return shells;
 }
@@ -1482,143 +1517,40 @@ function resolveShell(config, shells) {
 }
 
 /**
- * Is this shell the WSL launcher (`%SystemRoot%\\System32\\bash.exe`)?
+ * The advanced settings stored for one shell (the picker's per-entry panel).
+ * @param {Record<string, unknown>} shell - the shell entry.
+ * @returns {{label: string, hidden: boolean, args: string[], env: Record<string, string>, pathPrepend: string[]}} its normalized config.
+ */
+function shellAdvanced(shell) {
+  return normalizeShellConfig(readShellConfigs()[shellConfigKey(shell)]);
+}
+
+/** Every stored per-shell config, keyed by `path#distro`. */
+const readShellConfigs = () => readStore().shellConfigs ?? {};
+
+/**
+ * Store (or clear) one shell's advanced settings.
+ * @param {Record<string, unknown>} shell - the shell entry.
+ * @param {unknown} config - the posted config; an empty one removes the entry.
+ * @returns {object} the stored value.
+ */
+function writeShellAdvanced(shell, config) {
+  const key = shellConfigKey(shell);
+  const next = normalizeShellConfig(config);
+  const configs = { ...readShellConfigs() };
+  if (isEmptyShellConfig(next)) delete configs[key];
+  else configs[key] = next;
+  writeStore({ shellConfigs: configs });
+  return next;
+}
+
+/**
+ * Resolve the selected shell to a detached-safe invocation for one command.
  *
- * That binary does not run bash on Windows: it starts bash inside the default
- * WSL distro, where `C:\\` does not exist. Everything Windows passes it must be
- * rewritten first.
- * @param {Record<string, unknown>} shell - the resolved shell.
- * @returns {boolean} true when the command has to be translated for WSL.
- */
-function isWslLauncher(shell) {
-  if (shell?.id === 'wsl') return true;
-  const resolved = String(shell?.path ?? '').replace(/\\/g, '/').toLowerCase();
-  return /\/windows\/system32\/bash\.exe$/.test(resolved) || /\/windows\/system32\/wsl\.exe$/.test(resolved);
-}
-
-/**
- * Translate a Windows path to its WSL form: `C:\\a\\b` becomes `/mnt/c/a/b`.
- * Already-POSIX paths, UNC paths and anything unparsable pass through unchanged.
- * @param {string} value - a Windows path.
- * @returns {string} the path usable inside WSL.
- */
-function toWslPath(value) {
-  const match = /^([A-Za-z]):[\\/](.*)$/.exec(value);
-  if (match === null) return value;
-  return `/mnt/${match[1].toLowerCase()}/${match[2].replace(/\\/g, '/')}`;
-}
-
-/**
- * Build the argv that runs one command through WSL.
- *
- * Two translations are required, because the child process is inside the
- * distro: the command itself (absolute Windows paths written in the command
- * must become `/mnt/<drive>/...`), and the working directory, which Windows
- * resolves but Linux cannot. `-l` gives a login shell so the distro's PATH and
- * aliases are present, matching what a terminal in WSL would see.
- * @param {string} shellPath - the WSL launcher path.
- * @param {string} command - the bash command source.
- * @param {string} workdir - the host working directory.
- * @param {string} [distro] - a specific distribution (`wsl -d`), or the default.
- * @returns {string[]} argv for the launcher.
- */
-function wslCommand(shellPath, command, workdir, distro) {
-  const translated = command.replace(
-    /(^|[^\w:])([A-Za-z]):[\\/]([^\s'"`;|&<>()]*)/g,
-    (_match, prefix, drive, rest) => `${prefix}/mnt/${drive.toLowerCase()}/${rest.replace(/\\/g, '/')}`,
-  );
-  const cd = `cd ${JSON.stringify(toWslPath(workdir))} 2>/dev/null || cd ~`;
-  const target = typeof distro === 'string' && distro.length > 0 ? ['-d', distro] : [];
-  // Run the distro's bash explicitly as a login shell: `bash -lc <cmd>`.
-  // Do NOT pass `-l` to the WSL launcher itself — `wsl.exe -l` means "list
-  // distributions" and rejects `-c` with E_INVALIDARG. The `-l/-c` flags belong
-  // to bash inside the distro, so they go after `bash`.
-  return [shellPath, ...target, 'bash', '-lc', `${cd} && ${translated}`];
-}
-
-/**
- * Is this shell a PowerShell dialect rather than bash?
- * @param {Record<string, unknown>} shell - the resolved shell.
- * @returns {boolean} whether the command has to be sent as PowerShell source.
- */
-function isPowerShell(shell) {
-  return shell?.dialect === 'powershell' || shell?.kind === 'powershell';
-}
-
-/**
- * Is this the embedded Niubash launcher? It runs bash, but its argv is the
- * encoded-command handoff `[niu, '--ec', base64]` instead of `-c`, which the
- * project documents as the agent-safe way to pass a command through layers.
- * @param {Record<string, unknown>} shell - the resolved shell.
- * @returns {boolean} whether to use the `--ec` form.
- */
-function isNiu(shell) {
-  return shell?.dialect === 'niu' || shell?.id === 'embedded-niu';
-}
-
-/**
- * The argv for one command under the embedded Niubash: UTF-8 source, base64,
- * passed as `--ec`. This has no quoting layer, so a command can contain any
- * shell metacharacter or quote and arrive verbatim.
- * @param {string} exePath - the niu launcher.
- * @param {string} command - the bash command source.
- * @returns {string[]} argv.
- */
-function niuCommand(exePath, command) {
-  return [exePath, '--ec', Buffer.from(command, 'utf8').toString('base64')];
-}
-
-/**
- * Bootstrap that reads UTF-8 source from stdin and runs it in a script block.
- *
- * The source never appears on the command line: a quoting mistake becomes a
- * syntax error instead of executing part of the command, and non-ASCII text
- * survives intact. `-EncodedCommand` is not used because it would need UTF-16.
- */
-const POWERSHELL_STDIN_BOOTSTRAP =
-  "$__dsh_source = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String([Console]::In.ReadToEnd())); " +
-  "& ([ScriptBlock]::Create($__dsh_source))";
-
-/**
- * Prologue that makes PowerShell's output and native-command encoding UTF-8.
- *
- * Without it, output from a non-ASCII path or a native program is decoded as
- * the OEM code page and arrives as mojibake. `UTF8Encoding($false)` keeps a BOM
- * off any stdin a native child would receive.
- */
-const POWERSHELL_UTF8_PREFACE =
-  "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " +
-  "if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }";
-
-/**
- * Build the argv and stdin for one PowerShell command.
- *
- * Mirrors what `@4fu/pi-pwsh` does (see its `spawn.ts`): UTF-8 source over
- * stdin, a base64 bootstrap, and the `-NoLogo -NoProfile -NonInteractive`
- * flags that keep a managed shell out of interactive/profile behaviour.
- * @param {Record<string, unknown>} shell - the resolved PowerShell.
- * @param {string} command - the PowerShell source.
- * @param {boolean} [loadProfile] - keep the user's profile active.
- * @returns {{ argv: string[], stdin?: string }} the invocation.
- */
-function powershellCommand(shell, command, loadProfile = false) {
-  const flags = ['-NoLogo', loadProfile ? null : '-NoProfile', '-NonInteractive', '-Command', POWERSHELL_STDIN_BOOTSTRAP]
-    .filter((flag) => flag !== null);
-  const source = `${POWERSHELL_UTF8_PREFACE}\n${command}`;
-  return {
-    argv: [shell.path, ...flags],
-    stdin: Buffer.from(source, 'utf8').toString('base64'),
-  };
-}
-
-/**
- * Resolve the selected shell to a detached-safe argv for one command.
- *
- * The foreground executor sends a PowerShell command over stdin; a detached
- * process has no stdin pipe here, so the base64 UTF-8 source is folded into the
- * `-Command` argument itself via the same bootstrap. Bash and WSL already carry
- * the command in argv. This is the background counterpart of the executor's
- * `argvFor`, kept standalone so `bg_start` needs no live executor.
+ * The background manager cannot borrow the executor's live state, so the
+ * invocation is rebuilt from the same pure builders the executor uses
+ * (`./argv.js`), plus this shell's advanced settings: extra arguments, extra
+ * environment variables and PATH prefixes.
  * @param {Record<string, unknown>} config - the row config.
  * @param {string} command - the command source.
  * @param {string} workdir - the resolved working directory.
@@ -1633,56 +1565,31 @@ async function resolveShellArgv(config, command, workdir) {
   if (shell.compatible === false) {
     throw new Error(`${shell.label} 不是可用的 shell（既不是 bash 方言，也不是 PowerShell）`);
   }
+  if (isNiu(shell) && shell.installed === false) {
+    throw new Error('内置 Niubash 尚未安装；请在 设置 → Shell 选择器 点「安装内置 bash」或「重新扫描」下载');
+  }
   const cwd = workdir ?? process.cwd();
-  if (isPowerShell(shell)) {
-    const source = `${POWERSHELL_UTF8_PREFACE}\n${command}`;
-    const encoded = Buffer.from(source, 'utf8').toString('base64');
-    const bootstrap = `$__dsh_src = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${encoded}')); & ([ScriptBlock]::Create($__dsh_src))`;
-    const loadProfile = Boolean(valueOf(config?.loadProfile, false));
-    const flags = ['-NoLogo', loadProfile ? null : '-NoProfile', '-NonInteractive', '-Command', bootstrap].filter(
-      (flag) => flag !== null,
-    );
-    return { argv: [shell.path, ...flags], cwd, shellLabel: shell.label, selfRedirect: true, dialect: 'powershell' };
-  }
-  if (isWslLauncher(shell)) {
-    return { argv: wslCommand(shell.path, command, cwd, shell.distro), cwd, shellLabel: shell.label, selfRedirect: true, dialect: 'wsl', wslDistro: shell.distro, wslLauncher: shell.path };
-  }
-  if (isNiu(shell)) {
-    const exe = shell.installed === false ? undefined : resolveEmbeddedExe();
-    if (exe === undefined) {
-      throw new Error('内置 Niubash 尚未安装；请在 设置 → Shell 选择器 点「安装内置 bash」或「重新扫描」下载');
-    }
-    // Bundled Niu reliably writes to an inherited detached fd — no self-redirect.
-    return { argv: niuCommand(exe, command), cwd, shellLabel: shell.label, selfRedirect: false, dialect: 'niu' };
-  }
-  // Plain bash-family (Git Bash / MSYS2 / Cygwin). These need self-redirect
-  // (they don't write to an inherited detached fd), and a detached Git Bash
-  // needs its own coreutils dirs on PATH or `sleep`/`ls`/`date` go missing.
+  const advanced = shellAdvanced(shell);
+  const invocation = shellArgv(shell, command, {
+    workdir: cwd,
+    loadProfile: Boolean(valueOf(config?.loadProfile, false)),
+    detached: true,
+    config: advanced,
+    niuExe: resolveEmbeddedExe(),
+  });
   return {
-    argv: [shell.path, '-c', command],
+    argv: invocation.argv,
     cwd,
     shellLabel: shell.label,
-    selfRedirect: true,
-    dialect: 'bash',
-    extraPath: bashExtraPath(shell.path),
+    selfRedirect: invocation.selfRedirect,
+    dialect: invocation.dialect,
+    ...invocation.wslDistro === undefined ? {} : { wslDistro: invocation.wslDistro },
+    ...invocation.wslLauncher === undefined ? {} : { wslLauncher: invocation.wslLauncher },
+    // Directories this install needs (Git Bash coreutils) plus the user's own
+    // prefixes; `bg_start` puts both in front of PATH for the detached child.
+    extraPath: [...(invocation.extraPath ?? []), ...advanced.pathPrepend],
+    env: shellEnv(shell, advanced),
   };
-}
-
-/**
- * The bin directories a Windows bash needs on PATH when launched detached (its
- * `usr/bin` holds the coreutils, `mingw64/bin` the winpty/helpers). Derived from
- * `<root>/usr/bin/bash.exe` → [`<root>/usr/bin`, `<root>/mingw64/bin`]. Returns
- * undefined for a path that does not look like a Git/MSYS tree.
- * @param {string} bashPath - the bash.exe path.
- * @returns {string[] | undefined} extra PATH directories.
- */
-function bashExtraPath(bashPath) {
-  const normalized = String(bashPath ?? '');
-  const match = /^(.*)[\\/]usr[\\/]bin[\\/]bash\.exe$/i.exec(normalized);
-  if (match === null) return undefined;
-  const binDir = path.dirname(normalized);
-  const root = path.dirname(path.dirname(binDir)); // <root>
-  return [binDir, path.join(root, 'mingw64', 'bin')];
 }
 
 /**
@@ -1876,17 +1783,14 @@ async function shellSwitchExecutor() {
      * @returns {string[]} argv handed to the sandbox provider or the subprocess.
      */
     argvFor(shell, command, policy, workdir) {
-      if (isPowerShell(shell)) return powershellCommand(shell, command, Boolean(this.config?.loadProfile?.get?.())).argv;
-      if (isWslLauncher(shell)) {
-        return wslCommand(shell.path, command, workdir ?? policy?.workspaceRoot ?? process.cwd(), shell.distro);
-      }
-      if (isNiu(shell)) {
-        // The executor only mounts the embedded shell once it is installed, so
-        // the launcher path resolves here; fall back to shell.path otherwise.
-        const exe = resolveEmbeddedExe() ?? shell.path;
-        return niuCommand(exe, command);
-      }
-      return [shell.path, '-c', command];
+      // The embedded launcher may sit at a versioned path that differs from the
+      // entry's placeholder; `shellArgv` takes the resolved one when it exists.
+      return shellArgv(shell, command, {
+        workdir: workdir ?? policy?.workspaceRoot ?? process.cwd(),
+        loadProfile: Boolean(this.config?.loadProfile?.get?.()),
+        config: shellAdvanced(shell),
+        niuExe: resolveEmbeddedExe(),
+      }).argv;
     }
 
     /**
@@ -1918,8 +1822,11 @@ async function shellSwitchExecutor() {
       // argv and leave stdin alone.
       const { shell } = await this.current();
       const promote = this.promotable(spec);
+      // The shell's own advanced settings (extra variables, PATH prefix) ride on
+      // the spec's env map, which the base layers over the ambient environment.
       const runSpec = {
         ...(isPowerShell(shell) ? { ...spec, ...this.powershellSpec(spec) } : spec),
+        env: shellEnv(shell, shellAdvanced(shell), spec.env),
         ...promote.take ? { onExpiry: 'none', signal: promote.signal } : {},
       };
       const startedAt = Date.now();
@@ -2449,6 +2356,29 @@ function registerRoutes(ctx, config) {
           removeCustomPath(rawPath);
           discovery = { at: 0, shells: [] };
           return json(res, 200, await statePayload(ctx, config, true));
+        }
+        // Per-shell advanced settings: extra arguments, extra environment
+        // variables, PATH prefixes, a display label, or hiding the entry from
+        // the picker. Stored per shell (`path#distro`), not per selection, so
+        // the same binary keeps its settings when it is not the active one.
+        if (req.method === 'POST' && tail === '/shell/config') {
+          if (!String(req.headers['content-type'] ?? '').toLowerCase().includes('application/json')) {
+            return json(res, 415, { ok: false, error: 'content-type must be application/json' });
+          }
+          let body;
+          try {
+            body = await readJson(req);
+          } catch {
+            return json(res, 400, { ok: false, error: 'invalid JSON body' });
+          }
+          const rawPath = typeof body?.path === 'string' ? body.path.trim() : '';
+          if (rawPath.length === 0) return json(res, 400, { ok: false, error: '路径为空' });
+          const shells = await discoverShells(false);
+          const hit = findByPath(shells, rawPath, body?.distro);
+          if (hit === undefined) return json(res, 404, { ok: false, error: `未找到该 shell：${rawPath}` });
+          const stored = writeShellAdvanced(hit, body?.config);
+          discovery = { at: 0, shells: [] }; // the list carries the label/hidden flags
+          return json(res, 200, { ...(await statePayload(ctx, config, false)), config: stored });
         }
         if (req.method === 'POST' && tail === '/terminal/follow') {
           if (!String(req.headers['content-type'] ?? '').toLowerCase().includes('application/json')) {

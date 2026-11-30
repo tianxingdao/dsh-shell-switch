@@ -21,6 +21,31 @@ All notable changes to this project are documented here. The format follows
   mirror (flushed on read and on its own interval), what the model already saw
   not being repeated, settlement, kill, and restart reconciliation. It runs from
   `npm run check` too, so a release cannot ship a broken job manager.
+- **Advanced settings per shell.** Every picker entry carries its own display
+  name, a hide-from-the-list flag, extra arguments, extra environment variables
+  and PATH prefixes. Settings are stored per `path#distro` and apply to
+  foreground calls, `bg_start` jobs and promoted jobs alike; the arguments land
+  where each dialect expects them (before `--ec` for the bundled Niubash, before
+  `-c` for bash, after `bash` inside WSL, before `-NoLogo` for PowerShell).
+  Every value is capped and an invalid `KEY` is dropped, so a mistyped setting
+  cannot make a shell unusable.
+- **A shell × sandbox × execution-path matrix** (`test/matrix.test.mjs`): every
+  dialect on the foreground, background and promoted paths, with the sandbox
+  mode asserted to leave the invocation untouched; payload fidelity for quotes,
+  metacharacters and non-ASCII; the sandbox-failure message per mode; where each
+  advanced setting lands; and a real run through the built argv for the shells
+  this machine actually has.
+- `POST /api/dsh-shell-switch/shell/config` stores one shell's advanced settings.
+
+### Fixed
+
+- **Windows PowerShell 5.1 produced no output at all.** Its source travelled on
+  stdin as base64, but the UTF-8 prologue initializes `[Console]`, after which a
+  redirected `Console.In` no longer yields the piped program — the bootstrap
+  decoded an empty string and the command ran as nothing. 5.1 now carries the
+  source in `-Command`; PowerShell 7 keeps the stdin handoff, which has no
+  command-line length limit. Found by the new matrix, which executes the real
+  5.1 on this machine rather than inspecting the argv.
 
 ### Changed
 
@@ -43,6 +68,11 @@ All notable changes to this project are documented here. The format follows
 - **Manually-added shell paths are validated once**, not on every page load: the
   `--version` probe that guards against a bogus binary is memoised against the
   file's mtime and size.
+- **One module decides how a shell is invoked** (`argv.js`). The argv builders
+  and the dialect predicates used to live inside the host half; the `bash` tool
+  and the background manager now share them, which is what makes those two paths
+  testable together.
+- `npm run check` runs the test suite, so a release cannot skip it.
 
 ## [0.4.5] — 2026-11-30
 
