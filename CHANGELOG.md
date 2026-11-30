@@ -4,6 +4,44 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.5] — 2026-11-30
+
+### Fixed
+
+- **The 0.4.4 npm tarball was incomplete.** `index.js` imports `./terminal.js`,
+  but `files` did not list it, so a 0.4.4 installed from npm failed to load.
+  0.4.5 ships `terminal.js` and `acl-hint.js`, and `npm run check` now verifies
+  that every relative import of every shipped module is itself shipped — a
+  missing module fails the check instead of the release.
+- **"Hide quick one-shot commands" was bound to an inverted state**: the row
+  filtered by default while the checkbox rendered unchecked. It is now checked
+  by default and matches its label.
+
+### Added
+
+- **Tool cards show the execution facts.** Each `bash`/`pwsh` row displays the
+  shell that actually ran the command (plus cwd and exit status) and expands to
+  the command and output with copy actions. The shell is captured when the run
+  starts, so changing the selection later never rewrites history.
+- **Windows ACL failures explain themselves.** When the sandbox cannot add its
+  access rules, the error now carries the check (`icacls`, owner), the one-time
+  repair (`takeown` + `icacls /grant`), a pointer to the bundled
+  `diagnose-windows-sandbox-acl` skill, and the `danger-full-access` fallback.
+  A failure on the `%TEMP%\dsh-acl-locks` lock file gets its own TEMP guidance
+  instead of the workspace one.
+- **Troubleshooting section** (both READMEs) for the `Win32 5` workspace-grant
+  failure, including why `Authenticated Users:(M)` and an unfiltered
+  `Administrators:(F)` are not enough.
+
+### Changed
+
+- **The background panel no longer lists one-shot commands.** A job that exited
+  0 within 15 seconds was started in the background by mistake; it is hidden by
+  default behind a checkbox that reports how many rows it holds. Failures,
+  stopped jobs and long runs always stay visible.
+- **`bg_start`'s description** now limits it to long-running processes (dev
+  servers, watchers, daemons) and names `bash` for one-shot commands.
+
 ## [0.4.4] — 2026-11-27
 
 ### Added
