@@ -227,6 +227,7 @@ export function buildBackgroundTools(deps) {
                 pid: { type: 'number' },
                 sessionId: { type: 'string' },
                 startedAt: { type: 'number' },
+                promoted: { type: 'boolean' },
               },
             },
           },
@@ -235,7 +236,9 @@ export function buildBackgroundTools(deps) {
       render(_args, value) {
         if (!value.ok || value.jobs.length === 0) return [{ type: 'text', text: 'no background jobs' }];
         const lines = value.jobs.map(
-          (job) => `${job.jobId} [${job.status}] ${job.label}${job.sessionId ? ` — session ${job.sessionId}` : ''}`,
+          (job) => `${job.jobId} [${job.status}] ${job.label}`
+            + `${job.promoted === true ? ' (promoted from a foreground timeout)' : ''}`
+            + `${job.sessionId ? ` — session ${job.sessionId}` : ''}`,
         );
         return [{ type: 'text', text: lines.join('\n') }];
       },
@@ -250,6 +253,9 @@ export function buildBackgroundTools(deps) {
         pid: job.pid,
         sessionId: job.sessionId,
         startedAt: job.startedAt,
+        // A job a foreground `bash` call handed over at its timeout; listing it
+        // keeps the model from re-running work it already started.
+        promoted: job.promoted === true,
       }));
       return { ok: true, jobs };
     },

@@ -46,6 +46,13 @@ const DEFAULT_AUTO_CLEANUP_KEEP = 50;
 const QUICK_SUCCESS_MS = 15_000;
 /** How often the liveness sweep re-checks a running job's pid. */
 const SWEEP_MS = 4000;
+/**
+ * How often an adopted (promoted) job copies its process's output ring into the
+ * job log. A foreground call's output is served from memory by the subprocess
+ * service, and the panel and `bg_output` read the log file, so the two are
+ * bridged at this interval.
+ */
+const MIRROR_MS = 500;
 
 /** The jobs directory under the per-user DSH home. */
 function jobsDir() {
@@ -318,6 +325,12 @@ export class BackgroundSessions {
     this.debug = options.debug ?? (() => {});
     /** @type {Map<string, object>} jobId → record */
     this.jobs = new Map();
+    /** @type {Map<string, ReturnType<typeof setInterval>>} adopted jobId → log mirror timer */
+    this.mirrors = new Map();
+    /** @type {Map<string, object>} adopted jobId → the live execution handle */
+    this.handles = new Map();
+    /** @type {Map<string, () => void>} adopted jobId → mirror pass, for a read that cannot wait for the interval */
+    this.flushes = new Map();
     this.sweep = undefined;
     this.load();
   }
@@ -349,7 +362,16 @@ export class BackgroundSessions {
       if (raw === null || typeof raw !== 'object' || typeof raw.id !== 'string') continue;
       const record = { ...raw };
       if (record.status === 'running' || record.status === 'stopping') {
-        if (pidAlive(record.pid)) {
+        if (record.promoted === true) {
+          // A promoted job rides on a process owned by DSH's managed subprocess
+          // service, and that service terminates everything it owns when the
+          // host exits. Nothing is left to watch after a restart, and there is
+          // no handle to kill, so the record settles where it stands.
+          record.status = 'exited';
+          record.exitCode = record.exitCode ?? null;
+          record.endedAt = record.endedAt ?? Date.now();
+          record.error = record.error ?? 'promoted: the host restarted while this job was running';
+        } else if (pidAlive(record.pid)) {
           // Alive but this manager did not start it in this process: it is an
           // orphan we still own the bookkeeping for, and can kill.
           record.status = 'orphan';
@@ -658,6 +680,136 @@ export class BackgroundSessions {
     return this.public(record);
   }
 
+  /**
+   * Take over a live foreground process ("timeout promotion").
+   *
+   * A foreground `bash` call that reaches its deadline normally dies: the
+   * executor sends SIGTERM, waits `graceMs`, then SIGKILL, and a build or a
+   * test run that needed ten more seconds is gone. This plugin hands the
+   * still-running process to the manager instead, so the work survives, gets a
+   * job id, and shows up in the sidebar like a `bg_start` job — the difference
+   * is only that it was started in the foreground and adopted here.
+   *
+   * The process belongs to DSH's managed subprocess service, not to this
+   * manager, so its stdout cannot be redirected to a file the way `start()`
+   * does it. Instead the manager mirrors the service's output ring into the
+   * job's log, which is what every reader (the panel, `bg_output`) streams
+   * from, and what keeps both kinds of job identical from the outside.
+   * @param {object} input - the adoption request.
+   * @param {object} input.process - the live execution handle: `observed.stdout/stderr` (`readFrom(offset)`), `done`, `kill()`.
+   * @param {string} input.command - the command text, for display.
+   * @param {string} [input.label] - one-line model-facing label.
+   * @param {string} [input.shellLabel] - which shell runs it.
+   * @param {string} [input.cwd] - working directory.
+   * @param {string} [input.sessionId] - the owning conversation id.
+   * @param {string} [input.sessionCwd] - the owning conversation's cwd.
+   * @param {number} [input.startedAt] - when the foreground call started, so duration is honest.
+   * @param {{stdout?: number, stderr?: number}} [input.seedOffsets] - output already handed to the model by the foreground result; mirroring continues after it.
+   * @returns {object} the public job snapshot.
+   */
+  adopt(input) {
+    this.ensureDir();
+    const id = mintId();
+    const logPath = path.join(jobsDir(), `${id}.log`);
+    try {
+      fs.writeFileSync(logPath, '');
+    } catch (error) {
+      this.debug(`adopt ${id}: log create failed: ${String(error)}`);
+    }
+    const record = {
+      id,
+      kind: 'bg',
+      // `promoted` marks a job this manager did not spawn. `adopted` in the
+      // public view already means "survived a restart", so the two are kept
+      // apart on purpose.
+      promoted: true,
+      label: String(input.label ?? input.command ?? '').slice(0, 200) || id,
+      command: input.command,
+      shellLabel: input.shellLabel ?? '',
+      cwd: input.cwd,
+      sessionId: input.sessionId ?? '',
+      sessionCwd: input.sessionCwd ?? input.cwd,
+      argv: [],
+      pid: Number.isInteger(input.pid) ? input.pid : undefined,
+      logPath,
+      startedAt: Number.isFinite(input.startedAt) ? input.startedAt : Date.now(),
+      endedAt: undefined,
+      exitCode: undefined,
+      signal: undefined,
+      status: 'running',
+      bytes: 0,
+      error: undefined,
+      // Byte offsets into the execution's output rings, so a mirror pass never
+      // repeats itself. Seeded past whatever the foreground result carried.
+      offsets: {
+        stdout: Math.max(0, Number(input.seedOffsets?.stdout ?? 0)),
+        stderr: Math.max(0, Number(input.seedOffsets?.stderr ?? 0)),
+      },
+    };
+    this.jobs.set(id, record);
+    this.save();
+
+    /** Append whatever the rings produced since the last pass to the job log. */
+    const mirror = () => {
+      const job = this.jobs.get(id);
+      if (job === undefined) return;
+      let text = '';
+      for (const stream of ['stdout', 'stderr']) {
+        const reader = input.process?.observed?.[stream];
+        if (reader === undefined || typeof reader.readFrom !== 'function') continue;
+        let read;
+        try {
+          read = reader.readFrom(job.offsets?.[stream] ?? 0);
+        } catch {
+          continue;
+        }
+        if (read === undefined || !Number.isFinite(read.nextOffset)) continue;
+        job.offsets[stream] = read.nextOffset;
+        if (typeof read.text === 'string' && read.text.length > 0) text += read.text;
+      }
+      if (text.length === 0) return;
+      try {
+        fs.appendFileSync(job.logPath, text, 'utf8');
+        job.bytes = (job.bytes ?? 0) + Buffer.byteLength(text);
+      } catch (error) {
+        this.debug(`adopt ${id}: log append failed: ${String(error)}`);
+      }
+    };
+    const timer = setInterval(mirror, MIRROR_MS);
+    timer.unref?.();
+    this.mirrors.set(id, timer);
+    // A read may arrive between two mirror passes; it flushes first so the
+    // reader never sees a job that looks silent while it is producing output.
+    this.flushes.set(id, mirror);
+    if (typeof input.process?.kill === 'function') this.handles.set(id, input.process);
+
+    /** Terminal bookkeeping, shared by exit and failure. */
+    const finish = (status, exitCode, signal, error) => {
+      const job = this.jobs.get(id);
+      if (job === undefined) return;
+      mirror(); // one last pass: the tail is written before the record settles
+      const pending = this.mirrors.get(id);
+      if (pending !== undefined) {
+        clearInterval(pending);
+        this.mirrors.delete(id);
+      }
+      this.handles.delete(id);
+      this.flushes.delete(id);
+      job.status = job.status === 'stopping' || job.status === 'killed' ? 'killed' : status;
+      job.exitCode = exitCode ?? job.exitCode ?? null;
+      job.signal = signal ?? job.signal ?? null;
+      if (error !== undefined) job.error = error;
+      job.endedAt = job.endedAt ?? Date.now();
+      this.save();
+    };
+    Promise.resolve(input.process?.done).then(
+      (outcome) => finish('exited', outcome?.exitCode ?? null, outcome?.signal ?? null),
+      (error) => finish('failed', undefined, undefined, String(error?.message ?? error)),
+    );
+    this.ensureSweep();
+    return this.public(record);
+  }
+
   /** Lazily start the liveness sweep, which also refreshes log sizes. */
   ensureSweep() {
     if (this.sweep !== undefined) return;
@@ -683,6 +835,10 @@ export class BackgroundSessions {
             job.pidPending = false;
             if (job.bytes > 0) { continue; }
           }
+          // A promoted job has no pid of its own to poll: its settlement comes
+          // from the execution handle's `done`, so the sweep only keeps its byte
+          // count fresh.
+          if (job.promoted === true) continue;
           if (!pidAlive(job.pid)) {
             job.status = 'exited';
             job.endedAt = job.endedAt ?? Date.now();
@@ -731,6 +887,8 @@ export class BackgroundSessions {
       pid: record.pid,
       status,
       adopted,
+      /** True when this job was a foreground call adopted at its timeout. */
+      promoted: record.promoted === true,
       durationMs,
       // A one-shot command that already succeeded: hidden by default in the
       // panel (a quick FAILURE stays visible — that is a real signal).
@@ -800,6 +958,9 @@ export class BackgroundSessions {
   read(id, offset, limit) {
     const record = this.jobs.get(id);
     if (record === undefined) return { ok: false, error: `no such job: ${id}` };
+    // Promoted jobs are mirrored on an interval; flush before reading so a read
+    // reflects everything the process has produced by now.
+    this.flushes.get(id)?.();
     const read = readLogAt(record.logPath, offset, limit);
     const running = record.status === 'running' || record.status === 'stopping' || record.status === 'orphan';
     return {
@@ -828,7 +989,17 @@ export class BackgroundSessions {
     record.status = 'stopping';
     record.killReason = reason ?? '';
     this.save();
-    try {
+    const handle = this.handles.get(id);
+    if (handle !== undefined) {
+      // A promoted job is a live execution handle, not a detached process:
+      // the service terminates the whole managed range, which is exactly what
+      // `bg_kill` means for it.
+      try {
+        handle.kill?.();
+      } catch (error) {
+        this.debug(`kill ${id} (promoted) failed: ${String(error)}`);
+      }
+    } else try {
       if (process.platform === 'win32') {
         execFileSync('taskkill', ['/PID', String(record.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
       } else {
@@ -875,6 +1046,12 @@ export class BackgroundSessions {
       clearInterval(this.sweep);
       this.sweep = undefined;
     }
+    for (const timer of this.mirrors.values()) clearInterval(timer);
+    this.mirrors.clear();
+    this.flushes.clear();
+    // The handles themselves are owned by the subprocess service, which
+    // terminates its own on host exit; this only drops our references.
+    this.handles.clear();
   }
 }
 

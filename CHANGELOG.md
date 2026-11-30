@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Timeout promotion: a foreground command that runs out of time is no longer
+  killed.** At the deadline the still-running process is handed to this plugin's
+  own background manager, the call returns
+  `[still running after 120000ms; moved to background job bg-xxxx]`, and the
+  work continues — readable with `bg_output`, stoppable with `bg_kill`, visible
+  in the sidebar panel tagged "took over on timeout". Two-minute builds and test
+  runs that used to die at 120 s now finish. A promoted job rides on DSH's
+  managed subprocess, so unlike `bg_start` it does not outlive the host; the new
+  `promoteOnTimeout` config (default on) turns it off.
+- `npm test` (`node:test`) covers the adoption path: the job record, the output
+  mirror (flushed on read and on its own interval), what the model already saw
+  not being repeated, settlement, kill, and restart reconciliation. It runs from
+  `npm run check` too, so a release cannot ship a broken job manager.
+
 ### Changed
 
 - **The Shell settings page opens immediately.** It used to sit on "detecting

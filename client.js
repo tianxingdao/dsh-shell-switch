@@ -161,6 +161,7 @@ window.__ModuleLoader__.load({
       bgFailed: 'failed',
       bgOrphan: 'detached',
       bgAdopted: 'adopted after restart',
+      bgPromoted: 'took over on timeout',
       bgJobId: 'job id',
       bgStopping: 'stopping',
       bgEmpty: 'No background jobs yet.',
@@ -294,6 +295,7 @@ window.__ModuleLoader__.load({
       bgFailed: '失败',
       bgOrphan: '已脱管',
       bgAdopted: '重启后接续',
+      bgPromoted: '超时接管',
       bgJobId: '任务 id',
       bgStopping: '停止中',
       bgEmpty: '暂无后台任务。',
@@ -1631,7 +1633,7 @@ window.__ModuleLoader__.load({
             showOwner === true && owner
               ? h('span', { style: jobStyles.statusText, title: `session ${job.sessionId}` }, owner)
               : null,
-            h('span', { style: jobStyles.statusText }, `${statusLabel(job.status)}${job.adopted ? ` · ${t('bgAdopted')}` : ''} · ${elapsed(job.startedAt, job.endedAt)}`),
+            h('span', { style: jobStyles.statusText }, `${statusLabel(job.status)}${job.promoted ? ` · ${t('bgPromoted')}` : ''}${job.adopted ? ` · ${t('bgAdopted')}` : ''} · ${elapsed(job.startedAt, job.endedAt)}`),
             canJump ? h('button', { type: 'button', style: jobStyles.jumpbtn, title: t('bgJump'), onClick: () => { try { jumpTo(job.sessionId); } catch {} } }, t('bgJump')) : null,
             h('button', { type: 'button', style: jobStyles.minibtn, onClick: () => toggleLog(job.id) }, isOpen ? t('bgCloseLog') : t('bgOpenLog')),
             live

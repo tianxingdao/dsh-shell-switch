@@ -177,6 +177,13 @@ export const Config = z.object({
   /** Load the user's PowerShell profile for PowerShell commands (default: no). */
   loadProfile: z.boolean().default(false).volatile(),
   /**
+   * Keep a foreground command that reaches its timeout running as a background
+   * job instead of killing it (default true). The job is adopted by this
+   * plugin's own manager, so it appears in the sidebar panel and is read with
+   * `bg_output` / stopped with `bg_kill`, exactly like a `bg_start` job.
+   */
+  promoteOnTimeout: z.boolean().default(true).volatile(),
+  /**
    * Persistent background sessions (a self-contained alternative to
    * `@deepseek-ai/dsh-tool-jobs`): `bg_start`/`bg_output`/`bg_list`/`bg_kill`
    * tools that run real detached processes surviving the call and a restart.
@@ -256,6 +263,7 @@ function executorConfig(config) {
     maxSpillBytes: cell(config?.maxSpillBytes, 64 * 1024 * 1024),
     graceMs: cell(config?.graceMs, 3000),
     loadProfile: cell(config?.loadProfile, false),
+    promoteOnTimeout: cell(config?.promoteOnTimeout, true),
   };
 }
 
@@ -1686,6 +1694,91 @@ function bashExtraPath(bashPath) {
  */
 let ShellSwitchExecutor = null;
 
+/** Sentinel the preparation race resolves with when the deadline passes first. */
+const EXPIRED_BEFORE_START = Symbol('dsh-shell-switch:expired-before-start');
+
+/**
+ * Read one output ring without consuming it.
+ * @param {{readFrom: (offset: number) => object}} [reader] - a `readFrom`-style stream reader.
+ * @returns {{text: string, nextOffset: number, lossy?: boolean, spillPath?: string} | undefined} everything it holds.
+ */
+function readRing(reader) {
+  if (reader === undefined || typeof reader.readFrom !== 'function') return undefined;
+  try {
+    return reader.readFrom(0);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The result shape for a command that timed out before its process existed.
+ *
+ * With promotion on there is no shipped deadline to kill a hung confinement, so
+ * this reproduces the deadline's own "nothing ran" outcome: an empty, timed-out
+ * result. Callers get the same thing they got before promotion existed.
+ * @param {number} timeoutMs - the expired budget.
+ * @returns {object} a settled execution handle.
+ */
+function expiredHandle(timeoutMs) {
+  const empty = { readFrom: () => ({ text: '', lossy: false, nextOffset: 0 }) };
+  return {
+    status: 'killed',
+    exitCode: null,
+    signal: null,
+    observed: { stdout: empty, stderr: empty },
+    done: Promise.resolve({ exitCode: null, signal: null }),
+    readOutput: () => ({ delta: '', lossy: false }),
+    kill: () => false,
+    result: () => Promise.resolve({
+      exitCode: null,
+      signal: null,
+      timedOut: true,
+      aborted: false,
+      timeoutMs,
+      stdout: { text: '', truncated: false },
+      stderr: { text: '', truncated: false },
+      sandbox: { mode: 'danger-full-access', denied: false },
+    }),
+  };
+}
+
+/**
+ * The result the model sees for a promoted command: what it produced so far,
+ * then the job id and how to reach it. The trailing notice is what makes the
+ * promotion actionable — without it the model would read the output and assume
+ * the command died at the deadline.
+ * @param {string} jobId - the adopted background job.
+ * @param {number} timeoutMs - the expired deadline.
+ * @param {object} [out] - the stdout ring contents so far.
+ * @param {object} [err] - the stderr ring contents so far.
+ * @returns {object} a shell result carrying the notice.
+ */
+function promotedResult(jobId, timeoutMs, out, err) {
+  const notice = `[still running after ${timeoutMs}ms; moved to background job ${jobId}]\n`
+    + `[read it with bg_output ${jobId} · stop it with bg_kill ${jobId}]`;
+  const body = String(out?.text ?? '');
+  const text = body.length === 0 ? notice : `${body}${body.endsWith('\n') ? '' : '\n'}${notice}`;
+  return {
+    exitCode: 0,
+    signal: null,
+    timedOut: false,
+    aborted: false,
+    timeoutMs,
+    stdout: {
+      text,
+      truncated: out?.lossy === true,
+      ...out?.spillPath === undefined ? {} : { spillPath: out.spillPath },
+    },
+    stderr: {
+      text: String(err?.text ?? ''),
+      truncated: err?.lossy === true,
+      ...err?.spillPath === undefined ? {} : { spillPath: err.spillPath },
+    },
+    sandbox: { mode: 'danger-full-access', denied: false },
+  };
+}
+
 /**
  * Attach the actual execution identity to one result. The stock renderer keeps
  * stdout ahead of its final exit marker, so the pill still parses; the Client
@@ -1808,6 +1901,13 @@ async function shellSwitchExecutor() {
     /**
      * Run one resolved spec. Full-access runs bypass confinement and therefore
      * need their own argv; confined runs go through `confine` above.
+     *
+     * A foreground command that reaches its timeout is *promoted* instead of
+     * killed when the background manager is available (see `promoteOnTimeout`):
+     * the still-running process is handed to `BackgroundSessions.adopt()`, the
+     * call returns a job id, and the work continues — appearing in the sidebar
+     * like a `bg_start` job. That is why the shipped deadline is replaced by
+     * this method's own wiring below.
      * @param {object} spec - the resolved execution spec.
      * @returns {Promise<object>} the execution handle.
      */
@@ -1817,46 +1917,50 @@ async function shellSwitchExecutor() {
       // executed spec carries that payload; bash and WSL keep the command in
       // argv and leave stdin alone.
       const { shell } = await this.current();
-      const runSpec = isPowerShell(shell)
-        ? { ...spec, ...this.powershellSpec(spec) }
-        : spec;
-      if (policy?.mode === 'danger-full-access') {
-        const execution = await this.executeArgv(runSpec, this.argvFor(shell, spec.command, policy, spec.workdir));
-        return SandboxBashExecutor.decorateResult(execution, (result) => markExecutionShell({
+      const promote = this.promotable(spec);
+      const runSpec = {
+        ...(isPowerShell(shell) ? { ...spec, ...this.powershellSpec(spec) } : spec),
+        ...promote.take ? { onExpiry: 'none', signal: promote.signal } : {},
+      };
+      const startedAt = Date.now();
+      const fullAccess = policy?.mode === 'danger-full-access';
+      const { mode } = policy ?? {};
+      let confined;
+      const pending = fullAccess
+        ? this.executeArgv(runSpec, this.argvFor(shell, spec.command, policy, spec.workdir))
+        : this.executeArgv(
+          runSpec,
+          async (signal) => {
+            const prepared = await this.confine(spec.command, { ...policy, mode }, signal, spec.workdir, shell);
+            signal.throwIfAborted();
+            confined = prepared;
+            return prepared.argv;
+          },
+          (process) => {
+            const facts = confined;
+            if (facts === undefined) return;
+            this.processFacts.set(process, {
+              mode,
+              enforcement: facts.enforcement,
+              denialSignatures: facts.denialSignatures,
+              runnerFailureRules: facts.runnerFailureRules,
+              runnerProgram: facts.argv[0],
+              workdir: spec.workdir,
+            });
+          },
+        );
+      // The deadline used to cover confinement preparation too. Promotion only
+      // applies to a process that exists, so a preparation that eats the whole
+      // budget keeps the old "nothing ran" outcome instead of hanging.
+      const started = await this.awaitStart(pending, promote.take ? runSpec.timeoutMs : 0);
+      // Full-access runs bypass confinement, so their result carries the mode
+      // verbatim; confined runs classify a denial / runner failure here.
+      const map = fullAccess
+        ? (result) => markExecutionShell({
           ...result,
           sandbox: { mode: 'danger-full-access', denied: false },
-        }, shell));
-      }
-      // Drive the confined path here instead of in the base class: the base
-      // calls its own `confine(command, policy, signal)` with no working
-      // directory, and the WSL launcher needs that directory translated. The
-      // rest of the flow mirrors the shipped SandboxBashExecutor.execute.
-      const { mode } = policy;
-      let confined;
-      const execution = await this.executeArgv(
-        runSpec,
-        async (signal) => {
-          const prepared = await this.confine(spec.command, { ...policy, mode }, signal, spec.workdir, shell);
-          signal.throwIfAborted();
-          confined = prepared;
-          return prepared.argv;
-        },
-        (process) => {
-          const facts = confined;
-          if (facts === undefined) return;
-          this.processFacts.set(process, {
-            mode,
-            enforcement: facts.enforcement,
-            denialSignatures: facts.denialSignatures,
-            runnerFailureRules: facts.runnerFailureRules,
-            runnerProgram: facts.argv[0],
-            workdir: spec.workdir,
-          });
-        },
-      );
-      return SandboxBashExecutor.decorateResult(
-        execution,
-        (result) => {
+        }, shell)
+        : (result) => {
           if (confined === undefined) return markExecutionShell({ ...result, sandbox: { mode, denied: false } }, shell);
           const runnerFailure = classifyRunnerFailure(result.exitCode, result.stderr.text, confined.runnerFailureRules);
           if (runnerFailure !== undefined) throw new SandboxUnavailableError(mode, runnerFailure.detail);
@@ -1868,15 +1972,186 @@ async function shellSwitchExecutor() {
               enforcement: confined.enforcement,
             },
           }, shell);
-        },
-        (error) => {
+        };
+      const mapError = fullAccess
+        ? undefined
+        : (error) => {
           if (spec.signal?.aborted === true) spec.signal.throwIfAborted();
           if (confined !== undefined && isRunnerSpawnFailure(error, confined.argv[0], spec.workdir)) {
             throw new SandboxUnavailableError(mode, String(error));
           }
           throw error;
-        },
-      );
+        };
+      const handle = started.expired === true
+        ? expiredHandle(runSpec.timeoutMs)
+        : promote.take
+          ? this.armPromotion(started.execution, {
+            spec,
+            shell,
+            startedAt,
+            forward: promote.detach,
+          })
+          : started.execution;
+      return SandboxBashExecutor.decorateResult(handle, map, mapError);
+    }
+
+    /**
+     * Decide whether this call may be promoted, and prepare its cancellation.
+     *
+     * The process is spawned with a signal this method owns: it follows the
+     * tool call's own cancellation while the command is still in the
+     * foreground, and stops following it once the job is promoted — the caller
+     * no longer owns a process it cannot reach.
+     * @param {object} spec - the resolved execution spec.
+     * @returns {{ take: boolean, signal?: AbortSignal, detach: () => void }} the decision.
+     */
+    promotable(spec) {
+      const enabled = backgroundSessions !== null && this.config?.promoteOnTimeout?.get?.() !== false;
+      const timeoutMs = Number(spec.timeoutMs);
+      if (!enabled || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+        return { take: false, detach: () => {} };
+      }
+      const controller = new AbortController();
+      const source = spec.signal;
+      const forward = () => {
+        controller.abort(source?.reason);
+      };
+      source?.addEventListener?.('abort', forward, { once: true });
+      const detach = () => {
+        source?.removeEventListener?.('abort', forward);
+      };
+      return { take: true, signal: controller.signal, detach };
+    }
+
+    /**
+     * Await the execution handle, keeping the deadline's meaning for the
+     * preparation phase only. With promotion on there is no shipped deadline, so
+     * a confinement step that never returns is bounded here.
+     * @param {Promise<object>} pending - the in-flight `executeArgv` promise.
+     * @param {number} timeoutMs - the call's budget; 0 when no bound applies.
+     * @returns {Promise<{execution?: object, expired?: boolean}>} the outcome.
+     */
+    async awaitStart(pending, timeoutMs) {
+      const bound = Number(timeoutMs);
+      if (!Number.isFinite(bound) || bound <= 0) return { execution: await pending };
+      let timer;
+      const expired = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(EXPIRED_BEFORE_START), Math.max(1, bound));
+        timer.unref?.();
+      });
+      try {
+        const raced = await Promise.race([pending, expired]);
+        if (raced === EXPIRED_BEFORE_START) {
+          // The preparation only now produced a process; it is past its budget.
+          void pending.then((handle) => {
+            try {
+              handle?.kill?.();
+            } catch {
+              // nothing to stop
+            }
+          }, () => {});
+          return { expired: true };
+        }
+        return { execution: raced };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    /**
+     * Arm the timeout that promotes the command instead of killing it.
+     * @param {object} execution - the live execution handle.
+     * @param {object} context - the promotion context.
+     * @param {object} context.spec - the resolved execution spec.
+     * @param {object} context.shell - the shell running the command.
+     * @param {number} context.startedAt - when the foreground call started.
+     * @param {() => void} context.forward - stop following the caller's cancellation.
+     * @returns {object} the same handle, with `result()` racing the promotion.
+     */
+    armPromotion(execution, context) {
+      const timeoutMs = Number(context.spec.timeoutMs);
+      let settle;
+      const promoted = new Promise((resolve) => {
+        settle = resolve;
+      });
+      const timer = setTimeout(() => {
+        try {
+          const value = this.promoteNow(execution, context, timeoutMs);
+          if (value !== undefined) {
+            context.forward();
+            settle(value);
+          }
+        } catch (error) {
+          debug('promote-failed', String(error?.message ?? error));
+        }
+      }, Math.max(1, timeoutMs));
+      timer.unref?.();
+      const base = execution.result.bind(execution);
+      execution.result = () => {
+        const settled = base();
+        // Once the command settles on its own there is nothing left to promote:
+        // drop the timer and stop following the caller's cancellation.
+        const disarm = () => {
+          clearTimeout(timer);
+          context.forward();
+        };
+        void settled.then(disarm, disarm);
+        return Promise.race([settled, promoted]);
+      };
+      return execution;
+    }
+
+    /**
+     * Turn the live process into a background job and shape the result the
+     * model sees. Returns undefined when there is nothing to promote (the
+     * command settled first), in which case the real result wins the race.
+     * @param {object} execution - the live execution handle.
+     * @param {object} context - the promotion context.
+     * @param {number} timeoutMs - the expired deadline.
+     * @returns {object|undefined} the promoted result value.
+     */
+    promoteNow(execution, context, timeoutMs) {
+      if (execution.status !== 'running') return undefined;
+      const sessions = backgroundSessions;
+      if (sessions === null) {
+        try {
+          execution.kill?.();
+        } catch {
+          // nothing to stop
+        }
+        return undefined;
+      }
+      // Hand the model everything produced so far, and let the job's log start
+      // where that result ends — the same split the shipped promotion makes.
+      const seeded = { stdout: 0, stderr: 0 };
+      const out = readRing(execution.observed?.stdout);
+      const err = readRing(execution.observed?.stderr);
+      seeded.stdout = out?.nextOffset ?? 0;
+      seeded.stderr = err?.nextOffset ?? 0;
+      let job;
+      try {
+        job = sessions.adopt({
+          process: execution,
+          command: context.spec.command,
+          cwd: context.spec.workdir,
+          label: context.spec.command,
+          shellLabel: String(context.shell?.label ?? ''),
+          sessionId: String(this.ownerAgent?.id ?? ''),
+          sessionCwd: context.spec.workdir,
+          startedAt: context.startedAt,
+          seedOffsets: seeded,
+        });
+      } catch (error) {
+        debug('promote-adopt-failed', String(error?.message ?? error));
+        try {
+          execution.kill?.();
+        } catch {
+          // nothing to stop
+        }
+        return undefined;
+      }
+      debug('promoted', job.id, String(timeoutMs));
+      return promotedResult(job.id, timeoutMs, out, err);
     }
   };
   return ShellSwitchExecutor;
@@ -2428,7 +2703,11 @@ function attachAgent(ctx, config, agent) {
         // tool. Which one the model sees is decided by a scope filter below, so
         // switching the selection in Settings takes effect without a remount.
         const [Executor, modules] = await Promise.all([shellSwitchExecutor(), shipped()]);
-        new Executor(inner, executorConfig(config));
+        const executor = new Executor(inner, executorConfig(config));
+        // The executor has no idea which Agent it serves (the shipped contract
+        // does not pass one), but a promoted job is filed under the conversation
+        // that ran the command, exactly like `bg_start` does.
+        executor.ownerAgent = agent;
         // One tool per dialect, and only the one this selection needs: `bash`
         // runs a bash-family shell, the official `pwsh` tool is used for a
         // PowerShell selection. Mounting the unused one and hiding it would

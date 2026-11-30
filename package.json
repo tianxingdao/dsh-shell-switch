@@ -90,7 +90,8 @@
     }
   },
   "scripts": {
-    "check": "node --check index.js && node --check client.js && node --check background.js && node --check background-tools.js && node --check terminal.js && node --check acl-hint.js && node scripts/verify-package-files.mjs",
+    "check": "node --check index.js && node --check client.js && node --check background.js && node --check background-tools.js && node --check terminal.js && node --check acl-hint.js && node scripts/verify-package-files.mjs && npm test",
+    "test": "node test/background.test.mjs",
     "prepublishOnly": "npm run check"
   },
   "publishConfig": {

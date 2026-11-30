@@ -65,6 +65,7 @@ This plugin fills that gap: **detect every local shell → choose one in Setting
 ## Features
 
 - **A `bash` tool built on the shipped packages**: it reuses `@deepseek-ai/dsh-tool-bash` and `@deepseek-ai/dsh-bash-sandbox` and only swaps the executable. Timeouts, output spill files, sandbox escalation and the `[exit code: N]` marker all behave exactly like the official tool.
+- **Timeout promotion**: a foreground command that reaches `timeoutMs` is not killed; it becomes a background job (the call returns a `jobId` for `bg_output` / `bg_kill`).
 - **Persistent background sessions**: four self-contained tools — `bg_start` / `bg_output` / `bg_list` / `bg_kill` — that spawn **real detached processes** (they outlive the tool call and a harness restart), stream their log incrementally, and stop the whole process tree. **No dependency on `@deepseek-ai/dsh-tool-jobs`**. When `dsh-better-sidebar` is installed, a "Background jobs" sidebar tab is registered too (This conversation / All, tree grouped by conversation, streaming log, one-click stop).
 - **Settings → Shell selector**: a dropdown listing every detected shell with version and path, plus Save, Reset and Rescan. Manually entered shell paths are validated and added to their own picker group. The change applies to the **next command** — no restart.
 - **Sidebar terminal integration**: the terminal dropdown uses the same detected-shell list, including individual WSL distributions. When `dsh-better-sidebar` is installed, Settings shows a **follow this selection** checkbox (on by default); newly opened terminals then use the selected shell, while an explicit terminal-dropdown choice still wins. Existing terminals are left running.
@@ -182,6 +183,8 @@ Key points:
 
 - **Truly persistent**: the process is `spawn(..., { detached: true })` + `unref()`, output redirected to `%DSH_HOME%\shell-switch-jobs\<id>.log`. It keeps running after the tool call and even after a harness restart; a job still alive across a restart is marked `orphan` and can still be killed.
 - **Not sandbox-confined**: `bg_start` runs outside the managed `ctx.subprocess`, so it is **not** confined by the session sandbox — background daemons and read-only confinement contradict each other. The tool description states this explicitly.
+- **Timeout promotion**: a foreground command that reaches `timeoutMs` (2 minutes by default) is no longer killed. The still-running process is handed to this plugin's own background manager and the call returns `[still running after 120000ms; moved to background job bg-xxxx]`; keep reading it with `bg_output bg-xxxx`, stop it with `bg_kill bg-xxxx`, and it shows up in the sidebar panel tagged "took over on timeout". Typical case: a `docker build` / `mvn package` that needed 30 more seconds used to get SIGTERM→SIGKILL.
+  Two things to know: (1) a promoted job rides on DSH's managed `ctx.subprocess`, so it **ends with the host** — use `bg_start` for something that must outlive a restart; (2) setting `promoteOnTimeout: false` (or disabling `background.enabled`) restores the old "kill at the deadline" behaviour.
 - **Log rotation**: per-job log cap `maxLogBytes` (default 8 MB, dropped from the head); retained-job cap `maxJobs` (default 50, oldest settled first).
 - **Automatic cleanup is on by default**: across **all conversations combined**, keep only the newest **50 stopped jobs** and delete older records and logs. Running or stopping jobs are never removed. The on/off choice and retention count persist across restarts.
 - **Empty logs render correctly**: a command that produced no output shows "No output" rather than staying on "Loading…" forever.
@@ -313,6 +316,7 @@ The `shell-switch` row in the profile patch:
 | `maxOutputBytes` | `64000` | In-memory cap per stream; beyond it output spills to a file |
 | `maxSpillBytes` | `67108864` | Spill-file cap |
 | `graceMs` | `3000` | Grace period between termination and a forced kill |
+| `promoteOnTimeout` | `true` | Keep a foreground command that reaches its timeout running as a background job (`bg_output` / `bg_kill`) instead of killing it |
 | `loadProfile` | `false` | Load the user's `$PROFILE` for the plugin's own PowerShell executor (the official `pwsh` tool follows its own convention) |
 | `background.enabled` | `true` | Enable persistent background sessions (the `bg_*` tools and the sidebar tab) |
 | `background.maxLogBytes` | `8388608` | Per-job log cap (dropped from the head when exceeded) |

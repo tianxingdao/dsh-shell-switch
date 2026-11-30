@@ -60,6 +60,7 @@ Windows 上的 DSH 默认有两条 shell 路径：
 ## 功能
 
 - **`bash` 工具**：复用官方 `@deepseek-ai/dsh-tool-bash` 与 `@deepseek-ai/dsh-bash-sandbox`，只把执行文件换成你选的 shell。因此超时、输出 spill、沙箱升级、`[exit code: N]` 标记等行为与官方一致。
+- **超时转后台**：跑到 `timeoutMs` 的前台命令不会被杀，而是交给后台管理器继续跑（工具返回 `jobId`，可用 `bg_output` / `bg_kill` 接管）。
 - **持久后台会话**：自带 `bg_start` / `bg_output` / `bg_list` / `bg_kill` 四个工具，启动**真正 detach 的常驻进程**（工具调用结束、harness 重启后仍在跑），可增量读日志、按整棵进程树停止。**不依赖** `@deepseek-ai/dsh-tool-jobs`。装了 `dsh-better-sidebar` 时还会注册一个「后台任务」侧栏页（本会话 / 全部、树形分组、流式日志、一键停止）。
 - **设置 → Shell 选择器**：下拉框列出本机所有 shell（含版本、路径），支持保存、恢复默认、重新扫描；也可手动输入 shell 路径，校验后加入独立分组。保存后**下一条命令即生效**，无需重启。
 - **侧边终端联动**：终端下拉使用同一份检测到的 shell 列表，包括各个 WSL 发行版。安装了 `dsh-better-sidebar` 时，设置页会显示「跟随这里的 Shell 选择」勾选框（默认开启）；新建终端默认使用当前选择，终端下拉里手动指定的 shell 仍优先。已有终端保持运行，不受影响。
@@ -242,6 +243,10 @@ bash: {
 - **真正的后台常驻**：进程以 `detached` 方式启动并 `unref()`，输出重定向到 `%DSH_HOME%\shell-switch-jobs\<id>.log`。工具调用结束、甚至 harness 重启后，它仍在运行；重启后仍活着的任务标为 `orphan`，仍可 `bg_kill` 清理。
 - **不受沙箱约束**：`bg_start` 启动的是脱离进程，**不受**会话文件沙箱限制（后台常驻与只读沙箱语义冲突）。它已脱离受管的 `ctx.subprocess`，以其用户权限运行——工具描述里也明确标注了这一点。
 - **`run_in_background` 已关闭**：`bash` 工具不再暴露 `run_in_background` 参数，后台工作统一走 `bg_*`，避免两套并存、也避免与官方 jobs 组件冲突。
+- **超时转后台（promotion）**：前台命令跑到 `timeoutMs`（默认 2 分钟）时不再被杀掉，而是把这个**还活着的进程交给本插件自己的后台管理器**，工具立刻返回
+  `[still running after 120000ms; moved to background job bg-xxxx]`，之后用 `bg_output bg-xxxx` 继续读、`bg_kill bg-xxxx` 收掉，侧栏面板里也会出现这一条（标「超时接管」）。
+  典型场景：`npm install` / `docker build` / `mvn package` 只差几十秒，以前到点被 SIGTERM→SIGKILL，现在继续跑完。
+  两点要知道：① 被接管的进程属于 DSH 受管的 `ctx.subprocess`，**宿主重启时会随之结束**（想要跨重启存活，用 `bg_start` 起）；② 关掉 `background.enabled` 或设 `promoteOnTimeout: false` 就回到「到点即杀」的旧行为。
 - **日志轮转**：每个任务日志上限 `maxLogBytes`（默认 8 MB），超出从头部丢弃；保留任务数上限 `maxJobs`（默认 50），先淘汰最旧的已结束任务。
 - **自动清理默认开启**：对**所有会话合计**只保留最新 **50 个已停止任务**，更早的记录和日志自动删除；运行中或停止中的任务不会被清理。开关和保留数量会持久化，重启后仍有效。
 - **空日志正常显示**：没有产生输出的命令会显示「暂无输出」，不会一直停留在「加载中…」。
@@ -316,6 +321,7 @@ profile patch 中的 `shell-switch` 行：
 | `maxOutputBytes` | `64000` | 单流输出内存上限，超出转存 spill 文件 |
 | `maxSpillBytes` | `67108864` | spill 文件上限 |
 | `graceMs` | `3000` | 终止到强杀的宽限期 |
+| `promoteOnTimeout` | `true` | 前台命令超时时转成一个后台任务继续跑（`bg_output` / `bg_kill` 接管），而不是杀掉 |
 | `loadProfile` | `false` | 选择 PowerShell 时是否加载用户的 `$PROFILE` |
 | `background.enabled` | `true` | 是否启用持久后台会话（`bg_*` 工具与侧栏页） |
 | `background.maxLogBytes` | `8388608` | 单个后台任务日志上限（超出从头丢弃） |

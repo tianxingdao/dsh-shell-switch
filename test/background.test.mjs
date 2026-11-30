@@ -1,0 +1,223 @@
+/**
+ * Tests for the background manager's *adoption* path: the job a foreground
+ * `bash` call hands over when it reaches its timeout ("promotion").
+ *
+ * The manager is exercised against a fake execution handle rather than a real
+ * subprocess, because the point under test is the bookkeeping — the record, the
+ * log mirror, settlement and restart reconciliation — not the process itself.
+ *
+ * `DSH_HOME` is pointed at a throwaway directory before the manager is used, so
+ * a test run never touches the real job index.
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-shell-switch-test-'));
+process.env.DSH_HOME = tempHome;
+
+const { BackgroundSessions } = await import('../background.js');
+
+/** A stream reader over an append-only string buffer, read by byte offset. */
+function bufferReader() {
+  let text = '';
+  return {
+    push(chunk) {
+      text += chunk;
+    },
+    readFrom(offset) {
+      const from = Math.max(0, Math.min(offset, text.length));
+      return { text: text.slice(from), nextOffset: text.length, lossy: false };
+    },
+  };
+}
+
+/**
+ * A fake execution handle shaped like `ShellExecution`: output rings, `done`,
+ * and a `kill()` that records the request.
+ * @returns {object} the handle plus helpers the tests write through.
+ */
+function fakeExecution() {
+  const stdout = bufferReader();
+  const stderr = bufferReader();
+  let settle;
+  let fail;
+  const done = new Promise((resolve, reject) => {
+    settle = resolve;
+    fail = reject;
+  });
+  const state = { killed: false };
+  const handle = {
+    status: 'running',
+    exitCode: null,
+    signal: null,
+    observed: { stdout, stderr },
+    done,
+    readOutput: () => ({ delta: '', lossy: false }),
+    kill: () => {
+      state.killed = true;
+      return true;
+    },
+  };
+  return {
+    handle,
+    state,
+    out: (chunk) => stdout.push(chunk),
+    err: (chunk) => stderr.push(chunk),
+    exit: (exitCode = 0, signal = null) => {
+      handle.status = 'exited';
+      settle({ exitCode, signal });
+    },
+    break: (error) => fail(error),
+  };
+}
+
+/** Let the mirror interval (500 ms) run at least once. */
+const mirrorTick = () => new Promise((resolve) => setTimeout(resolve, 650));
+
+test('adopt() files a live foreground process as a running, promoted job', async () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const fake = fakeExecution();
+  const job = sessions.adopt({
+    process: fake.handle,
+    command: 'npm run build',
+    cwd: tempHome,
+    shellLabel: '内置 Niubash 1.5.2',
+    sessionId: 'session-a',
+    startedAt: Date.now() - 120000,
+  });
+  try {
+    assert.equal(job.status, 'running');
+    assert.equal(job.promoted, true);
+    assert.equal(job.command, 'npm run build');
+    assert.equal(job.sessionId, 'session-a');
+    assert.ok(job.durationMs >= 120000, 'duration is measured from the foreground start');
+    assert.equal(sessions.get(job.id)?.promoted, true);
+  } finally {
+    fake.exit(0);
+    sessions.dispose();
+  }
+});
+
+test('a read flushes the mirror and continues by offset', () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const fake = fakeExecution();
+  const job = sessions.adopt({ process: fake.handle, command: 'npm run build', cwd: tempHome });
+  try {
+    fake.out('compiling...\n');
+    fake.err('warning: deprecated\n');
+    // No waiting: a read flushes the pending output itself.
+    const first = sessions.read(job.id, 0, 4096);
+    assert.equal(first.ok, true);
+    assert.match(first.text, /compiling\.\.\./);
+    assert.match(first.text, /warning: deprecated/);
+    // A second read continues after what the first one consumed.
+    fake.out('done in 340s\n');
+    const second = sessions.read(job.id, first.offset, 4096);
+    assert.match(second.text, /done in 340s/);
+    assert.doesNotMatch(second.text, /compiling/);
+  } finally {
+    fake.exit(0);
+    sessions.dispose();
+  }
+});
+
+test('the mirror interval keeps the log current without a reader', async () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const fake = fakeExecution();
+  const job = sessions.adopt({ process: fake.handle, command: 'npm run build', cwd: tempHome });
+  try {
+    fake.out('tick without a reader\n');
+    await mirrorTick();
+    const record = sessions.list().find((entry) => entry.id === job.id);
+    assert.match(fs.readFileSync(record.logPath, 'utf8'), /tick without a reader/);
+  } finally {
+    fake.exit(0);
+    sessions.dispose();
+  }
+});
+
+test('the output already shown to the model is not repeated in the job log', async () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const fake = fakeExecution();
+  fake.out('first half\n');
+  const job = sessions.adopt({
+    process: fake.handle,
+    command: 'npm test',
+    cwd: tempHome,
+    // The foreground result carried these bytes; the log continues after them.
+    seedOffsets: { stdout: 'first half\n'.length, stderr: 0 },
+  });
+  try {
+    fake.out('second half\n');
+    await mirrorTick();
+    const read = sessions.read(job.id, 0, 4096);
+    assert.doesNotMatch(read.text, /first half/);
+    assert.match(read.text, /second half/);
+  } finally {
+    fake.exit(0);
+    sessions.dispose();
+  }
+});
+
+test('a settled process finishes its job and keeps the tail', async () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const fake = fakeExecution();
+  const job = sessions.adopt({ process: fake.handle, command: 'make', cwd: tempHome });
+  fake.out('building\n');
+  fake.exit(2, null);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const settled = sessions.get(job.id);
+  assert.equal(settled?.status, 'exited');
+  assert.equal(settled?.exitCode, 2);
+  assert.ok(settled?.endedAt);
+  // The final flush happens after settlement, not before it.
+  assert.match(sessions.read(job.id, 0, 4096).text, /building/);
+  sessions.dispose();
+});
+
+test('a failed handle marks the job failed instead of leaving it running', async () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const fake = fakeExecution();
+  const job = sessions.adopt({ process: fake.handle, command: 'make', cwd: tempHome });
+  fake.break(new Error('range terminated'));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const settled = sessions.get(job.id);
+  assert.equal(settled?.status, 'failed');
+  assert.match(String(settled?.error), /range terminated/);
+  sessions.dispose();
+});
+
+test('kill() stops a promoted job through its own handle', async () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const fake = fakeExecution();
+  const job = sessions.adopt({ process: fake.handle, command: 'sleep 300', cwd: tempHome });
+  const killed = sessions.kill(job.id, 'user asked');
+  assert.equal(killed.ok, true);
+  assert.equal(fake.state.killed, true, 'the execution handle was asked to stop');
+  fake.exit(null, 'SIGTERM');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(sessions.get(job.id)?.status, 'killed');
+  sessions.dispose();
+});
+
+test('a promoted job cannot outlive a host restart', () => {
+  const dir = path.join(tempHome, 'shell-switch-jobs');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'index.json'), JSON.stringify({
+    version: 1,
+    jobs: [
+      { id: 'bgrestart', kind: 'bg', promoted: true, label: 'npm run build', command: 'npm run build', cwd: tempHome, sessionId: '', status: 'running', startedAt: Date.now(), logPath: path.join(dir, 'bgrestart.log'), bytes: 0 },
+      { id: 'bgdetached', kind: 'bg', label: 'dev server', command: 'node server.js', cwd: tempHome, sessionId: '', status: 'running', startedAt: Date.now(), pid: 999999, logPath: path.join(dir, 'bgdetached.log'), bytes: 0 },
+    ],
+  }), 'utf8');
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const promoted = sessions.get('bgrestart');
+  assert.equal(promoted?.status, 'exited');
+  assert.match(String(promoted?.error), /host restarted/);
+  // A detached job keeps the old reconciliation (dead pid → exited here).
+  assert.equal(sessions.get('bgdetached')?.status, 'exited');
+  sessions.dispose();
+});
