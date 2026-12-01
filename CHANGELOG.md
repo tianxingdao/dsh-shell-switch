@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.6] — 2026-12-01
+
 ### Added
 
 - **Timeout promotion: a foreground command that runs out of time is no longer
