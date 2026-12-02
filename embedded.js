@@ -294,14 +294,142 @@ async function download(url, dest, signal, debug = () => {}) {
 }
 
 /**
- * Extract a .tar.gz using the system `tar` (bsdtar on Windows 10+, tar on
- * Linux/macOS): no dependency, and bsdtar restores hardlinks the way the
- * official archive expects.
+ * Decide how to run `tar`, keeping a Windows drive letter out of the argument
+ * list where it would be misread.
+ *
+ * GNU tar (the build Git for Windows, MSYS2 and Cygwin ship) reads `C:\dir\x`
+ * as `host:path` and shells out to rsh, so `-xzf C:\…\x.tar.gz` dies with
+ * `tar (child): Cannot connect to C: resolve failed` and extracts nothing.
+ * bsdtar (the `tar` in Windows 10 1803+) has no such rule, which is why a plain
+ * call usually works: it only breaks when PATH resolves `tar` to a GNU build.
+ * So: prefer the system bsdtar by absolute path, and when it is absent pass bare
+ * names with cwd set, so no argument carries a colon at all.
+ *
+ * @param {string} archive - the .tar.gz path.
+ * @param {string} destDir - where to extract.
+ * @param {object} [options] - overrides for tests: platform, systemRoot, existsSync.
+ * @returns {{ file: string, args: string[], cwd?: string }} the invocation.
+ */
+export function tarPlan(archive, destDir, options = {}) {
+  const platform = options.platform ?? process.platform;
+  if (platform !== 'win32') {
+    return { file: 'tar', args: ['-xzf', archive, '-C', destDir] };
+  }
+  const exists = options.existsSync ?? fs.existsSync;
+  const systemRoot = options.systemRoot ?? process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows';
+  const systemTar = path.join(systemRoot, 'System32', 'tar.exe');
+  if (exists(systemTar)) {
+    // bsdtar: drive-letter paths are plain paths, and it restores the hardlinks
+    // the official archive relies on.
+    return { file: systemTar, args: ['-xzf', archive, '-C', destDir] };
+  }
+  const base = path.dirname(archive);
+  const rel = path.relative(base, destDir);
+  const inside = rel.length > 0 && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+  if (inside) {
+    // Same volume: name the archive and the target relative to it. Nothing in
+    // argv can then look like `host:path` to any tar flavour.
+    return { file: 'tar', args: ['-xzf', path.basename(archive), '-C', rel], cwd: base };
+  }
+  // Cross-volume: absolute paths are unavoidable, so tell GNU tar to stop
+  // treating `C:` as a remote host.
+  return { file: 'tar', args: ['--force-local', '-xzf', archive, '-C', destDir] };
+}
+
+/** First line of `tar --version`, memoised per command, for error messages. */
+const tarVersionCache = new Map();
+function tarVersion(file) {
+  const seen = tarVersionCache.get(file);
+  if (seen !== undefined) return seen;
+  let line = '';
+  try {
+    const out = execFileSync(file, ['--version'], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+    line = String(out).split(/\r?\n/)[0].trim();
+  } catch {
+    line = '';
+  }
+  tarVersionCache.set(file, line);
+  return line;
+}
+
+/** Run one extraction attempt, with an optional working directory. */
+function runTar(file, args, cwd) {
+  const options = { stdio: 'pipe', windowsHide: true };
+  if (cwd !== undefined) options.cwd = cwd;
+  return execFileSync(file, args, options);
+}
+
+/**
+ * Extract a .tar.gz according to `tarPlan`, and describe the failure in terms
+ * of the tar that actually ran: "Cannot connect to C" is invisible in a bare
+ * exit code, and it is the one failure users kept hitting.
  * @param {string} archive - the .tar.gz path.
  * @param {string} destDir - where to extract.
  */
-function extractTarGz(archive, destDir) {
-  execFileSync('tar', ['-xzf', archive, '-C', destDir], { stdio: 'pipe' });
+export function extractTarGz(archive, destDir) {
+  const plan = tarPlan(archive, destDir);
+  try {
+    runTar(plan.file, plan.args, plan.cwd);
+    return;
+  } catch (error) {
+    // A bsdtar rejects `--force-local`; for the cross-volume form that flag is
+    // the only reason to retry, so retry once without it before giving up.
+    if (plan.args[0] === '--force-local') {
+      try {
+        runTar(plan.file, plan.args.slice(1), plan.cwd);
+        return;
+      } catch {
+        // fall through to the original failure
+      }
+    }
+    const version = tarVersion(plan.file);
+    const detail = String(error?.stderr ?? '').trim().split(/\r?\n/).slice(0, 3).join(' | ');
+    const shown = version.length > 0 ? `${plan.file} (${version})` : plan.file;
+    const hint = /GNU tar/i.test(version) && /Cannot connect to/i.test(detail)
+      ? ' — that tar reads the C: in the path as a remote host; the Windows bsdtar (System32\\tar.exe) or --force-local is required'
+      : '';
+    const failure = new Error(`extracting ${path.basename(archive)} failed via ${shown}${detail.length > 0 ? `: ${detail}` : ''}${hint}`);
+    // Keep the underlying code (EPERM, EACCES, ENOENT) so callers and tests can
+    // tell "this machine will not run tar" from "this archive is unreadable".
+    failure.code = error?.code;
+    failure.cause = error;
+    throw failure;
+  }
+}
+
+/** Payload files a complete package must carry next to the launcher. */
+function requiredPayload() {
+  if (process.platform !== 'win32') return [];
+  return [path.join('winuxcmd', 'bin', 'bash.exe'), path.join('winuxcmd', 'bin', 'sh.exe')];
+}
+
+/**
+ * Check that an extracted install is complete, then run it once so the shell can
+ * finish its own first-run setup — it materializes `winuxcmd\usr\bin` and its
+ * state file next to the executable. A tree that is half extracted, or that the
+ * sandboxed shell cannot write into, fails here at install time instead of
+ * surfacing later as an unexplained `os error 5` on the first command.
+ * @param {string} exe - the launcher path.
+ * @param {object} [options] - `timeoutMs` for the warm-up run (default 120000).
+ * @returns {{ ok: boolean, missing: string[], error?: string }} the verdict.
+ */
+export function healthCheck(exe, options = {}) {
+  if (!fs.existsSync(exe)) {
+    return { ok: false, missing: [path.basename(exe)], error: 'the launcher is missing' };
+  }
+  const dir = path.dirname(exe);
+  const missing = requiredPayload().filter((rel) => !fs.existsSync(path.join(dir, rel)));
+  if (missing.length > 0) {
+    return { ok: false, missing, error: 'the extracted package is incomplete' };
+  }
+  const timeout = Math.max(5000, Number(options.timeoutMs ?? 120000));
+  try {
+    execFileSync(exe, ['-c', ':'], { stdio: 'pipe', timeout, windowsHide: true });
+  } catch (error) {
+    const detail = String(error?.stderr ?? '').trim().split(/\r?\n/).slice(0, 3).join(' | ');
+    return { ok: false, missing: [], error: detail.length > 0 ? detail : String(error?.message ?? error) };
+  }
+  return { ok: true, missing: [] };
 }
 
 /**
@@ -350,6 +478,13 @@ export async function installEmbedded(options = {}) {
       fs.writeFileSync(path.join(vdir, '.launcher-dir'), launcherDir, 'utf8');
     }
     try { fs.unlinkSync(archivePath); } catch { /* ignore */ }
+    const health = healthCheck(exePath);
+    if (!health.ok) {
+      const why = health.missing.length > 0
+        ? `${health.error} (missing ${health.missing.join(', ')})`
+        : String(health.error);
+      throw new Error(`the extracted package failed its self-check: ${why}`);
+    }
     writeCurrentTag(tag);
     debug('embedded: installed at ' + exePath);
     return { ok: true, path: exePath, version: tag };
@@ -536,9 +671,12 @@ export async function updateEmbedded(tag, options = {}) {
   if (!install.ok) return { ok: false, error: install.error };
   // Verify the freshly extracted binary actually runs before trusting it.
   const exe = resolveInVersionDir(target, desc.exeRel);
-  const probed = exe === undefined ? undefined : probeBinaryVersion(exe);
-  if (probed === undefined && exe === undefined) {
+  if (exe === undefined) {
     return { ok: false, error: 'new version extracted but the launcher is missing' };
+  }
+  const health = healthCheck(exe);
+  if (!health.ok) {
+    return { ok: false, error: `new version failed its self-check: ${health.error}` };
   }
   writeCurrentTag(target);
   // Keep only the current + the immediate previous version for rollback.

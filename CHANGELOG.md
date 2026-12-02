@@ -6,6 +6,43 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.7] — 2026-12-02
+
+### Fixed
+
+- **The bundled bash could not be installed or updated on any machine whose
+  PATH resolves `tar` to a GNU build.** Extraction ran
+  `tar -xzf C:\…\niubash-v1.5.1-win-x64.tar.gz -C C:\…\v1.5.1`. GNU tar — the
+  build Git for Windows, MSYS2 and Cygwin ship — reads the `C:` as `host:path`
+  and shells out to rsh, so the call died with
+  `tar (child): Cannot connect to C: resolve failed` / `gzip: stdin: unexpected
+  end of file` / `Child returned status 128` and unpacked nothing. bsdtar (the
+  `tar` in Windows 10 1803+) has no such rule, which is why the plain call
+  worked everywhere it had been tried. Removing the old version and reinstalling
+  then left the user with no bundled shell at all. Extraction now uses the
+  system bsdtar by absolute path, and falls back to bare names with a working
+  directory — no argument carrying a colon — when it is absent; a target on
+  another volume gets an absolute path plus `--force-local`.
+- **A package that unpacked but was not usable only failed on the first
+  command**, as an unexplained `niu: 拒绝访问。 (os error 5)` with no output at
+  all. Install and update now self-check before the `current` pointer moves:
+  the launcher and the `winuxcmd\bin` payload must both exist, and the shell is
+  run once (`-c ':'`) so its first-run setup — which materializes
+  `winuxcmd\usr\bin` and its state file next to the executable — happens in the
+  host process instead of inside the sandboxed first command. A tree that fails
+  that check is reported at install time, naming what is missing, and the
+  previously working version stays active. The update path now uses this same
+  check instead of the narrower "does `--version` answer" probe.
+
+### Added
+
+- `test/embedded.test.mjs` pins both behaviours: where `tar` is taken from
+  (system bsdtar by absolute path, colon-free arguments otherwise,
+  `--force-local` for a cross-volume target), a real extract round-trip from an
+  archive that sits on a Windows drive, the failure message naming the tar that
+  actually ran, and the self-check verdicts for a missing launcher, an
+  incomplete package, and a real install.
+
 ## [0.4.6] — 2026-12-01
 
 ### Added
