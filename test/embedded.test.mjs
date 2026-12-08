@@ -14,12 +14,13 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { embeddedExePath, embeddedInstalled, extractTarGz, healthCheck, tarPlan } from '../embedded.js';
+import { embeddedExePath, embeddedInstalled, extractTarGz, healthCheck, tarPlan, verifyArchiveChecksum } from '../embedded.js';
 
 const win32 = process.platform === 'win32';
 /** The warm-up test needs a real package, not just the platform. */
@@ -138,4 +139,106 @@ test('a real install passes the self-check and warms itself up', { skip: embedde
   // catch, so assert the layout it leaves behind is there.
   const layout = path.join(path.dirname(exe), 'winuxcmd');
   assert.ok(fs.existsSync(layout), 'the package layout is present');
+});
+
+/** Build a fake SHA256SUMS body for one asset name over one file content. */
+function sumsBody(content, assetName, hashOverride) {
+  const hash = hashOverride ?? createHash('sha256').update(content).digest('hex');
+  return `${hash}  ${assetName}\n${'a'.repeat(64)}  niubash-v0.0.0-other.tar.gz\n`;
+}
+
+/** A fetch stub that answers every request with the given sums text (or throws). */
+function fetchStub(sumsText, status = 200) {
+  return async () => ({
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => sumsText,
+  });
+}
+
+test('a download whose hash matches SHA256SUMS verifies', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-embed-sums-'));
+  try {
+    const content = 'real archive bytes';
+    const file = path.join(root, 'niubash-v1.5.3-win-x64.tar.gz');
+    fs.writeFileSync(file, content);
+    const fetchImpl = fetchStub(sumsBody(content, 'niubash-v1.5.3-win-x64.tar.gz'));
+    const verdict = await verifyArchiveChecksum(path.basename(file), file, { fetchImpl });
+    assert.equal(verdict.ok, true, JSON.stringify(verdict));
+    assert.equal(verdict.actual, createHash('sha256').update(content).digest('hex'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a corrupted download fails verification and says why', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-embed-sums-'));
+  try {
+    const file = path.join(root, 'niubash-v1.5.3-win-x64.tar.gz');
+    fs.writeFileSync(file, 'tampered bytes');
+    const verdict = await verifyArchiveChecksum(
+      path.basename(file),
+      file,
+      { fetchImpl: fetchStub(sumsBody('real archive bytes', 'niubash-v1.5.3-win-x64.tar.gz')) },
+    );
+    assert.equal(verdict.ok, false);
+    assert.match(verdict.error, /SHA256 mismatch/);
+    assert.match(verdict.error, /expected [0-9a-f]{12}/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('an asset the manifest does not list is rejected', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-embed-sums-'));
+  try {
+    const file = path.join(root, 'niubash-v1.5.3-win-x64.tar.gz');
+    fs.writeFileSync(file, 'bytes');
+    const verdict = await verifyArchiveChecksum(path.basename(file), file, {
+      fetchImpl: fetchStub(sumsBody('bytes', 'niubash-v9.9.9-other.tar.gz')),
+    });
+    assert.equal(verdict.ok, false);
+    assert.match(verdict.error, /not listed in SHA256SUMS/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('an asset name without a version skips the check', async () => {
+  const verdict = await verifyArchiveChecksum('custom.tar.gz', path.join(os.tmpdir(), 'custom.tar.gz'), {
+    fetchImpl: async () => { throw new Error('must not fetch'); },
+  });
+  assert.equal(verdict.ok, true, 'nothing to verify against, so the install proceeds');
+  assert.match(verdict.error, /skipping/);
+});
+
+test('a missing manifest fails the install loudly instead of trusting the bytes', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-embed-sums-'));
+  try {
+    const file = path.join(root, 'niubash-v1.5.3-win-x64.tar.gz');
+    fs.writeFileSync(file, 'bytes');
+    const verdict = await verifyArchiveChecksum(path.basename(file), file, { fetchImpl: fetchStub('', 404) });
+    assert.equal(verdict.ok, false);
+    assert.match(verdict.error, /SHA256SUMS HTTP 404/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the manifest URL is the plain release tag, never the platform suffix', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-embed-sums-'));
+  try {
+    const file = path.join(root, 'niubash-v1.5.3-win-x64.tar.gz');
+    fs.writeFileSync(file, 'bytes');
+    const seen = [];
+    const fetchImpl = async (url) => { seen.push(String(url)); return fetchStub('', 404)(url); };
+    // Explicit tag (the install path always knows it) ...
+    await verifyArchiveChecksum(path.basename(file), file, { tag: '1.5.3', fetchImpl });
+    assert.ok(seen.at(-1).endsWith('/v1.5.3/SHA256SUMS'), `bad URL: ${seen.at(-1)}`);
+    // ... and the name-only fallback must not mistake `1.5.3-win` for the tag.
+    await verifyArchiveChecksum(path.basename(file), file, { fetchImpl });
+    assert.ok(seen.at(-1).endsWith('/v1.5.3/SHA256SUMS'), `bad URL: ${seen.at(-1)}`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -148,6 +148,11 @@ window.__ModuleLoader__.load({
       embInstalled: 'Built-in bash installed',
       embRemoved: 'Built-in bash removed',
       embFailed: 'Built-in bash action failed',
+      embProgressDownload: 'Downloading…',
+      embProgressVerify: 'Verifying SHA256…',
+      embProgressExtract: 'Extracting…',
+      embProgressHealth: 'Running self-check…',
+      embProgressDone: 'Finishing…',
       embNotInstalled: 'not installed',
       embCheck: 'Check for updates',
       embChecking: 'Checking…',
@@ -297,6 +302,11 @@ window.__ModuleLoader__.load({
       embInstalled: '内置 bash 已安装',
       embRemoved: '内置 bash 已移除',
       embFailed: '内置 bash 操作失败',
+      embProgressDownload: '正在下载…',
+      embProgressVerify: '正在校验 SHA256…',
+      embProgressExtract: '正在解压…',
+      embProgressHealth: '正在自检…',
+      embProgressDone: '即将完成…',
       embNotInstalled: '未安装',
       embCheck: '检查更新',
       embChecking: '检查中…',
@@ -562,6 +572,7 @@ window.__ModuleLoader__.load({
       const [embMsg, setEmbMsg] = React.useState(null);
       const [embCheck, setEmbCheck] = React.useState(null);
       const [embOp, setEmbOp] = React.useState(null);
+      const [embProgress, setEmbProgress] = React.useState(null);
       const [manualPath, setManualPath] = React.useState('');
       const betterSidebar = useBetterSidebarPresent();
       // Follow-up reads while the host is still probing (see `load`).
@@ -584,11 +595,38 @@ window.__ModuleLoader__.load({
       const currentValue = optionValue(state?.selected ?? {});
       const activeValue = draft === '' ? currentValue : draft;
 
+      /** Map a host progress event to its (localized) one-line label. */
+      const embProgressText = (p) => {
+        const keys = {
+          'download-start': 'embProgressDownload',
+          'download-progress': 'embProgressDownload',
+          verify: 'embProgressVerify',
+          extract: 'embProgressExtract',
+          healthcheck: 'embProgressHealth',
+          done: 'embProgressDone',
+        };
+        const pct = typeof p?.percent === 'number' ? ' ' + p.percent + '%' : '';
+        return t(keys[p?.phase] ?? 'embProgressDownload') + pct;
+      };
+ 
+      /** Poll the host progress endpoint while a long embedded op runs; returns a stop function. */
+      const pollEmbProgress = (op) => {
+        const timer = setInterval(async () => {
+          try {
+            const res = await request('/embedded/progress');
+            if (res.progress !== null && res.progress?.op === op) setEmbProgress(res.progress);
+          } catch { /* best-effort: the install itself keeps going */ }
+        }, 500);
+        return () => clearInterval(timer);
+      };
+ 
       /** Install or remove the embedded Niubash, then refresh the shell list. */
       const embeddedAction = async (action) => {
         setEmbBusy(true);
         setError(null);
         setEmbMsg(null);
+        // Only the install (download+extract) is long enough to be worth polling.
+        const stopPoll = action === 'install' ? pollEmbProgress('install') : null;
         try {
           const res = await request(`/embedded/${action}`, {
             method: 'POST',
@@ -604,6 +642,7 @@ window.__ModuleLoader__.load({
         } catch (failure) {
           setEmbMsg(`${t('embFailed')}：${failure.message}`);
         } finally {
+          if (stopPoll !== null) { stopPoll(); setEmbProgress(null); }
           setEmbBusy(false);
         }
       };
@@ -630,6 +669,7 @@ window.__ModuleLoader__.load({
       const updateEmb = async () => {
         setEmbOp('update');
         setEmbMsg(null);
+        const stopPoll = pollEmbProgress('update');
         try {
           const res = await request('/embedded/update', {
             method: 'POST',
@@ -646,6 +686,8 @@ window.__ModuleLoader__.load({
         } catch (failure) {
           setEmbMsg(`${t('embFailed')}：${failure.message}`);
         } finally {
+          stopPoll();
+          setEmbProgress(null);
           setEmbOp(null);
         }
       };
@@ -1123,6 +1165,10 @@ window.__ModuleLoader__.load({
             // Installed versions list (for transparency / rollback targets).
             embInfo.installed === true && Array.isArray(embInfo.versions) && embInfo.versions.length > 0
               ? h('p', { style: styles.hint }, `${t('embVersions')}：${embInfo.versions.join(', ')}`)
+              : null,
+            // Live progress while the host is downloading/extracting.
+            embProgress !== null && (embBusy === true || embOp === 'update')
+              ? h('p', { style: styles.hint }, embProgressText(embProgress))
               : null,
             embMsg !== null ? h('p', { style: styles.message }, embMsg) : null)
           : null,

@@ -974,6 +974,10 @@ let embeddedOptions = { enabled: isWin, autoInstall: true, baseUrl: '', releases
 
 /** Last embedded update-check result, so the panel can show it without a call. */
 let embeddedUpdateState = { status: 'unknown', at: 0 };
+// Latest progress event from a running embedded install/update, or null.
+// The Settings page polls GET /embedded/progress while a long install is
+// in flight, because the POST itself only answers once it is finished.
+let embeddedProgress = null;
 
 /**
  * The embedded Niubash as a picker entry, or undefined when disabled / the
@@ -2217,11 +2221,26 @@ function registerRoutes(ctx, config) {
             lastCheck: embeddedUpdateState,
           });
         }
+        if (req.method === 'GET' && tail === '/embedded/progress') {
+          // Live progress of an in-flight install/update (or the tail of the
+          // last one until the page navigates away). Read-only, so it stays
+          // behind the same-origin check above like every other route.
+          return json(res, 200, { ok: true, progress: embeddedProgress });
+        }
         if (req.method === 'POST' && tail === '/embedded/install') {
           if (!String(req.headers['content-type'] ?? '').toLowerCase().includes('application/json')) {
             return json(res, 415, { ok: false, error: 'content-type must be application/json' });
           }
-          const result = await installEmbedded({ baseUrl: embeddedOptions.baseUrl || undefined, debug: (...p) => debug('embedded', ...p) });
+          const result = await installEmbedded({
+            baseUrl: embeddedOptions.baseUrl || undefined,
+            debug: (...p) => debug('embedded', ...p),
+            onEvent: (event) => {
+              // Forward progress to the polling endpoint. An HTTP reply is
+              // single-shot, so intermediate JSON written to the same res 
+              // would corrupt the final result; a poll keeps the channel clean.
+              embeddedProgress = { ...event, at: Date.now() };
+            },
+          });
           if (result.ok) { discovery = { at: 0, shells: [] }; embeddedUpdateState = { status: 'unknown', at: Date.now() }; }
           return json(res, result.ok ? 200 : 500, result);
         }
@@ -2250,6 +2269,12 @@ function registerRoutes(ctx, config) {
             baseUrl: embeddedOptions.baseUrl || undefined,
             keep: 1,
             debug: (...p) => debug('embedded', ...p),
+            onEvent: (event) => {
+              // Forward progress to the polling endpoint. An HTTP reply is
+              // single-shot, so intermediate JSON written to the same res 
+              // would corrupt the final result; a poll keeps the channel clean.
+              embeddedProgress = { ...event, at: Date.now() };
+            },
           });
           if (result.ok) {
             discovery = { at: 0, shells: [] };

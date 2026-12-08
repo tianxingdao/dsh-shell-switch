@@ -18,6 +18,7 @@
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -29,7 +30,7 @@ import path from 'node:path';
  * constant only seeds the very first download when the network needs a
  * pre-known asset name, and is the version shown if nothing is installed yet.
  */
-export const EMBEDDED_VERSION = '1.5.1';
+export const EMBEDDED_VERSION = '1.5.3';
 
 /** Default download host (the project's GitHub releases). */
 export const DEFAULT_BASE_URL = 'https://github.com/unixwin/niubash/releases/download';
@@ -204,6 +205,8 @@ function ensureDir(dir) {
  * handful of retries with resume makes the install reliable there.
  */
 const DOWNLOAD_ATTEMPTS = 5;
+/** Retries for the small SHA256SUMS manifest fetch (transient link failures). */
+const SUMS_FETCH_ATTEMPTS = 5;
 /** Per-attempt inactivity timeout: a stalled stream fails fast and retries. */
 const DOWNLOAD_STALL_MS = 30000;
 
@@ -217,7 +220,7 @@ const DOWNLOAD_STALL_MS = 30000;
  * @param {AbortSignal} [signal] - external cancellation.
  * @returns {Promise<{ done: boolean, received: number, total: number | null }>} attempt outcome.
  */
-async function downloadOnce(url, dest, startByte, signal) {
+async function downloadOnce(url, dest, startByte, signal, onChunk) {
   const controller = new AbortController();
   const onAbort = () => controller.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
@@ -244,6 +247,7 @@ async function downloadOnce(url, dest, startByte, signal) {
         if (stalled) throw new Error('download stalled');
         fs.writeSync(out, value);
         received += value.byteLength;
+        onChunk?.(received, total);
         armStall();
       }
     } finally {
@@ -267,16 +271,17 @@ async function downloadOnce(url, dest, startByte, signal) {
  * @param {string} dest - the destination file.
  * @param {AbortSignal} [signal] - cancellation.
  * @param {(line: string) => void} [debug] - progress logger.
+ * @param {(received: number, total: number | null) => void} [onProgress] - byte-level progress callback, called as chunks arrive.
  * @returns {Promise<void>} resolves when the file is written.
  */
-async function download(url, dest, signal, debug = () => {}) {
+async function download(url, dest, signal, debug = () => {}, onProgress) {
   let lastError;
   for (let attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt += 1) {
     if (signal?.aborted) throw new Error('aborted');
     let startByte = 0;
     try { startByte = fs.existsSync(dest) ? fs.statSync(dest).size : 0; } catch { startByte = 0; }
     try {
-      const result = await downloadOnce(url, dest, startByte, signal);
+      const result = await downloadOnce(url, dest, startByte, signal, onProgress);
       const size = fs.existsSync(dest) ? fs.statSync(dest).size : 0;
       if (result.total !== null && size < result.total) {
         throw new Error(`incomplete: ${size}/${result.total} bytes`);
@@ -360,6 +365,89 @@ function runTar(file, args, cwd) {
 }
 
 /**
+ * Verify a downloaded archive against the upstream release's `SHA256SUMS` file.
+ * The upstream publishes one SHA256SUMS per release listing every asset hash;
+ * we match the asset's basename and compare. This catches corruption, truncation
+ * and any proxy tampering that survives the content-length check in `download`.
+ * @param {string} assetName - the asset file name (e.g. `niubash-v1.5.3-win-x64.tar.gz`).
+ * @param {string} archivePath - the downloaded file to hash.
+ * @param {object} [options] - options.
+ * @param {string} [options.tag] - the release tag when the caller already knows it (the install path does); the asset name alone cannot carry a prerelease tag reliably because its platform suffix also contains dashes.
+ * @param {string} [options.baseUrl] - release host.
+ * @param {AbortSignal} [options.signal] - cancellation.
+ * @param {(line: string) => void} [options.debug] - progress logger.
+ * @returns {Promise<{ ok: boolean, expected?: string, actual?: string, error?: string }>} the verdict.
+ */
+export async function verifyArchiveChecksum(assetName, archivePath, options = {}) {
+  const baseUrl = String(options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
+  const debug = options.debug ?? (() => {});
+  // The caller's tag is authoritative. Fallback: peel the platform/arch suffix
+  // (`-win-x64.tar.gz` and friends) off the asset name first, then take the
+  // version — otherwise a naive parse grabs `1.5.3-win` and misses the manifest.
+  let tag = options.tag !== undefined ? String(options.tag).replace(/^v/i, '') : undefined;
+  if (tag === undefined) {
+    const stem = assetName.replace(/-(?:win|linux|macos)-(?:x64|x86_64|arm64|aarch64)\.tar\.gz$/i, '');
+    tag = /niubash-v(\d+\.\d+\.\d+(?:[-+][\w.]+)?)/.exec(stem)?.[1];
+  }
+  if (tag === undefined) {
+    return { ok: true, error: 'no version in asset name; skipping checksum' };
+  }
+  // Download SHA256SUMS from the same release. `fetchImpl` is an injection
+  // point for tests (offline fixtures); production uses the global fetch. The
+  // manifest is a few hundred bytes, but a flaky link kills the whole install
+  // here, so it gets the same retry treatment as the archive download.
+  const doFetch = typeof options.fetchImpl === 'function' ? options.fetchImpl : fetch;
+  const sumsUrl = `${baseUrl}/v${tag}/SHA256SUMS`;
+  debug(`embedded: fetching checksum manifest ${sumsUrl}`);
+  let sumsText;
+  let lastError;
+  for (let attempt = 1; attempt <= SUMS_FETCH_ATTEMPTS && sumsText === undefined; attempt += 1) {
+    try {
+      const response = await doFetch(sumsUrl, {
+        signal: options.signal,
+        redirect: 'follow',
+        headers: { 'User-Agent': 'dsh-shell-switch' },
+      });
+      if (!response.ok) {
+        return { ok: false, error: `SHA256SUMS HTTP ${response.status} for v${tag}` };
+      }
+      sumsText = await response.text();
+    } catch (error) {
+      lastError = error;
+      if (attempt < SUMS_FETCH_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(8000, 500 * 2 ** (attempt - 1))));
+      }
+    }
+  }
+  if (sumsText === undefined) {
+    return { ok: false, error: `cannot fetch SHA256SUMS: ${String(lastError?.message ?? lastError)}` };
+  }
+  // Parse: one `<hash>  <filename>` line per asset (GNU sha256sum format).
+  const lines = sumsText.split(/\r?\n/);
+  let expected;
+  for (const line of lines) {
+    const match = /^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$/.exec(line);
+    if (match !== null && match[2] === assetName) {
+      expected = match[1].toLowerCase();
+      break;
+    }
+  }
+  if (expected === undefined) {
+    return { ok: false, error: `asset ${assetName} not listed in SHA256SUMS` };
+  }
+  // Hash the downloaded file.
+  const hash = crypto.createHash('sha256');
+  const data = fs.readFileSync(archivePath);
+  hash.update(data);
+  const actual = hash.digest('hex');
+  if (actual !== expected) {
+    return { ok: false, expected, actual, error: `SHA256 mismatch: expected ${expected}, got ${actual}` };
+  }
+  debug(`embedded: checksum verified (${actual.slice(0, 12)}…)`);
+  return { ok: true, expected, actual };
+}
+
+/**
  * Extract a .tar.gz according to `tarPlan`, and describe the failure in terms
  * of the tar that actually ran: "Cannot connect to C" is invisible in a bare
  * exit code, and it is the one failure users kept hitting.
@@ -438,12 +526,15 @@ export function healthCheck(exe, options = {}) {
  * to call repeatedly: an already-installed launcher short-circuits.
  * @param {object} [options] - install options.
  * @param {string} [options.baseUrl] - release host (override for a mirror).
+ * @param {string} [options.op] - operation label for progress events (`install` by default; the update path passes `update`).
+ * @param {(event: { op: string, phase: string, received?: number, total?: number | null, percent?: number }) => void} [options.onEvent] - progress listener; each phase transition and (throttled) download byte update fires one event.
  * @param {(line: string) => void} [options.debug] - progress logger.
  * @param {AbortSignal} [options.signal] - cancellation.
  * @returns {Promise<{ ok: boolean, path?: string, error?: string, skipped?: boolean }>} the result.
  */
 export async function installEmbedded(options = {}) {
   const tag = String(options.tag ?? EMBEDDED_VERSION).replace(/^v/i, '');
+  const op = String(options.op ?? 'install');
   const desc = assetFor(process.platform, process.arch, tag);
   if (desc === undefined) {
     return { ok: false, skipped: true, error: `no embedded niubash build for ${process.platform}/${process.arch}` };
@@ -452,6 +543,22 @@ export async function installEmbedded(options = {}) {
     return { ok: true, path: embeddedExePath() };
   }
   const debug = options.debug ?? (() => {});
+  const onEvent = typeof options.onEvent === 'function' ? options.onEvent : () => {};
+  const emit = (phase, extra = {}) => {
+    try { onEvent({ op, phase, ...extra }); } catch { /* a listener must never break the install */ }
+  };
+  // Byte-level progress is far too chatty to forward as-is: coalesce it to at
+  // most one event every 200 ms (or when the download finishes).
+  let lastEmit = 0;
+  const onProgress = (received, total) => {
+    const now = Date.now();
+    if (now - lastEmit < 200) return;
+    lastEmit = now;
+    const percent = total !== null && Number.isFinite(total) && total > 0
+      ? Math.min(100, Math.round((received / total) * 100))
+      : undefined;
+    emit('download-progress', { received, total, percent });
+  };
   const root = embeddedRoot();
   const vdir = versionDir(tag);
   ensureDir(vdir);
@@ -459,8 +566,21 @@ export async function installEmbedded(options = {}) {
   const baseUrl = String(options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
   try {
     debug(`embedded: downloading ${desc.asset}`);
-    await download(`${baseUrl}/v${tag}/${desc.asset}`, archivePath, options.signal, debug);
+    emit('download-start', { asset: desc.asset });
+    await download(`${baseUrl}/v${tag}/${desc.asset}`, archivePath, options.signal, debug, onProgress);
+    // Verify the download against the upstream SHA256SUMS manifest before
+    // extracting it. A corrupt or tampered archive is caught here and triggers a
+    // retry rather than producing a half-installed shell.
+    debug('embedded: verifying checksum');
+    emit('verify');
+    const checksum = await verifyArchiveChecksum(desc.asset, archivePath, { tag, baseUrl, signal: options.signal, debug });
+    if (!checksum.ok) {
+      // Delete the bad archive and let the caller retry the whole install.
+      try { fs.unlinkSync(archivePath); } catch { /* ignore */ }
+      throw new Error(checksum.error ?? 'checksum verification failed');
+    }
     debug('embedded: extracting');
+    emit('extract');
     extractTarGz(archivePath, vdir);
     const launcherDir = findLauncherDir(vdir, desc.exeRel);
     if (launcherDir === undefined) {
@@ -485,8 +605,10 @@ export async function installEmbedded(options = {}) {
         : String(health.error);
       throw new Error(`the extracted package failed its self-check: ${why}`);
     }
+    emit('healthcheck');
     writeCurrentTag(tag);
     debug('embedded: installed at ' + exePath);
+    emit('done', { version: tag, path: exePath });
     return { ok: true, path: exePath, version: tag };
   } catch (error) {
     try { fs.unlinkSync(archivePath); } catch { /* ignore */ }
@@ -667,7 +789,7 @@ export async function updateEmbedded(tag, options = {}) {
       return { ok: true, version: previous, previous, unchanged: true };
     }
   }
-  const install = await installEmbedded({ ...options, tag: target });
+  const install = await installEmbedded({ ...options, tag: target, op: 'update' });
   if (!install.ok) return { ok: false, error: install.error };
   // Verify the freshly extracted binary actually runs before trusting it.
   const exe = resolveInVersionDir(target, desc.exeRel);

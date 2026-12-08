@@ -4,7 +4,34 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.8] — 2026-12-08
+
+### Added
+
+- **SHA256 verification of every embedded-bash download.** Install and update
+  now fetch the upstream `SHA256SUMS` manifest from the same release and hash
+  the archive before extracting it. A corrupt or incomplete download — or a
+  tampered one — fails loudly with the expected and actual hashes and the
+  archive is deleted, instead of a half-installed shell surfacing later as an
+  odd runtime error. A release without a manifest for the asset also fails
+  closed; only an asset name without a parseable version skips the check.
+- **Install/update progress in the Settings page.** The host now exposes
+  `GET /embedded/progress`, which reports what a running embedded install or
+  update is doing (downloading with byte counts and percent, verifying the
+  checksum, extracting, self-check). The page polls it while the action is in
+  flight and shows a live status line, instead of a bare "working…" label for
+  the whole multi-minute download.
+
+### Changed
+
+- The pinned embedded Niubash for fresh installs and the update check's
+  fallback is now **1.5.3** (previously 1.5.1). Existing installs keep the
+  version they run until updated.
+
+- `test/embedded.test.mjs` pins the checksum verification: matching hash
+  passes, a corrupted archive fails with the mismatch message, an asset the
+  manifest does not list is rejected, an asset name without a version skips
+  the check, and a missing manifest fails the install.
 
 ## [0.4.7] — 2026-12-02
 
