@@ -2201,6 +2201,15 @@ function registerRoutes(ctx, config) {
     path: API,
     handler: async (req, res) => {
       try {
+        // Host admission first: the same Host/Origin and browser/API checks
+        // every Host API route goes through (ctx.connection.requestRejection,
+        // present from DSH 0.2.1-rc.5). It answers 401 for an unauthenticated
+        // request and 403 for an untrusted one. Hosts without the API fall
+        // back to the same-origin check below.
+        const rejection = ctx.connection?.requestRejection?.(req);
+        if (rejection !== undefined) {
+          return json(res, rejection, { ok: false, error: rejection === 401 ? 'unauthorized' : 'forbidden' });
+        }
         if (!trusted(req)) return json(res, 403, { ok: false, error: 'forbidden' });
         const url = new URL(req.url ?? '/', 'http://localhost');
         const tail = url.pathname.slice(API.length) || '/';
