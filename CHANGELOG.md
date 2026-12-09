@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.9] — 2026-12-09
+
+### Security
+
+- The Settings HTTP surface now goes through the host's connection admission
+  (`ctx.connection.requestRejection`) before its own same-origin check: the
+  same Host/Origin validation and browser-session/API authentication every
+  Host API route gets, answered 401 (unauthenticated) or 403 (untrusted
+  origin). Hosts that predate the API (older than 0.2.1-rc.5) keep the
+  existing same-origin check as the fallback.
+
 ## [0.4.8] — 2026-12-08
 
 ### Added
