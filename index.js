@@ -2206,7 +2206,8 @@ function registerRoutes(ctx, config) {
         // present from DSH 0.2.1-rc.5). It answers 401 for an unauthenticated
         // request and 403 for an untrusted one. Hosts without the API fall
         // back to the same-origin check below.
-        const rejection = ctx.connection?.requestRejection?.(req);
+        const connection = ctx.get('connection');
+        const rejection = connection?.requestRejection?.(req);
         if (rejection !== undefined) {
           return json(res, rejection, { ok: false, error: rejection === 401 ? 'unauthorized' : 'forbidden' });
         }
