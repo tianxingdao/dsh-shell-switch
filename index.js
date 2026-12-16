@@ -2201,14 +2201,17 @@ function registerRoutes(ctx, config) {
     path: API,
     handler: async (req, res) => {
       try {
-        // Host admission first. On DSH 0.2.x the handler calls
-        // ctx.connection.requestRejection: it answers 401 for an unauthenticated
-        // request and 403 for an untrusted one. On 0.3.x that API is gone:
-        // WebServer authenticates the route itself before dispatch (its
-        // default auth policy is `required`, answered by the connection
-        // plugin's webserver/authorize listener), so requestRejection is
-        // undefined here and this falls through to the same-origin check below.
-        const rejection = ctx.connection?.requestRejection?.(req);
+        // Host admission first. On DSH 0.2.x the host connection service's
+        // requestRejection answers 401 for an unauthenticated request and 403
+        // for an untrusted one. On 0.3.x that API is gone: WebServer
+        // authenticates the route itself before dispatch (its default auth
+        // policy is `required`, answered by the connection plugin's
+        // webserver/authorize listener), so requestRejection is undefined here
+        // and this falls through to the same-origin check below.
+        // The service is read with ctx.get(): an optional read, so a host
+        // without a connection service still loads and keeps the same-origin check.
+        const connection = ctx.get('connection');
+        const rejection = connection?.requestRejection?.(req);
         if (rejection !== undefined) {
           return json(res, rejection, { ok: false, error: rejection === 401 ? 'unauthorized' : 'forbidden' });
         }
@@ -2519,15 +2522,8 @@ function registerRoutes(ctx, config) {
 
 /** Plugin row name, used by the Loader and the settings page. */
 export const name = 'shell-switch';
-/**
- * Services this row touches directly. `connection` is read by the route
- * handler for host admission (`ctx.connection.requestRejection`) on DSH
- * 0.2.x — without declaring it, Cordis raises `cannot get property
- * "connection" without inject` on hosts where the service is not already on
- * the context, which takes down every Settings route, including the
- * background-jobs panel's list read.
- */
-export const inject = ['webServer', 'subprocess', 'sandbox', 'sandboxPolicy', 'connection'];
+/** Services this row touches directly. */
+export const inject = ['webServer', 'subprocess', 'sandbox', 'sandboxPolicy'];
 
 /** Mount-time facts the settings page surfaces when a mount fails. */
 const diagnostics = { tool: 'idle', attached: 0, restricted: 0, pending: 0, error: null, pwshError: null };

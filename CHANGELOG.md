@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- Settings route host admission reads the optional connection service via
+  `ctx.get('connection')` (adopted #3) instead of requiring `connection` in the
+  `inject` list: the plugin keeps loading on a host without a connection
+  service and falls back to the same-origin check.
+
 ## [0.4.10] — 2026-12-16
 
 ### Changed
