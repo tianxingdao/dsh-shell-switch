@@ -2201,11 +2201,13 @@ function registerRoutes(ctx, config) {
     path: API,
     handler: async (req, res) => {
       try {
-        // Host admission first: the same Host/Origin and browser/API checks
-        // every Host API route goes through (ctx.connection.requestRejection,
-        // present from DSH 0.2.1-rc.5). It answers 401 for an unauthenticated
-        // request and 403 for an untrusted one. Hosts without the API fall
-        // back to the same-origin check below.
+        // Host admission first. On DSH 0.2.x the handler calls
+        // ctx.connection.requestRejection: it answers 401 for an unauthenticated
+        // request and 403 for an untrusted one. On 0.3.x that API is gone:
+        // WebServer authenticates the route itself before dispatch (its
+        // default auth policy is `required`, answered by the connection
+        // plugin's webserver/authorize listener), so requestRejection is
+        // undefined here and this falls through to the same-origin check below.
         const rejection = ctx.connection?.requestRejection?.(req);
         if (rejection !== undefined) {
           return json(res, rejection, { ok: false, error: rejection === 401 ? 'unauthorized' : 'forbidden' });
@@ -2518,11 +2520,12 @@ function registerRoutes(ctx, config) {
 /** Plugin row name, used by the Loader and the settings page. */
 export const name = 'shell-switch';
 /**
- * Services this row touches directly. `connection` backs the route handler's
- * host admission (`ctx.connection.requestRejection`) — without declaring it,
- * Cordis raises `cannot get property "connection" without inject` on hosts
- * where the service is not already on the context, which takes down every
- * Settings route, including the background-jobs panel's list read.
+ * Services this row touches directly. `connection` is read by the route
+ * handler for host admission (`ctx.connection.requestRejection`) on DSH
+ * 0.2.x — without declaring it, Cordis raises `cannot get property
+ * "connection" without inject` on hosts where the service is not already on
+ * the context, which takes down every Settings route, including the
+ * background-jobs panel's list read.
  */
 export const inject = ['webServer', 'subprocess', 'sandbox', 'sandboxPolicy', 'connection'];
 
