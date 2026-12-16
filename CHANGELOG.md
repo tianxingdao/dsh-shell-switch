@@ -4,6 +4,36 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- Settings route host admission reads the optional connection service via
+  `ctx.get('connection')` (adopted #3) instead of requiring `connection` in the
+  `inject` list: the plugin keeps loading on a host without a connection
+  service and falls back to the same-origin check.
+
+## [0.4.10] — 2026-12-16
+
+### Changed
+
+- **DSH 0.3.x is supported.** `engines.dsh` is now `>=0.2.1-rc.2 <0.4.0`
+  (previously `<0.3.0`, which made the plugin market flag the plugin as
+  incompatible on 0.3.x), and the DSH peer ranges accept `0.3.0-rc.1` and
+  above.
+
+### Fixed
+
+- Settings routes get host-level authentication on DSH 0.3.x through the
+  WebServer's own route auth (default `required`, decided by the connection
+  plugin's `webserver/authorize` listener): 0.3.x removed
+  `ctx.connection.requestRejection`, so the handler falls through to its
+  same-origin check. 0.2.x keeps the previous path.
+- The Settings API no longer fails with `cannot get property "connection"
+  without inject` where the connection service is not already on the
+  context — the plugin now declares `connection` in its `inject` list. This
+  was what broke the background-jobs page's list read (读取任务列表失败).
+
 ## [0.4.9] — 2026-12-09
 
 ### Security

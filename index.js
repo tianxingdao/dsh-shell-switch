@@ -2201,11 +2201,15 @@ function registerRoutes(ctx, config) {
     path: API,
     handler: async (req, res) => {
       try {
-        // Host admission first: the same Host/Origin and browser/API checks
-        // every Host API route goes through (ctx.connection.requestRejection,
-        // present from DSH 0.2.1-rc.5). It answers 401 for an unauthenticated
-        // request and 403 for an untrusted one. Hosts without the API fall
-        // back to the same-origin check below.
+        // Host admission first. On DSH 0.2.x the host connection service's
+        // requestRejection answers 401 for an unauthenticated request and 403
+        // for an untrusted one. On 0.3.x that API is gone: WebServer
+        // authenticates the route itself before dispatch (its default auth
+        // policy is `required`, answered by the connection plugin's
+        // webserver/authorize listener), so requestRejection is undefined here
+        // and this falls through to the same-origin check below.
+        // The service is read with ctx.get(): an optional read, so a host
+        // without a connection service still loads and keeps the same-origin check.
         const connection = ctx.get('connection');
         const rejection = connection?.requestRejection?.(req);
         if (rejection !== undefined) {
