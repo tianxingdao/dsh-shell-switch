@@ -2517,8 +2517,14 @@ function registerRoutes(ctx, config) {
 
 /** Plugin row name, used by the Loader and the settings page. */
 export const name = 'shell-switch';
-/** Services this row touches directly. */
-export const inject = ['webServer', 'subprocess', 'sandbox', 'sandboxPolicy'];
+/**
+ * Services this row touches directly. `connection` backs the route handler's
+ * host admission (`ctx.connection.requestRejection`) — without declaring it,
+ * Cordis raises `cannot get property "connection" without inject` on hosts
+ * where the service is not already on the context, which takes down every
+ * Settings route, including the background-jobs panel's list read.
+ */
+export const inject = ['webServer', 'subprocess', 'sandbox', 'sandboxPolicy', 'connection'];
 
 /** Mount-time facts the settings page surfaces when a mount fails. */
 const diagnostics = { tool: 'idle', attached: 0, restricted: 0, pending: 0, error: null, pwshError: null };
