@@ -64,7 +64,8 @@ All notable changes to this project are documented here. The format follows
   failed or non-zero exit, every other state neutral, and the elapsed time
   in the same neutral tone. 日志 / 停止 / 清理 are bordered pills with
   their own colours, and the toolbar (清理已停止 / 刷新) plus the group heading
-  action (前往会话) use matching bordered buttons. 重启后接续 is no longer
+  action (前往会话) use matching bordered buttons, with the jump kept neutral
+  (no accent colour). 重启后接续 is no longer
   shown next to pid. The hidden quick-command count sits on the filter label
   (隐藏快速结束的一次性命令（3条）) instead of a separate hint line. Every
   non-running job reads 已结束 followed by how it ended: 手动结束 (Stop in the

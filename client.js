@@ -1911,7 +1911,7 @@ window.__ModuleLoader__.load({
       countPill: { padding: '1px 8px', borderRadius: '999px', background: 'rgba(127, 127, 127, 0.12)', color: 'var(--dsw-alias-label-secondary)', fontSize: '11px', lineHeight: '18px' },
       spacer: { flex: '1 1 auto' },
       linkBtn: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: '1px solid rgba(127, 127, 127, 0.26)', background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)', whiteSpace: 'nowrap' },
-      jumpBtn: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: '1px solid rgba(65, 118, 230, 0.28)', background: 'rgba(65, 118, 230, 0.07)', color: 'var(--dsw-alias-state-business-primary)', fontWeight: 500, whiteSpace: 'nowrap' },
+      jumpBtn: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: '1px solid rgba(127, 127, 127, 0.28)', background: 'transparent', color: 'var(--dsw-alias-label-secondary)', fontWeight: 500, whiteSpace: 'nowrap' },
       options: { display: 'flex', alignItems: 'center', gap: '6px 16px', padding: '0 12px 8px', flexWrap: 'wrap', borderBottom: '1px solid var(--dsw-alias-border-l1)' },
       optLabel: { display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer', userSelect: 'none' },
       switchBox: { position: 'relative', display: 'inline-flex', width: '30px', height: '17px', flex: '0 0 auto' },
@@ -1989,7 +1989,7 @@ window.__ModuleLoader__.load({
     /** Hover feedback for the panel's small buttons (inline styles have no :hover). */
     const jobCss = [
       '.dsh-sw-act:hover{background:rgba(127,127,127,0.12)}',
-      '.dsh-sw-jump:hover{background:rgba(65,118,230,0.16)}',
+      '.dsh-sw-jump:hover{background:rgba(127,127,127,0.14)}',
       '.dsh-sw-log:hover{background:rgba(65,118,230,0.16)}',
       '.dsh-sw-danger:hover{background:rgba(236,19,19,0.15)}',
       '.dsh-sw-clean:hover{background:rgba(127,127,127,0.10);color:var(--dsw-alias-label-primary)}',
