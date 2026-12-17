@@ -55,6 +55,13 @@ All notable changes to this project are documented here. The format follows
 - The embedded Niubash baseline (`EMBEDDED_VERSION`) is now **1.5.7** (was
   1.5.3): fresh installs and the first-download fallback use the latest
   upstream release; existing installs keep the version they run.
+- The background-jobs panel now follows the host settings design: a segmented
+  This conversation / All conversations switch, quiet links for Clean up
+  stopped and Refresh, two compact switches for auto-cleanup and the
+  quick-command filter, and one rounded card per conversation with running
+  and stopped sections. Job rows put the label over its id/pid/status/elapsed
+  meta line and keep 日志 / 停止 / 清理 on the right, wrapping cleanly in a
+  narrow dock; "前往会话" moved to the group heading.
 
 ### Fixed
 
