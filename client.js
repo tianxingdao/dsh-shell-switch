@@ -1941,7 +1941,7 @@ window.__ModuleLoader__.load({
       meta: { fontSize: '11.5px', lineHeight: '1.5', color: 'var(--dsw-alias-label-secondary)', display: 'inline-flex', alignItems: 'center', flexWrap: 'wrap', columnGap: '8px', rowGap: '2px', minWidth: 0 },
       metaParts: { color: 'var(--dsw-alias-label-tertiary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
       metaStatus: { fontWeight: 600, whiteSpace: 'nowrap' },
-      metaTime: { color: 'var(--dsw-alias-state-business-primary)', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
+      metaTime: { fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
       jobActions: { display: 'flex', alignItems: 'center', gap: '6px', flex: '0 0 auto', marginLeft: 'auto' },
       minibtn: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: '1px solid rgba(127, 127, 127, 0.24)', background: 'rgba(127, 127, 127, 0.06)', color: 'var(--dsw-alias-label-primary)', whiteSpace: 'nowrap' },
       btnLog: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: '1px solid rgba(65, 118, 230, 0.30)', background: 'rgba(65, 118, 230, 0.08)', color: 'var(--dsw-alias-state-business-primary)', whiteSpace: 'nowrap' },
@@ -2518,19 +2518,14 @@ window.__ModuleLoader__.load({
         return `${base} · ${t('bgEndNormal')}`;
       };
 
-      /** Semantic tone used by both the dot and the status text. */
+      /** Only running is green and only failure is red; every other state stays neutral. */
       const statusTone = (job) => {
         if (job.status === 'running' || job.status === 'orphan') return 'var(--dsw-alias-state-success-primary)';
-        if (job.status === 'stopping') return 'var(--dsw-alias-state-warn-primary)';
-        if (job.status === 'killed') {
-          return job.killSource === 'manual'
-            ? 'var(--dsw-alias-state-warn-primary)'
-            : 'var(--dsw-alias-state-business-primary)';
-        }
         if (job.status === 'failed') return 'var(--dsw-alias-state-error-primary)';
-        return job.exitCode !== null && job.exitCode !== undefined && job.exitCode !== 0
-          ? 'var(--dsw-alias-state-error-primary)'
-          : 'var(--dsw-alias-label-secondary)';
+        if (job.status === 'exited' && job.exitCode !== null && job.exitCode !== undefined && job.exitCode !== 0) {
+          return 'var(--dsw-alias-state-error-primary)';
+        }
+        return 'var(--dsw-alias-label-secondary)';
       };
 
       const renderJob = (job, opts) => {

@@ -60,16 +60,16 @@ All notable changes to this project are documented here. The format follows
   stopped and Refresh, two compact switches for auto-cleanup and the
   quick-command filter, and one rounded card per conversation with running
   and stopped sections. Job rows put the label over its id/pid/status/elapsed
-  meta line — id/pid muted, green reserved for a running job, finished jobs
-  neutral, amber for stopping/killed, red for failed or a non-zero exit, and
-  the elapsed time in the info blue. 日志 / 停止 / 清理 are bordered pills with
+  meta line — id/pid muted, green reserved for a running job and red for a
+  failed or non-zero exit, every other state neutral, and the elapsed time
+  in the same neutral tone. 日志 / 停止 / 清理 are bordered pills with
   their own colours, and the toolbar (清理已停止 / 刷新) plus the group heading
   action (前往会话) use matching bordered buttons. 重启后接续 is no longer
   shown next to pid. The hidden quick-command count sits on the filter label
   (隐藏快速结束的一次性命令（3条）) instead of a separate hint line. Every
   non-running job reads 已结束 followed by how it ended: 手动结束 (Stop in the
-  panel, amber), 调用结束 (bg_kill, blue), 正常退出 (exit 0, neutral) or
-  失败终止 (red; a non-zero exit also shows its code). Section headers and the
+  panel), 调用结束 (bg_kill), 正常退出 (exit 0) or 失败终止 (red; a non-zero
+  exit also shows its code) — only the last one is coloured. Section headers and the
   Clear / auto-clean labels now say 已结束 instead of 已停止.
 
 ### Fixed
