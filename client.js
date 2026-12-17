@@ -1951,7 +1951,7 @@ window.__ModuleLoader__.load({
       logMeta: { fontSize: '11.5px', lineHeight: '1.6', color: 'var(--dsw-alias-label-secondary)', wordBreak: 'break-all', marginBottom: '6px' },
       empty: { padding: '28px 16px', textAlign: 'center', color: 'var(--dsw-alias-label-secondary)', fontSize: '12.5px', lineHeight: '1.7' },
       err: { margin: '0 12px 8px', padding: '8px 10px', borderRadius: '8px', background: 'rgba(236, 19, 19, 0.07)', color: 'var(--dsw-alias-state-error-primary)', fontSize: '12px', lineHeight: '1.5' },
-      otherHint: { display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '4px', padding: '0 4px 2px', fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer' },
+      otherHint: { alignSelf: 'center', display: 'inline-flex', alignItems: 'center', gap: '6px', margin: '2px auto 0', padding: '6px 14px', fontSize: '12px', lineHeight: '18px', cursor: 'pointer', borderRadius: '8px', border: '1px solid rgba(65, 118, 230, 0.28)', background: 'transparent', color: 'var(--dsw-alias-brand-primary)', fontWeight: 500, whiteSpace: 'nowrap' },
 
       // --- terminal log: a fixed dark palette independent of the light/dark
       // theme, so it always reads as a real console. Colors are hard-coded on
@@ -2683,18 +2683,21 @@ window.__ModuleLoader__.load({
           visibleTotal = active.length;
           if (active.length === 0) {
             body.push(h('div', { key: 'empty', style: jobStyles.empty }, hiddenQuick > 0 ? t('bgQuickOnly') : t('bgEmptySession')));
+            // Only offer the way to 全部 when this conversation is empty; a
+            // non-empty list already has the 全部会话 tab right above it.
+            const otherCount = splitQuick((Array.isArray(data.groups) ? data.groups : [])
+              .flatMap((g) => g.jobs ?? [])).visible.length;
+            if (otherCount > 0) {
+              body.push(h('button', {
+                key: 'other-hint',
+                type: 'button',
+                className: 'dsh-sw-jump',
+                style: jobStyles.otherHint,
+                onClick: () => setView('all'),
+              }, `${t('bgOtherHint')} ${otherCount} · ${t('bgViewAll')} →`));
+            }
           } else {
             body.push(renderGroup('this', t('bgThis'), active, { current: true, plain: true, cleanupSession: sessionId }));
-          }
-          // Tell the reader when other conversations have jobs they can see in 全部.
-          const otherCount = splitQuick((Array.isArray(data.groups) ? data.groups : [])
-            .flatMap((g) => g.jobs ?? [])).visible.length;
-          if (otherCount > 0) {
-            body.push(h('div', {
-              key: 'other-hint',
-              style: jobStyles.otherHint,
-              onClick: () => setView('all'),
-            }, `${t('bgOtherHint')} ${otherCount} · ${t('bgViewAll')} →`));
           }
         }
       }

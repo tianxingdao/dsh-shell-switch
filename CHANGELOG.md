@@ -70,7 +70,9 @@ All notable changes to this project are documented here. The format follows
   non-running job reads 已结束 followed by how it ended: 手动结束 (Stop in the
   panel), 调用结束 (bg_kill), 正常退出 (exit 0) or 失败终止 (red; a non-zero
   exit also shows its code) — only the last one is coloured. Section headers and the
-  Clear / auto-clean labels now say 已结束 instead of 已停止.
+  Clear / auto-clean labels now say 已结束 instead of 已停止. The 本会话 view
+  shows the “其它会话还有 N · 查看全部 →” button only when its own list is
+  empty, styled as the same bordered blue action rather than a bare text line.
 
 ### Fixed
 
