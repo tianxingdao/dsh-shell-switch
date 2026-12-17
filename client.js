@@ -2354,10 +2354,11 @@ window.__ModuleLoader__.load({
       });
       /** Split a job list into what the panel shows and what it hides. */
       const splitQuick = (jobs) => {
-        if (!Array.isArray(jobs)) return { visible: [], hidden: 0 };
-        if (!hideQuick) return { visible: jobs, hidden: 0 };
+        if (!Array.isArray(jobs)) return { visible: [], hidden: 0, quickCount: 0 };
+        const quickCount = jobs.filter((job) => job.quickSuccess === true).length;
+        if (!hideQuick) return { visible: jobs, hidden: 0, quickCount };
         const visible = jobs.filter((job) => job.quickSuccess !== true);
-        return { visible, hidden: jobs.length - visible.length };
+        return { visible, hidden: jobs.length - visible.length, quickCount };
       };
       const collapsed = React.useRef(new Set());
       // Per-job read offsets live in a ref, not state: advancing the offset must
@@ -2684,11 +2685,13 @@ window.__ModuleLoader__.load({
       const total = data === null ? 0 : (data.jobs ? data.jobs.length : (data.total ?? 0));
       const body = [];
       let hiddenQuick = 0;
+      let quickTotal = 0;
       let visibleTotal = 0;
       if (data !== null) {
         if (view === 'all' && Array.isArray(data.jobs)) {
           const split = splitQuick(data.jobs);
           hiddenQuick = split.hidden;
+          quickTotal = split.quickCount;
           const visible = split.visible;
           visibleTotal = visible.length;
           const byOwner = groupByOwner(visible);
@@ -2711,6 +2714,7 @@ window.__ModuleLoader__.load({
           const split = splitQuick(Array.isArray(data.active) ? data.active : []);
           const active = split.visible;
           hiddenQuick = split.hidden;
+          quickTotal = split.quickCount;
           visibleTotal = active.length;
           if (active.length === 0) {
             body.push(h('div', { key: 'empty', style: jobStyles.empty }, hiddenQuick > 0 ? t('bgQuickOnly') : t('bgEmptySession')));
@@ -2760,7 +2764,7 @@ window.__ModuleLoader__.load({
           jobToggle(
             hideQuick,
             toggleHideQuick,
-            `${t('bgHideQuick')}${hiddenQuick > 0 ? t('bgQuickCount').replace('{n}', String(hiddenQuick)) : ''}`,
+            `${t('bgHideQuick')}${quickTotal > 0 ? t('bgQuickCount').replace('{n}', String(quickTotal)) : ''}`,
             t('bgQuickOnly'))),
         error !== null ? h('div', { style: jobStyles.err, role: 'alert' }, error) : null,
         h('div', { style: jobStyles.scroller }, body));
