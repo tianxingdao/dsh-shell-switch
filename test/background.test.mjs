@@ -194,13 +194,34 @@ test('kill() stops a promoted job through its own handle', async () => {
   const sessions = new BackgroundSessions({ debug: () => {} });
   const fake = fakeExecution();
   const job = sessions.adopt({ process: fake.handle, command: 'sleep 300', cwd: tempHome });
-  const killed = sessions.kill(job.id, 'user asked');
+  const killed = sessions.kill(job.id, 'user asked', 'call');
   assert.equal(killed.ok, true);
   assert.equal(fake.state.killed, true, 'the execution handle was asked to stop');
   fake.exit(null, 'SIGTERM');
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(sessions.get(job.id)?.status, 'killed');
   sessions.dispose();
+});
+
+test('kill source tells a manual stop from a tool-call stop', async () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const manualFake = fakeExecution();
+  const callFake = fakeExecution();
+  const manualJob = sessions.adopt({ process: manualFake.handle, command: 'a', cwd: tempHome });
+  const callJob = sessions.adopt({ process: callFake.handle, command: 'b', cwd: tempHome });
+  try {
+    sessions.kill(manualJob.id, 'stopped from sidebar', 'manual');
+    manualFake.exit(null, 'SIGTERM');
+    sessions.kill(callJob.id, 'tool asked', 'call');
+    callFake.exit(null, 'SIGTERM');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(sessions.get(manualJob.id)?.status, 'killed');
+    assert.equal(sessions.get(manualJob.id)?.killSource, 'manual');
+    assert.equal(sessions.get(callJob.id)?.status, 'killed');
+    assert.equal(sessions.get(callJob.id)?.killSource, 'call');
+  } finally {
+    sessions.dispose();
+  }
 });
 
 test('the public view of a promoted job is JSON-clean (no undefined pid)', () => {

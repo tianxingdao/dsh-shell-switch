@@ -981,6 +981,13 @@ export class BackgroundSessions {
       // A one-shot command that already succeeded: hidden by default in the
       // panel (a quick FAILURE with output stays visible — that is a signal).
       quickSuccess: status === 'exited' && (record.exitCode ?? 0) === 0 && durationMs <= QUICK_SUCCESS_MS,
+      // Who ended a killed job: the panel's Stop button ('manual') or a tool
+      // call such as bg_kill ('call'). Older records only kept killReason.
+      killSource: status === 'killed'
+        ? (record.killSource === 'manual' || record.killSource === 'call'
+          ? record.killSource
+          : (record.killReason === 'stopped from sidebar' ? 'manual' : 'call'))
+        : null,
       exitCode: record.exitCode ?? null,
       signal: record.signal ?? null,
       startedAt: record.startedAt,
@@ -1081,9 +1088,11 @@ export class BackgroundSessions {
    * detached shell spawned; POSIX signals the process group.
    * @param {string} id - the job id.
    * @param {string} [reason] - recorded reason.
+   * @param {string} [source] - 'manual' when the user pressed Stop in the panel,
+   *   'call' when a tool call (bg_kill) asked for it.
    * @returns {{ok: boolean, error?: string, job?: object, alreadyFinished?: boolean}} kill result.
    */
-  kill(id, reason) {
+  kill(id, reason, source) {
     const live = this.jobs.get(id);
     if (live === undefined) {
       const silent = this.retired.get(id);
@@ -1096,6 +1105,7 @@ export class BackgroundSessions {
     }
     record.status = 'stopping';
     record.killReason = reason ?? '';
+    record.killSource = source === 'call' ? 'call' : 'manual';
     this.save();
     const handle = this.handles.get(id);
     if (handle !== undefined) {

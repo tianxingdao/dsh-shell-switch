@@ -24,7 +24,7 @@ After:  "ls" runs in Niubash bash 5.3 directly, with the same output, exit codes
 
 ![Embedded bash card (current version / update to a new version / roll back to the old one)](docs/screenshots/embedded-update.png)
 
-**Background jobs sidebar (requires `dsh-better-sidebar`)**: per-conversation / all-conversations views, running / stopped groups; expand a job for a **terminal-style streaming log** (line numbers, ANSI colors, follow, search, copy, download, fullscreen) with one-click stop.
+**Background jobs sidebar (requires `dsh-better-sidebar`)**: per-conversation / all-conversations views, running / finished groups; expand a job for a **terminal-style streaming log** (line numbers, ANSI colors, follow, search, copy, download, fullscreen) with one-click stop.
 
 ![Background jobs panel](docs/screenshots/bg-jobs-panel.png)
 
@@ -186,7 +186,7 @@ Key points:
 - **Timeout promotion**: a foreground command that reaches `timeoutMs` (2 minutes by default) is no longer killed. The still-running process is handed to this plugin's own background manager and the call returns `[still running after 120000ms; moved to background job bg-xxxx]`; keep reading it with `bg_output bg-xxxx`, stop it with `bg_kill bg-xxxx`, and it shows up in the sidebar panel tagged "took over on timeout". Typical case: a `docker build` / `mvn package` that needed 30 more seconds used to get SIGTERM→SIGKILL.
   Two things to know: (1) a promoted job rides on DSH's managed `ctx.subprocess`, so it **ends with the host** — use `bg_start` for something that must outlive a restart; (2) setting `promoteOnTimeout: false` (or disabling `background.enabled`) restores the old "kill at the deadline" behaviour.
 - **Log rotation**: per-job log cap `maxLogBytes` (default 8 MB, dropped from the head); retained-job cap `maxJobs` (default 50, oldest settled first).
-- **Automatic cleanup is on by default**: across **all conversations combined**, keep only the newest **50 stopped jobs** and delete older records and logs. Running or stopping jobs are never removed. The on/off choice and retention count persist across restarts.
+- **Automatic cleanup is on by default**: across **all conversations combined**, keep only the newest **50 finished jobs** and delete older records and logs. Running or stopping jobs are never removed. The on/off choice and retention count persist across restarts.
 - **A stopped job with no output is not recorded**: if a job stops while its log is still empty (not a single byte), its record is discarded — it is not written to the job index, never appears in the sidebar or `bg_list`, and its empty log file is removed. Existing zero-log records are cleaned up on load too. A running job is still shown while it has produced nothing yet; a job that did produce output stays after it stops.
 
 #### Sidebar panel (`dsh-better-sidebar`)
@@ -371,7 +371,7 @@ Plugins → Terminal page and do not affect each other.
 | `background.enabled` | `true` | Enable persistent background sessions (the `bg_*` tools and the sidebar tab) |
 | `background.maxLogBytes` | `8388608` | Per-job log cap (dropped from the head when exceeded) |
 | `background.maxJobs` | `50` | Retained job count (oldest settled jobs pruned first) |
-| `background.autoCleanup` | `true` | Auto-remove stopped jobs globally (across all conversations combined, keep the most recent `autoCleanupKeep`) |
+| `background.autoCleanup` | `true` | Auto-remove finished jobs globally (across all conversations combined, keep the most recent `autoCleanupKeep`) |
 | `background.autoCleanupKeep` | `50` | Stopped jobs to keep across all conversations when auto-cleanup is on; running jobs are never touched |
 | `embedded.enabled` | Windows `true` / else `false` | Offer the bundled Niubash in the selector |
 | `embedded.autoInstall` | `true` | Download the bundled bash in the background on first start when missing |
@@ -428,7 +428,7 @@ Host-internal endpoints, reachable only from the same origin (used by the Settin
 | `GET` | `/api/dsh-shell-switch/jobs?all=1` | All background jobs (flat list) |
 | `GET` | `/api/dsh-shell-switch/jobs/<id>/log?offset=N&limit=M` | Incremental log read from byte offset |
 | `POST` | `/api/dsh-shell-switch/jobs/<id>/kill` | `{ "reason": "…" }` stop the job and its tree (JSON content type) |
-| `POST` | `/api/dsh-shell-switch/jobs/auto-cleanup` | `{ "enabled": true, "keep": 50 }` set and persist global stopped-job cleanup |
+| `POST` | `/api/dsh-shell-switch/jobs/auto-cleanup` | `{ "enabled": true, "keep": 50 }` set and persist global finished-job cleanup |
 | `GET` | `/api/dsh-shell-switch/embedded` | Bundled bash status (enabled/supported/installed, version, platform, installed versions) |
 | `POST` | `/api/dsh-shell-switch/embedded/install` | Download and install the bundled bash |
 | `POST` | `/api/dsh-shell-switch/embedded/remove` | Remove the bundled bash |

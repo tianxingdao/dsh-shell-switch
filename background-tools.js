@@ -301,7 +301,7 @@ export function buildBackgroundTools(deps) {
     async execute(args) {
       const id = typeof args?.job_id === 'string' ? args.job_id : '';
       if (id.length === 0) throw new ToolArgsError(['job_id must be a non-empty string']);
-      const result = sessions.kill(id, args?.reason);
+      const result = sessions.kill(id, args?.reason, 'call');
       if (!result.ok) return { ok: false, error: result.error };
       return {
         ok: true,

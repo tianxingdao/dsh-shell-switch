@@ -2491,7 +2491,7 @@ function registerRoutes(ctx, config) {
           } catch {
             body = {};
           }
-          const result = backgroundSessions.kill(decodeURIComponent(killMatch[1]), body?.reason);
+          const result = backgroundSessions.kill(decodeURIComponent(killMatch[1]), body?.reason, 'manual');
           if (!result.ok) return json(res, 404, result);
           return json(res, 200, result);
         }

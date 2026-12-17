@@ -19,7 +19,7 @@
 
 ![内置 bash 卡片（当前版本 / 更新 → 新版本 / 回退 → 旧版本）](docs/screenshots/embedded-update.png)
 
-**后台任务侧栏（依赖 `dsh-better-sidebar`）**：本会话 / 全部会话视图，运行中 / 已停止分组；点开任务看**终端风格流式日志**（行号、ANSI 颜色、跟随最新、搜索、复制、下载、全屏），一键停止。
+**后台任务侧栏（依赖 `dsh-better-sidebar`）**：本会话 / 全部会话视图，运行中 / 已结束分组；点开任务看**终端风格流式日志**（行号、ANSI 颜色、跟随最新、搜索、复制、下载、全屏），一键停止。
 
 ![后台任务面板](docs/screenshots/bg-jobs-panel.png)
 
@@ -280,7 +280,7 @@ bash: {
   典型场景：`npm install` / `docker build` / `mvn package` 只差几十秒，以前到点被 SIGTERM→SIGKILL，现在继续跑完。
   两点要知道：① 被接管的进程属于 DSH 受管的 `ctx.subprocess`，**宿主重启时会随之结束**（想要跨重启存活，用 `bg_start` 起）；② 关掉 `background.enabled` 或设 `promoteOnTimeout: false` 就回到「到点即杀」的旧行为。
 - **日志轮转**：每个任务日志上限 `maxLogBytes`（默认 8 MB），超出从头部丢弃；保留任务数上限 `maxJobs`（默认 50），先淘汰最旧的已结束任务。
-- **自动清理默认开启**：对**所有会话合计**只保留最新 **50 个已停止任务**，更早的记录和日志自动删除；运行中或停止中的任务不会被清理。开关和保留数量会持久化，重启后仍有效。
+- **自动清理默认开启**：对**所有会话合计**只保留最新 **50 个已结束任务**，更早的记录和日志自动删除；运行中或停止中的任务不会被清理。开关和保留数量会持久化，重启后仍有效。
 - **停止后无日志不记录**：任务**停止时**如果日志仍然是空的（一个字节都没有），它会被直接丢弃：不写入任务索引、不在侧栏或 `bg_list` 出现，空日志文件也会被删除；升级时旧的无日志记录同样会被清掉。运行中的任务即使暂时没有输出仍会显示；有输出的任务停止后保留。
 
 #### 侧栏面板（依赖 `dsh-better-sidebar`）
@@ -362,8 +362,8 @@ shell 执行预算，和「插件 → 终端」页里面向官方终端执行器
 | `background.enabled` | `true` | 是否启用持久后台会话（`bg_*` 工具与侧栏页） |
 | `background.maxLogBytes` | `8388608` | 单个后台任务日志上限（超出从头丢弃） |
 | `background.maxJobs` | `50` | 保留的后台任务条数（先淘汰最旧的已结束任务） |
-| `background.autoCleanup` | `true` | 全局自动清理已停止任务（所有会话合计只保留最近 `autoCleanupKeep` 个） |
-| `background.autoCleanupKeep` | `50` | 自动清理开启时，所有会话合计保留的已停止任务数；运行中任务不受影响 |
+| `background.autoCleanup` | `true` | 全局自动清理已结束任务（所有会话合计只保留最近 `autoCleanupKeep` 个） |
+| `background.autoCleanupKeep` | `50` | 自动清理开启时，所有会话合计保留的已结束任务数；运行中任务不受影响 |
 | `embedded.enabled` | Windows `true` / 其他 `false` | 是否在选择器提供「内置 Niubash」 |
 | `embedded.autoInstall` | `true` | 缺失时首启是否后台自动下载内置 bash |
 | `embedded.baseUrl` | `https://github.com/unixwin/niubash/releases/download` | 内置 bash 的下载源（可指向镜像） |
@@ -417,7 +417,7 @@ Host 内部接口，仅同源页面可访问（供设置页使用；通过局域
 | `GET` | `/api/dsh-shell-switch/jobs?all=1` | 全部后台任务（扁平列表） |
 | `GET` | `/api/dsh-shell-switch/jobs/<id>/log?offset=N&limit=M` | 从字节 offset 增量读取某任务日志 |
 | `POST` | `/api/dsh-shell-switch/jobs/<id>/kill` | `{ "reason": "…" }` 结束任务及其进程树（需 JSON 内容类型） |
-| `POST` | `/api/dsh-shell-switch/jobs/auto-cleanup` | `{ "enabled": true, "keep": 50 }` 设置并持久化全局已停止任务清理策略 |
+| `POST` | `/api/dsh-shell-switch/jobs/auto-cleanup` | `{ "enabled": true, "keep": 50 }` 设置并持久化全局已结束任务清理策略 |
 | `GET` | `/api/dsh-shell-switch/embedded` | 内置 bash 状态（是否启用/支持/已安装、版本、平台、已装版本列表） |
 | `POST` | `/api/dsh-shell-switch/embedded/install` | 下载并安装内置 bash |
 | `POST` | `/api/dsh-shell-switch/embedded/remove` | 移除内置 bash |

@@ -66,9 +66,11 @@ All notable changes to this project are documented here. The format follows
   their own colours, and the toolbar (清理已停止 / 刷新) plus the group heading
   action (前往会话) use matching bordered buttons. 重启后接续 is no longer
   shown next to pid. The hidden quick-command count sits on the filter label
-  (隐藏快速结束的一次性命令（3条）) instead of a separate hint line. A job that
-  exited with a non-zero code is labelled 失败 · 退出码 N (red) instead of the
-  neutral 已结束, and killed jobs read 已停止 / stopped.
+  (隐藏快速结束的一次性命令（3条）) instead of a separate hint line. Every
+  non-running job reads 已结束 followed by how it ended: 手动结束 (Stop in the
+  panel, amber), 调用结束 (bg_kill, blue), 正常退出 (exit 0, neutral) or
+  失败终止 (red; a non-zero exit also shows its code). Section headers and the
+  Clear / auto-clean labels now say 已结束 instead of 已停止.
 
 ### Fixed
 

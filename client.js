@@ -225,9 +225,11 @@ window.__ModuleLoader__.load({
       bgAll: 'All conversations',
       bgRefresh: 'Refresh',
       bgRunning: 'running',
-      bgExited: 'exited',
-      bgKilled: 'stopped',
-      bgFailed: 'failed',
+      bgEnded: 'finished',
+      bgEndManual: 'stopped manually',
+      bgEndCall: 'stopped by tool call',
+      bgEndNormal: 'exited normally',
+      bgEndFailed: 'failed',
       bgExitCode: 'exit {n}',
       bgOrphan: 'detached',
       bgPromoted: 'took over on timeout',
@@ -247,14 +249,14 @@ window.__ModuleLoader__.load({
       bgOtherHint: 'Other conversations have',
       bgViewAll: 'view all',
       bgRunningGroup: 'Running',
-      bgStoppedGroup: 'Stopped',
+      bgStoppedGroup: 'Finished',
       bgCleanup: 'Clear',
-      bgCleanupStopped: 'Clear stopped',
+      bgCleanupStopped: 'Clear ended',
       bgCleanupHint: 'Delete finished jobs and their logs (running jobs are kept)',
       bgCleanupFailed: 'Cleanup failed',
-      bgAutoCleanup: 'Auto-clean stopped',
+      bgAutoCleanup: 'Auto-clean ended',
       bgAutoKeep: 'keep newest',
-      bgAutoHint: 'Across ALL conversations combined, keep only the newest N stopped jobs; older ones and their logs are deleted automatically. Running jobs are never touched',
+      bgAutoHint: 'Across ALL conversations combined, keep only the newest N ended jobs; older ones and their logs are deleted automatically. Running jobs are never touched',
       bgFollowOn: 'Following',
       bgFollowOff: 'Follow',
       bgFollowHint: 'Auto-scroll to the newest output',
@@ -390,9 +392,11 @@ window.__ModuleLoader__.load({
       bgAll: '全部会话',
       bgRefresh: '刷新',
       bgRunning: '运行中',
-      bgExited: '已结束',
-      bgKilled: '已停止',
-      bgFailed: '失败',
+      bgEnded: '已结束',
+      bgEndManual: '手动结束',
+      bgEndCall: '调用结束',
+      bgEndNormal: '正常退出',
+      bgEndFailed: '失败终止',
       bgExitCode: '退出码 {n}',
       bgOrphan: '已脱管',
       bgPromoted: '超时接管',
@@ -412,14 +416,14 @@ window.__ModuleLoader__.load({
       bgOtherHint: '其它会话还有',
       bgViewAll: '查看全部',
       bgRunningGroup: '运行中',
-      bgStoppedGroup: '已停止',
+      bgStoppedGroup: '已结束',
       bgCleanup: '清理',
-      bgCleanupStopped: '清理已停止',
+      bgCleanupStopped: '清理已结束',
       bgCleanupHint: '删除已结束的任务及其日志（运行中的任务会保留）',
       bgCleanupFailed: '清理失败',
-      bgAutoCleanup: '自动清理已停止',
+      bgAutoCleanup: '自动清理已结束',
       bgAutoKeep: '保留最近',
-      bgAutoHint: '对所有会话合计只保留最新 N 个已停止任务；更早的任务及其日志自动删除，运行中的任务不受影响',
+      bgAutoHint: '对所有会话合计只保留最新 N 个已结束任务；更早的任务及其日志自动删除，运行中的任务不受影响',
       bgFollowOn: '跟随最新',
       bgFollowOff: '跟随',
       bgFollowHint: '自动滚动到最新输出',
@@ -2490,23 +2494,39 @@ window.__ModuleLoader__.load({
         setOpenLog((prev) => (prev === jobId ? null : jobId));
       };
 
+      /** How a non-live job ended: manual stop, tool-call stop, normal exit or failure. */
+      const endKind = (job) => {
+        if (job.status === 'killed') return job.killSource === 'manual' ? 'manual' : 'call';
+        if (job.status === 'failed') return 'failed';
+        if (job.exitCode !== null && job.exitCode !== undefined && job.exitCode !== 0) return 'failed';
+        return 'normal';
+      };
+
       const statusLabel = (job) => {
-        switch (job.status) {
-          case 'running': return t('bgRunning');
-          case 'stopping': return t('bgStopping');
-          case 'killed': return t('bgKilled');
-          case 'failed': return t('bgFailed');
-          default:
-            return job.exitCode !== null && job.exitCode !== undefined && job.exitCode !== 0
-              ? `${t('bgFailed')} · ${t('bgExitCode').replace('{n}', String(job.exitCode))}`
-              : t('bgExited');
+        if (job.status === 'running' || job.status === 'orphan') return t('bgRunning');
+        if (job.status === 'stopping') return t('bgStopping');
+        const base = t('bgEnded');
+        const kind = endKind(job);
+        if (kind === 'manual') return `${base} · ${t('bgEndManual')}`;
+        if (kind === 'call') return `${base} · ${t('bgEndCall')}`;
+        if (kind === 'failed') {
+          const label = `${base} · ${t('bgEndFailed')}`;
+          return job.exitCode !== null && job.exitCode !== undefined && job.exitCode !== 0
+            ? `${label} · ${t('bgExitCode').replace('{n}', String(job.exitCode))}`
+            : label;
         }
+        return `${base} · ${t('bgEndNormal')}`;
       };
 
       /** Semantic tone used by both the dot and the status text. */
       const statusTone = (job) => {
         if (job.status === 'running' || job.status === 'orphan') return 'var(--dsw-alias-state-success-primary)';
-        if (job.status === 'stopping' || job.status === 'killed') return 'var(--dsw-alias-state-warn-primary)';
+        if (job.status === 'stopping') return 'var(--dsw-alias-state-warn-primary)';
+        if (job.status === 'killed') {
+          return job.killSource === 'manual'
+            ? 'var(--dsw-alias-state-warn-primary)'
+            : 'var(--dsw-alias-state-business-primary)';
+        }
         if (job.status === 'failed') return 'var(--dsw-alias-state-error-primary)';
         return job.exitCode !== null && job.exitCode !== undefined && job.exitCode !== 0
           ? 'var(--dsw-alias-state-error-primary)'
