@@ -187,7 +187,7 @@ Key points:
   Two things to know: (1) a promoted job rides on DSH's managed `ctx.subprocess`, so it **ends with the host** — use `bg_start` for something that must outlive a restart; (2) setting `promoteOnTimeout: false` (or disabling `background.enabled`) restores the old "kill at the deadline" behaviour.
 - **Log rotation**: per-job log cap `maxLogBytes` (default 8 MB, dropped from the head); retained-job cap `maxJobs` (default 50, oldest settled first).
 - **Automatic cleanup is on by default**: across **all conversations combined**, keep only the newest **50 stopped jobs** and delete older records and logs. Running or stopping jobs are never removed. The on/off choice and retention count persist across restarts.
-- **Empty logs render correctly**: a command that produced no output shows "No output" rather than staying on "Loading…" forever.
+- **A stopped job with no output is not recorded**: if a job stops while its log is still empty (not a single byte), its record is discarded — it is not written to the job index, never appears in the sidebar or `bg_list`, and its empty log file is removed. Existing zero-log records are cleaned up on load too. A running job is still shown while it has produced nothing yet; a job that did produce output stays after it stops.
 
 #### Sidebar panel (`dsh-better-sidebar`)
 

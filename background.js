@@ -47,6 +47,12 @@ const QUICK_SUCCESS_MS = 15_000;
 /** How often the liveness sweep re-checks a running job's pid. */
 const SWEEP_MS = 4000;
 /**
+ * How many settled-and-silent jobs to remember in memory only, so a tool that
+ * still holds their id can get a clean "already finished" answer instead of
+ * "no such job". They are never listed, never persisted and never counted.
+ */
+const RETIRED_LIMIT = 200;
+/**
  * How often an adopted (promoted) job copies its process's output ring into the
  * job log. A foreground call's output is served from memory by the subprocess
  * service, and the panel and `bg_output` read the log file, so the two are
@@ -331,6 +337,13 @@ export class BackgroundSessions {
     this.handles = new Map();
     /** @type {Map<string, () => void>} adopted jobId → mirror pass, for a read that cannot wait for the interval */
     this.flushes = new Map();
+    /**
+     * @type {Map<string, object>} jobId → public snapshot of a job that stopped
+     * without producing a single log byte. These are deliberately NOT records:
+     * no index entry, no list row, no cleanup budget consumed. The snapshot
+     * exists only so an id still held by a model or a UI can be answered.
+     */
+    this.retired = new Map();
     this.sweep = undefined;
     this.load();
   }
@@ -358,6 +371,7 @@ export class BackgroundSessions {
       return;
     }
     const list = Array.isArray(parsed?.jobs) ? parsed.jobs : [];
+    let changed = false;
     for (const raw of list) {
       if (raw === null || typeof raw !== 'object' || typeof raw.id !== 'string') continue;
       const record = { ...raw };
@@ -371,31 +385,85 @@ export class BackgroundSessions {
           record.exitCode = record.exitCode ?? null;
           record.endedAt = record.endedAt ?? Date.now();
           record.error = record.error ?? 'promoted: the host restarted while this job was running';
+          changed = true;
         } else if (pidAlive(record.pid)) {
           // Alive but this manager did not start it in this process: it is an
           // orphan we still own the bookkeeping for, and can kill.
-          record.status = 'orphan';
+          if (record.status !== 'orphan') {
+            record.status = 'orphan';
+            changed = true;
+          }
         } else {
           record.status = 'exited';
           record.exitCode = record.exitCode ?? null;
           record.endedAt = record.endedAt ?? Date.now();
+          changed = true;
         }
+      }
+      // A stopped job that never wrote a single byte of log is not a record:
+      // it was a one-shot command that should have been foreground work, and
+      // leaving these rows in the panel is noise. Older indices are cleaned up
+      // here so upgrading also drops what previous versions kept.
+      const size = this.logSize(record);
+      record.bytes = size;
+      const live = record.status === 'running' || record.status === 'stopping' || record.status === 'orphan';
+      if (!live && size === 0) {
+        this.retireSilent(record);
+        changed = true;
+        continue;
       }
       this.jobs.set(record.id, record);
     }
     this.syncLogSizes();
     this.prune();
+    if (changed) this.save();
   }
 
   /** Refresh each job's logged byte count from disk (best effort). */
   syncLogSizes() {
     for (const record of this.jobs.values()) {
-      try {
-        record.bytes = fs.statSync(record.logPath).size;
-      } catch {
-        record.bytes = record.bytes ?? 0;
-      }
+      record.bytes = this.logSize(record);
     }
+  }
+
+  /** Size of one job's log file on disk; a missing file counts as zero. */
+  logSize(record) {
+    try {
+      return fs.statSync(record.logPath).size;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * Forget a stopped job that produced no log at all. Such a job was a
+   * one-shot command, not background work: it is removed from the index-like
+   * map and its empty log is deleted, so neither the panel nor `bg_list` nor a
+   * restart will ever show it. A bounded in-memory snapshot stays behind so an
+   * id already handed to a model or the UI can still be answered.
+   * @param {object} record - the stopped job record to test.
+   * @returns {boolean} true when the record was retired (had no log bytes).
+   */
+  retireSilent(record) {
+    const size = this.logSize(record);
+    record.bytes = size;
+    if (size > 0) return false;
+    try {
+      fs.unlinkSync(record.logPath);
+    } catch {
+      // already gone
+    }
+    const snapshot = this.public(record);
+    snapshot.logPath = '';
+    this.jobs.delete(record.id);
+    this.retired.delete(record.id);
+    this.retired.set(record.id, snapshot);
+    while (this.retired.size > RETIRED_LIMIT) {
+      const oldest = this.retired.keys().next().value;
+      if (oldest === undefined) break;
+      this.retired.delete(oldest);
+    }
+    return true;
   }
 
   /** Persist the index atomically (write temp, then rename). */
@@ -656,6 +724,7 @@ export class BackgroundSessions {
       job.status = 'failed';
       job.error = String(error?.message ?? error);
       job.endedAt = Date.now();
+      if (!this.retireSilent(job)) job.bytes = this.logSize(job);
       this.save();
     });
     // For PowerShell the launcher cmd exits almost immediately with 0 — that is
@@ -677,6 +746,10 @@ export class BackgroundSessions {
         job.exitCode = code;
         job.signal = signal;
         job.endedAt = job.endedAt ?? Date.now();
+        // A command that stopped without producing any output is not kept:
+        // it is retired from the index/list right here (the panel must not
+        // accumulate silent one-shot commands).
+        if (!this.retireSilent(job)) job.bytes = this.logSize(job);
         this.save();
       });
     }
@@ -808,6 +881,7 @@ export class BackgroundSessions {
       job.signal = signal ?? job.signal ?? null;
       if (error !== undefined) job.error = error;
       job.endedAt = job.endedAt ?? Date.now();
+      if (!this.retireSilent(job)) job.bytes = this.logSize(job);
       this.save();
     };
     Promise.resolve(input.process?.done).then(
@@ -851,11 +925,13 @@ export class BackgroundSessions {
             job.status = 'exited';
             job.endedAt = job.endedAt ?? Date.now();
             changed = true;
+            if (!this.retireSilent(job)) job.bytes = this.logSize(job);
           }
         } else if (job.status === 'orphan' && !pidAlive(job.pid)) {
           job.status = 'exited';
           job.endedAt = job.endedAt ?? Date.now();
           changed = true;
+          if (!this.retireSilent(job)) job.bytes = this.logSize(job);
         }
       }
       if (changed) this.save();
@@ -903,7 +979,7 @@ export class BackgroundSessions {
       promoted: record.promoted === true,
       durationMs,
       // A one-shot command that already succeeded: hidden by default in the
-      // panel (a quick FAILURE stays visible — that is a real signal).
+      // panel (a quick FAILURE with output stays visible — that is a signal).
       quickSuccess: status === 'exited' && (record.exitCode ?? 0) === 0 && durationMs <= QUICK_SUCCESS_MS,
       exitCode: record.exitCode ?? null,
       signal: record.signal ?? null,
@@ -924,7 +1000,10 @@ export class BackgroundSessions {
   /** One job's public snapshot, or undefined. */
   get(id) {
     const record = this.jobs.get(id);
-    return record === undefined ? undefined : this.public(record);
+    if (record !== undefined) return this.public(record);
+    // A silent job retired on settlement is still answerable for a short while,
+    // so `bg_output` on the id it handed out says "finished", not "no such job".
+    return this.retired.get(id);
   }
 
   /**
@@ -975,7 +1054,13 @@ export class BackgroundSessions {
    */
   read(id, offset, limit) {
     const record = this.jobs.get(id);
-    if (record === undefined) return { ok: false, error: `no such job: ${id}` };
+    if (record === undefined) {
+      const silent = this.retired.get(id);
+      if (silent === undefined) return { ok: false, error: `no such job: ${id}` };
+      // The job stopped without a single log byte. There is nothing left to
+      // read, and it is certainly at EOF.
+      return { ok: true, status: silent.status, text: '', offset: 0, size: 0, eof: true };
+    }
     // Promoted jobs are mirrored on an interval; flush before reading so a read
     // reflects everything the process has produced by now.
     this.flushes.get(id)?.();
@@ -999,8 +1084,13 @@ export class BackgroundSessions {
    * @returns {{ok: boolean, error?: string, job?: object, alreadyFinished?: boolean}} kill result.
    */
   kill(id, reason) {
-    const record = this.jobs.get(id);
-    if (record === undefined) return { ok: false, error: `no such job: ${id}` };
+    const live = this.jobs.get(id);
+    if (live === undefined) {
+      const silent = this.retired.get(id);
+      if (silent !== undefined) return { ok: true, alreadyFinished: true, job: silent };
+      return { ok: false, error: `no such job: ${id}` };
+    }
+    const record = live;
     if (!['running', 'stopping', 'orphan'].includes(record.status)) {
       return { ok: true, alreadyFinished: true, job: this.public(record) };
     }
@@ -1036,15 +1126,20 @@ export class BackgroundSessions {
     if (after !== undefined && after.status === 'stopping' && !pidAlive(after.pid)) {
       after.status = 'killed';
       after.endedAt = after.endedAt ?? Date.now();
+      if (!this.retireSilent(after)) after.bytes = this.logSize(after);
       this.save();
     }
-    return { ok: true, job: this.public(this.jobs.get(id)) };
+    const current = this.jobs.get(id);
+    return { ok: true, job: current !== undefined ? this.public(current) : this.retired.get(id) };
   }
 
   /** Remove a settled job entirely (log file too). */
   remove(id) {
     const record = this.jobs.get(id);
-    if (record === undefined) return { ok: false, error: `no such job: ${id}` };
+    if (record === undefined) {
+      if (this.retired.delete(id)) return { ok: true };
+      return { ok: false, error: `no such job: ${id}` };
+    }
     if (record.status === 'running' || record.status === 'stopping' || record.status === 'orphan') {
       return { ok: false, error: 'job is still live; kill it first' };
     }
@@ -1070,6 +1165,7 @@ export class BackgroundSessions {
     // The handles themselves are owned by the subprocess service, which
     // terminates its own on host exit; this only drops our references.
     this.handles.clear();
+    this.retired.clear();
   }
 }
 

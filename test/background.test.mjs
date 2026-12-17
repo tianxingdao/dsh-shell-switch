@@ -281,3 +281,116 @@ test('bg_list output is lossless JSON for a promoted job', async () => {
     sessions.dispose();
   }
 });
+
+/** Poll until `check()` is true or the timeout expires. */
+async function waitUntil(check, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  return check();
+}
+
+test('a running silent job is listed, but once it stops with no log it is dropped', async () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const fake = fakeExecution();
+  const job = sessions.adopt({ process: fake.handle, command: 'true', cwd: tempHome, sessionId: 'session-silent' });
+  try {
+    assert.equal(sessions.list().some((entry) => entry.id === job.id), true, 'running jobs show up');
+    fake.exit(0);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(sessions.list().some((entry) => entry.id === job.id), false, 'a stopped job with no log is not listed');
+    // The id is still answerable for a tool call, as an already-finished job
+    // with nothing left to read.
+    assert.equal(sessions.get(job.id)?.status, 'exited');
+    const read = sessions.read(job.id, 0, 4096);
+    assert.equal(read.ok, true);
+    assert.equal(read.eof, true);
+    assert.equal(read.text, '');
+    // And it did not survive into the persisted index.
+    const saved = JSON.parse(fs.readFileSync(path.join(tempHome, 'shell-switch-jobs', 'index.json'), 'utf8'));
+    assert.equal(saved.jobs.some((entry) => entry.id === job.id), false);
+  } finally {
+    sessions.dispose();
+  }
+});
+
+test('a stopped job that wrote a log is kept', async () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const fake = fakeExecution();
+  const job = sessions.adopt({ process: fake.handle, command: 'make', cwd: tempHome, sessionId: 'session-kept' });
+  try {
+    fake.out('server ready\n');
+    fake.exit(0);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(sessions.list().some((entry) => entry.id === job.id), true);
+    assert.match(sessions.read(job.id, 0, 4096).text, /server ready/);
+  } finally {
+    sessions.dispose();
+  }
+});
+
+test('load() drops stopped jobs whose log is missing or empty, and keeps non-empty ones', () => {
+  const dir = path.join(tempHome, 'shell-switch-jobs');
+  fs.mkdirSync(dir, { recursive: true });
+  const missing = path.join(dir, 'bgmissing.log');
+  const empty = path.join(dir, 'bgempty.log');
+  const kept = path.join(dir, 'bgkept.log');
+  fs.writeFileSync(empty, '');
+  fs.writeFileSync(kept, 'server ready\n');
+  fs.writeFileSync(path.join(dir, 'index.json'), JSON.stringify({
+    version: 1,
+    jobs: [
+      { id: 'bgmissing', kind: 'bg', label: 'missing', command: 'true', cwd: tempHome, sessionId: '', status: 'exited', startedAt: 1, endedAt: 2, logPath: missing, bytes: 0 },
+      { id: 'bgempty', kind: 'bg', label: 'empty', command: 'true', cwd: tempHome, sessionId: '', status: 'killed', startedAt: 1, endedAt: 2, logPath: empty, bytes: 0 },
+      { id: 'bgkept', kind: 'bg', label: 'kept', command: 'node server.js', cwd: tempHome, sessionId: '', status: 'exited', startedAt: 1, endedAt: 2, logPath: kept, bytes: 99 },
+    ],
+  }), 'utf8');
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  try {
+    const ids = sessions.list().map((job) => job.id);
+    assert.equal(ids.includes('bgmissing'), false, 'missing log = not a record');
+    assert.equal(ids.includes('bgempty'), false, 'empty log = not a record');
+    assert.equal(ids.includes('bgkept'), true, 'a log with output stays');
+    assert.equal(fs.existsSync(empty), false, 'the empty log file is removed');
+    const saved = JSON.parse(fs.readFileSync(path.join(dir, 'index.json'), 'utf8'));
+    assert.deepEqual(saved.jobs.map((job) => job.id), ['bgkept']);
+  } finally {
+    sessions.dispose();
+  }
+});
+
+test('start() retires a real command that exits without writing to its log', async () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  try {
+    const job = sessions.start({
+      argv: [process.execPath, '-e', 'process.exit(0)'],
+      command: 'node -e "process.exit(0)"',
+      cwd: tempHome,
+      sessionId: 'session-real-silent',
+    });
+    assert.equal(job.status, 'running');
+    assert.equal(await waitUntil(() => sessions.list().every((entry) => entry.id !== job.id)), true, 'the silent job leaves the list');
+    assert.equal(sessions.get(job.id)?.status, 'exited');
+  } finally {
+    sessions.dispose();
+  }
+});
+
+test('start() keeps a real command that wrote output', async () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  try {
+    const job = sessions.start({
+      argv: [process.execPath, '-e', 'process.stdout.write("hello\\n")'],
+      command: 'node -e "process.stdout.write(\'hello\\n\')"',
+      cwd: tempHome,
+      sessionId: 'session-real-output',
+    });
+    assert.equal(await waitUntil(() => sessions.get(job.id)?.status === 'exited'), true, 'the job settles');
+    assert.equal(sessions.list().some((entry) => entry.id === job.id), true, 'a job with output stays listed');
+    assert.match(sessions.read(job.id, 0, 4096).text, /hello/);
+  } finally {
+    sessions.dispose();
+  }
+});

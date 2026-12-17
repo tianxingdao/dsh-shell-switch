@@ -56,6 +56,15 @@ All notable changes to this project are documented here. The format follows
   1.5.3): fresh installs and the first-download fallback use the latest
   upstream release; existing installs keep the version they run.
 
+### Fixed
+
+- Background jobs that stop without producing a single log byte are no
+  longer recorded: the record is removed from the job index and the panel
+  (and `bg_list`), its empty log file is deleted, and zero-log records left
+  by earlier versions are dropped on load. A running job is still listed
+  before its first output line; a job that wrote output is kept after it
+  stops.
+
 ## [0.4.10] — 2026-12-16
 
 ### Changed
