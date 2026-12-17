@@ -55,30 +55,30 @@ All notable changes to this project are documented here. The format follows
 - The embedded Niubash baseline (`EMBEDDED_VERSION`) is now **1.5.7** (was
   1.5.3): fresh installs and the first-download fallback use the latest
   upstream release; existing installs keep the version they run.
-- The background-jobs panel now follows the host settings design: a segmented
-  This conversation / All conversations switch, quiet links for Clean up
-  stopped and Refresh, two compact switches for auto-cleanup and the
-  quick-command filter, and one rounded card per conversation with running
-  and stopped sections. Job rows put the label over its id/pid/status/elapsed
-  meta line — id/pid muted, green reserved for a running job and red for a
-  failed or non-zero exit, every other state neutral, and the elapsed time
-  in the same neutral tone. 日志 / 停止 / 清理 are bordered pills with
-  their own colours; every row also has a neutral 复制 button that copies its
-  command and briefly reads 已复制. The toolbar (清理已停止 / 刷新) plus the group heading
-  action (前往会话) use matching bordered buttons, with the jump kept neutral
-  (no accent colour). 重启后接续 is no longer
-  shown next to pid. The quick-command count sits on the filter label
-  (隐藏快速结束的一次性命令（3条）) instead of a separate hint line, and stays
-  visible when the filter is switched off. Every
-  non-running job reads 已结束 followed by how it ended: 手动结束 (Stop in the
-  panel), 调用结束 (bg_kill), 正常退出 (exit 0) or 失败终止 (red; a non-zero
-  exit also shows its code) — only the last one is coloured. `bg_start` now asks the
-  model to write a short job label in the language of the user's conversation
-  (with a Chinese example; the fallback is still the raw command), so the list
-  no longer fills with English names for Chinese users. Section headers and the
-  Clear / auto-clean labels now say 已结束 instead of 已停止. The 本会话 view
-  shows the “其它会话还有 N · 查看全部 →” button only when its own list is
-  empty, styled as the same bordered blue action rather than a bare text line.
+- The background-jobs panel now follows the host settings design. Its toolbar holds
+  the This conversation / All conversations switch, a count pill, an All / Running /
+  Failed filter, expand-or-collapse-all (in All conversations) and compact
+  清理已结束 / 刷新 buttons on one row at normal dock widths; the group heading
+  action 前往会话 uses the same neutral bordered button. The options row carries
+  the 自动清理已结束任务 switch with 保留最近 N 条, and the 隐藏快速结束的一次性命令
+  switch whose quick-job count stays on its label even when the switch is off.
+  Groups are titled with the originating conversation's title (resolved through
+  `sessionQuery.readTitleSnapshots`, falling back to directory·short id when
+  unavailable), and the empty-session link to other conversations shows only
+  when this conversation has no visible jobs.
+- Job rows put the label over an id/pid/status/elapsed line: 重启后接续 is gone; every
+  non-running job reads 已结束 followed by 手动停止, 调用结束, 正常退出 or 失败终止
+  (a non-zero exit also shows its code). Only running (green) and failed (red) carry
+  colour; all other states and the elapsed time stay neutral. Each row has 复制命令,
+  日志 (or an accented 收起日志 when open), 停止 (red, live only) and 清理, all sharing
+  the same bordered pill geometry; copying briefly reads 已复制.
+- The log viewer shows the launched command (`$ …`) as its first line, aligned with
+  the numbered output and in the terminal's normal text colour, followed by the
+  terminal-style stream. Expanding a log shows its terminal and working directory;
+  the toolbar keeps follow-latest, search with an inline clear ×, 复制日志, download
+  and fullscreen. The fullscreen view portals to the page, fills the window with
+  comfortable padding, repeats terminal/working-directory metadata and offers
+  复制命令 before 复制日志; the only close control is the header ✕.
 
 ### Fixed
 

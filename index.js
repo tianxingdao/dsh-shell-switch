@@ -2205,6 +2205,51 @@ async function statePayload(ctx, config, refresh, settle = false) {
 }
 
 /** Register the Settings page's HTTP surface. */
+/** Attach the DSH conversation title to job views (best effort; no sessionQuery = no title). */
+async function withSessionTitles(ctx, payload) {
+  try {
+    const query = ctx.get?.('sessionQuery') ?? ctx.sessionQuery;
+    if (query === undefined || query === null || typeof query.readTitleSnapshots !== 'function') return payload;
+    const ids = new Set();
+    const collect = (job) => {
+      if (typeof job?.sessionId === 'string' && job.sessionId.length > 0) ids.add(job.sessionId);
+    };
+    if (Array.isArray(payload.jobs)) payload.jobs.forEach(collect);
+    if (Array.isArray(payload.active)) payload.active.forEach(collect);
+    if (Array.isArray(payload.groups)) {
+      for (const group of payload.groups) {
+        if (typeof group?.sessionId === 'string' && group.sessionId.length > 0) ids.add(group.sessionId);
+        (group?.jobs ?? []).forEach(collect);
+      }
+    }
+    if (ids.size === 0) return payload;
+    const results = await query.readTitleSnapshots([...ids]);
+    const titles = new Map();
+    for (const result of results ?? []) {
+      if (result?.status !== 'fulfilled') continue;
+      const title = result.value?.title?.title;
+      if (typeof title === 'string' && title.length > 0) titles.set(result.sessionId, title);
+    }
+    const apply = (job) => {
+      const title = titles.get(job?.sessionId);
+      if (title !== undefined) job.sessionTitle = title;
+      return job;
+    };
+    if (Array.isArray(payload.jobs)) payload.jobs.forEach(apply);
+    if (Array.isArray(payload.active)) payload.active.forEach(apply);
+    if (Array.isArray(payload.groups)) {
+      for (const group of payload.groups) {
+        const title = titles.get(group?.sessionId);
+        if (title !== undefined) group.sessionTitle = title;
+        (group?.jobs ?? []).forEach(apply);
+      }
+    }
+  } catch {
+    // Titles are a display nicety; a missing or failing query service must not break /jobs.
+  }
+  return payload;
+}
+
 function registerRoutes(ctx, config) {
   const dispose = ctx.webServer.register({
     kind: 'prefix',
@@ -2469,8 +2514,8 @@ function registerRoutes(ctx, config) {
           const active = url.searchParams.get('session') ?? '';
           const all = url.searchParams.get('all') === '1';
           const auto = { enabled: backgroundSessions.autoCleanup, keep: backgroundSessions.autoCleanupKeep };
-          if (all) return json(res, 200, { ok: true, jobs: backgroundSessions.list(), autoCleanup: auto });
-          return json(res, 200, { ok: true, ...backgroundSessions.grouped(active), autoCleanup: auto });
+          if (all) return json(res, 200, await withSessionTitles(ctx, { ok: true, jobs: backgroundSessions.list(), autoCleanup: auto }));
+          return json(res, 200, await withSessionTitles(ctx, { ok: true, ...backgroundSessions.grouped(active), autoCleanup: auto }));
         }
         const logMatch = /^\/jobs\/([^/]+)\/log$/.exec(tail);
         if (req.method === 'GET' && logMatch !== null) {

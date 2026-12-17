@@ -2,6 +2,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-shell-switch',
   factory(require) {
     const React = require('react');
+    const ReactDOM = require('react-dom');
     const h = React.createElement;
     const NS = 'settings.shell-switch';
 
@@ -246,6 +247,13 @@ window.__ModuleLoader__.load({
       bgOtherSessions: 'Other conversations',
       bgNoOwner: 'No owner',
       bgJump: 'Open conversation',
+      bgExpandAll: 'Expand all',
+      bgCollapseAll: 'Collapse all',
+      bgFilterAll: 'All',
+      bgFilterRunning: 'Running',
+      bgFilterFailed: 'Failed',
+      bgFilterEmptyRunning: 'No running background jobs.',
+      bgFilterEmptyFailed: 'No failed background jobs.',
       bgOtherHint: 'Other conversations have',
       bgViewAll: 'view all',
       bgRunningGroup: 'Running',
@@ -254,14 +262,20 @@ window.__ModuleLoader__.load({
       bgCleanupStopped: 'Clear ended',
       bgCleanupHint: 'Delete finished jobs and their logs (running jobs are kept)',
       bgCleanupFailed: 'Cleanup failed',
-      bgAutoCleanup: 'Auto-clean ended',
-      bgAutoKeep: 'keep newest',
+      bgAutoCleanup: 'Auto-clean finished jobs',
+      bgAutoKeep: 'Keep latest',
+      bgAutoKeepUnit: 'jobs',
       bgAutoHint: 'Across ALL conversations combined, keep only the newest N ended jobs; older ones and their logs are deleted automatically. Running jobs are never touched',
       bgFollowOn: 'Following',
       bgFollowOff: 'Follow',
       bgFollowHint: 'Auto-scroll to the newest output',
       bgSearchPh: 'Search log…',
+      bgSearchClear: 'Clear search',
       bgCopy: 'Copy',
+      bgCopyCommand: 'Copy command',
+      bgCopyLog: 'Copy log',
+      bgTerminalMeta: 'Terminal',
+      bgExecPath: 'Working directory',
       bgCopied: 'Copied',
       bgDownload: 'Download',
       bgFullscreen: 'Fullscreen',
@@ -393,7 +407,7 @@ window.__ModuleLoader__.load({
       bgRefresh: '刷新',
       bgRunning: '运行中',
       bgEnded: '已结束',
-      bgEndManual: '手动结束',
+      bgEndManual: '手动停止',
       bgEndCall: '调用结束',
       bgEndNormal: '正常退出',
       bgEndFailed: '失败终止',
@@ -413,6 +427,13 @@ window.__ModuleLoader__.load({
       bgOtherSessions: '其它会话',
       bgNoOwner: '无归属',
       bgJump: '前往会话',
+      bgExpandAll: '全部展开',
+      bgCollapseAll: '全部折叠',
+      bgFilterAll: '全部',
+      bgFilterRunning: '运行中',
+      bgFilterFailed: '失败',
+      bgFilterEmptyRunning: '没有运行中的后台任务。',
+      bgFilterEmptyFailed: '没有失败的后台任务。',
       bgOtherHint: '其它会话还有',
       bgViewAll: '查看全部',
       bgRunningGroup: '运行中',
@@ -421,14 +442,20 @@ window.__ModuleLoader__.load({
       bgCleanupStopped: '清理已结束',
       bgCleanupHint: '删除已结束的任务及其日志（运行中的任务会保留）',
       bgCleanupFailed: '清理失败',
-      bgAutoCleanup: '自动清理已结束',
+      bgAutoCleanup: '自动清理已结束任务',
       bgAutoKeep: '保留最近',
+      bgAutoKeepUnit: '条',
       bgAutoHint: '对所有会话合计只保留最新 N 个已结束任务；更早的任务及其日志自动删除，运行中的任务不受影响',
       bgFollowOn: '跟随最新',
       bgFollowOff: '跟随',
       bgFollowHint: '自动滚动到最新输出',
       bgSearchPh: '搜索日志…',
+      bgSearchClear: '清空搜索',
       bgCopy: '复制',
+      bgCopyCommand: '复制命令',
+      bgCopyLog: '复制日志',
+      bgTerminalMeta: '终端',
+      bgExecPath: '执行路径',
       bgCopied: '已复制',
       bgDownload: '下载',
       bgFullscreen: '全屏',
@@ -1886,8 +1913,8 @@ window.__ModuleLoader__.load({
               h('pre', { style: { ...toolCardStyles.pre, ...(isError ? { color: 'var(--dsw-alias-state-error-primary)' } : {}) } },
                 tail.output.trim() === '' ? t('cardNoOutput') : tail.output.replace(/\n+$/, ''))) : null,
             h('div', { style: toolCardStyles.actions },
-              command ? actionButton('command', `${t('bgCopy')} ${t('cardCommand')}`, command) : null,
-              settled ? actionButton('output', `${t('bgCopy')} ${t('cardOutput')}`, tail.output) : null,
+              command ? actionButton('command', t('bgCopyCommand'), command) : null,
+              settled ? actionButton('output', t('bgCopyLog'), tail.output) : null,
               typeof props.inspect === 'function' ? h('button', {
                 type: 'button', style: toolCardStyles.action,
                 onClick: (event) => { event.stopPropagation(); props.inspect(); },
@@ -1899,10 +1926,10 @@ window.__ModuleLoader__.load({
       root: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, fontSize: '12px', color: 'var(--dsw-alias-label-primary)' },
 
       // --- top bars ------------------------------------------------------
-      toolbar: { display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 12px 6px', flexWrap: 'wrap' },
+      toolbar: { display: 'flex', alignItems: 'center', gap: '6px', padding: '8px 10px 6px', flexWrap: 'wrap' },
       seg: { display: 'inline-flex', alignItems: 'center', gap: '2px', padding: '2px', borderRadius: '8px', background: 'rgba(127, 127, 127, 0.12)' },
       segBtn: (active) => ({
-        padding: '3px 10px', fontSize: '12px', lineHeight: '18px', cursor: 'pointer',
+        padding: '3px 8px', fontSize: '12px', lineHeight: '18px', cursor: 'pointer',
         border: 'none', borderRadius: '6px', background: active ? 'var(--dsw-alias-bg-layer-1)' : 'transparent',
         color: active ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)',
         fontWeight: active ? 600 : 400,
@@ -1910,8 +1937,6 @@ window.__ModuleLoader__.load({
       }),
       countPill: { padding: '1px 8px', borderRadius: '999px', background: 'rgba(127, 127, 127, 0.12)', color: 'var(--dsw-alias-label-secondary)', fontSize: '11px', lineHeight: '18px' },
       spacer: { flex: '1 1 auto' },
-      linkBtn: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: '1px solid rgba(127, 127, 127, 0.26)', background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)', whiteSpace: 'nowrap' },
-      jumpBtn: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: '1px solid rgba(127, 127, 127, 0.28)', background: 'transparent', color: 'var(--dsw-alias-label-secondary)', fontWeight: 500, whiteSpace: 'nowrap' },
       options: { display: 'flex', alignItems: 'center', gap: '6px 16px', padding: '0 12px 8px', flexWrap: 'wrap', borderBottom: '1px solid var(--dsw-alias-border-l1)' },
       optLabel: { display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer', userSelect: 'none' },
       switchBox: { position: 'relative', display: 'inline-flex', width: '30px', height: '17px', flex: '0 0 auto' },
@@ -1944,14 +1969,14 @@ window.__ModuleLoader__.load({
       metaTime: { fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
       jobActions: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '6px', rowGap: '4px', flex: '0 1 auto', marginLeft: 'auto', flexWrap: 'wrap' },
       minibtn: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: '1px solid rgba(127, 127, 127, 0.24)', background: 'rgba(127, 127, 127, 0.06)', color: 'var(--dsw-alias-label-primary)', whiteSpace: 'nowrap' },
-      btnLog: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: '1px solid rgba(65, 118, 230, 0.30)', background: 'rgba(65, 118, 230, 0.08)', color: 'var(--dsw-alias-state-business-primary)', whiteSpace: 'nowrap' },
+      btnLog: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: '1px solid rgba(127, 127, 127, 0.24)', background: 'rgba(127, 127, 127, 0.06)', color: 'var(--dsw-alias-label-primary)', whiteSpace: 'nowrap' },
+      toolBtn: { padding: '4px 8px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: '1px solid rgba(127, 127, 127, 0.24)', background: 'rgba(127, 127, 127, 0.06)', color: 'var(--dsw-alias-label-primary)', whiteSpace: 'nowrap' },
+      btnLogOpen: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: '1px solid rgba(65, 118, 230, 0.30)', background: 'rgba(65, 118, 230, 0.08)', color: '#4176e6', whiteSpace: 'nowrap' },
       btnDanger: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: '1px solid rgba(236, 19, 19, 0.30)', background: 'rgba(236, 19, 19, 0.07)', color: 'var(--dsw-alias-state-error-primary)', whiteSpace: 'nowrap' },
-      minibtnQuiet: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: '1px solid rgba(127, 127, 127, 0.26)', background: 'transparent', color: 'var(--dsw-alias-label-secondary)', whiteSpace: 'nowrap' },
       logWrap: { padding: '0 14px 12px' },
       logMeta: { fontSize: '11.5px', lineHeight: '1.6', color: 'var(--dsw-alias-label-secondary)', wordBreak: 'break-all', marginBottom: '6px' },
       empty: { padding: '28px 16px', textAlign: 'center', color: 'var(--dsw-alias-label-secondary)', fontSize: '12.5px', lineHeight: '1.7' },
       err: { margin: '0 12px 8px', padding: '8px 10px', borderRadius: '8px', background: 'rgba(236, 19, 19, 0.07)', color: 'var(--dsw-alias-state-error-primary)', fontSize: '12px', lineHeight: '1.5' },
-      otherHint: { alignSelf: 'center', display: 'inline-flex', alignItems: 'center', gap: '6px', margin: '2px auto 0', padding: '6px 14px', fontSize: '12px', lineHeight: '18px', cursor: 'pointer', borderRadius: '8px', border: '1px solid rgba(65, 118, 230, 0.28)', background: 'transparent', color: 'var(--dsw-alias-brand-primary)', fontWeight: 500, whiteSpace: 'nowrap' },
 
       // --- terminal log: a fixed dark palette independent of the light/dark
       // theme, so it always reads as a real console. Colors are hard-coded on
@@ -1964,6 +1989,7 @@ window.__ModuleLoader__.load({
       termLine: { display: 'flex', alignItems: 'flex-start', whiteSpace: 'pre-wrap', wordBreak: 'break-word', padding: '0 10px 0 0' },
       gutter: { flex: '0 0 auto', width: '40px', textAlign: 'right', paddingRight: '10px', paddingLeft: '8px', color: '#484f58', userSelect: 'none', WebkitUserSelect: 'none' },
       lineText: { flex: '1 1 auto', minWidth: 0 },
+      termCmd: { paddingBottom: '4px', marginBottom: '4px', borderBottom: '1px solid #21262d' },
       lineErrBg: { background: 'rgba(248,81,73,0.14)' },
       lineWarnBg: { background: 'rgba(187,128,9,0.14)' },
       tokTime: { color: '#7d8590' },
@@ -1977,23 +2003,28 @@ window.__ModuleLoader__.load({
       tokPath: { color: '#d2a8ff' },
       tokStack: { color: '#8b949e' },
       logBar: { display: 'flex', alignItems: 'center', gap: '6px', padding: '0 0 6px', flexWrap: 'wrap' },
-      logSearch: { flex: '1 1 120px', minWidth: '80px', padding: '3px 8px', fontSize: '12px', borderRadius: '7px', border: '1px solid rgba(127, 127, 127, 0.3)', background: 'transparent', color: 'var(--dsw-alias-label-primary)' },
+      logSearch: { padding: '3px 8px', fontSize: '12px', borderRadius: '7px', border: '1px solid rgba(127, 127, 127, 0.3)', background: 'transparent', color: 'var(--dsw-alias-label-primary)' },
+      logSearchWrap: { flex: '1 1 120px', minWidth: '80px', display: 'flex', alignItems: 'center', position: 'relative' },
+      logSearchClear: { position: 'absolute', right: '6px', top: '50%', transform: 'translateY(-50%)', width: '18px', height: '18px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, border: 'none', background: 'transparent', color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer', fontSize: '14px', lineHeight: 1, borderRadius: '50%' },
       followOn: { padding: '4px 9px', fontSize: '11.5px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: 'none', background: 'var(--dsw-alias-brand-primary)', color: '#fff', whiteSpace: 'nowrap' },
       followOff: { padding: '4px 9px', fontSize: '11.5px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: 'none', background: 'rgba(127, 127, 127, 0.14)', color: 'var(--dsw-alias-label-secondary)', whiteSpace: 'nowrap' },
       mark: { background: 'rgba(255,210,0,0.55)', color: '#0d1117', borderRadius: '2px' },
       modalMask: { position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.55)', zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '24px' },
       modalBox: { display: 'flex', flexDirection: 'column', width: '90vw', maxWidth: '1100px', height: '85vh', background: 'var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-layer-2))', borderRadius: '12px', overflow: 'hidden', border: '1px solid var(--dsw-alias-border-l1)' },
       modalHead: { display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 14px', borderBottom: '1px solid var(--dsw-alias-border-l1)' },
+      modalClose: { width: '28px', height: '28px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, borderRadius: '8px', border: '1px solid rgba(127, 127, 127, 0.24)', background: 'transparent', color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer', fontSize: '14px', lineHeight: 1 },
+      modalBody: { display: 'flex', flexDirection: 'column', gap: '8px', flex: '1 1 auto', minHeight: 0, padding: '10px 14px 14px', boxSizing: 'border-box' },
+      fullMeta: { display: 'flex', flexWrap: 'wrap', gap: '4px 16px', fontSize: '11.5px', lineHeight: '1.6', color: 'var(--dsw-alias-label-secondary)', wordBreak: 'break-all' },
+      fullMetaItem: { minWidth: 0 },
     };
 
     /** Hover feedback for the panel's small buttons (inline styles have no :hover). */
     const jobCss = [
       '.dsh-sw-act:hover{background:rgba(127,127,127,0.12)}',
       '.dsh-sw-jump:hover{background:rgba(127,127,127,0.14)}',
-      '.dsh-sw-log:hover{background:rgba(65,118,230,0.16)}',
+      '.dsh-sw-log:hover{background:rgba(127,127,127,0.14)}',
       '.dsh-sw-danger:hover{background:rgba(236,19,19,0.15)}',
-      '.dsh-sw-clean:hover{background:rgba(127,127,127,0.10);color:var(--dsw-alias-label-primary)}',
-      '.dsh-sw-copy:hover{background:rgba(127,127,127,0.10);color:var(--dsw-alias-label-primary)}',
+      '.dsh-sw-clean:hover,.dsh-sw-copy:hover{background:rgba(127,127,127,0.14)}',
     ].join('');
 
     /** One compact switch + label for the jobs-panel options row. */
@@ -2043,6 +2074,8 @@ window.__ModuleLoader__.load({
      * @returns {string} the display label.
      */
     function sessionLabel(job) {
+      const title = typeof job?.sessionTitle === 'string' ? job.sessionTitle.trim() : '';
+      if (title.length > 0) return title;
       const id = shortSession(job?.sessionId);
       const dir = baseName(job?.sessionCwd || job?.cwd || '');
       if (dir && id) return `${dir} · ${id}`;
@@ -2068,6 +2101,7 @@ window.__ModuleLoader__.load({
       const [search, setSearch] = React.useState('');
       const [full, setFull] = React.useState(false);
       const [copied, setCopied] = React.useState(false);
+      const [copiedCommand, setCopiedCommand] = React.useState(false);
       const boxRef = React.useRef(null);
       const modalBoxRef = React.useRef(null);
 
@@ -2251,40 +2285,95 @@ window.__ModuleLoader__.load({
         } catch { /* ignore */ }
       };
 
+      const copyLaunchedCommand = async () => {
+        const value = typeof props.job?.command === 'string' ? props.job.command : '';
+        if (value.length === 0) return;
+        let ok = false;
+        try {
+          await navigator.clipboard.writeText(value);
+          ok = true;
+        } catch {
+          try {
+            const area = document.createElement('textarea');
+            area.value = value;
+            area.setAttribute('readonly', '');
+            area.style.position = 'fixed';
+            area.style.opacity = '0';
+            document.body.appendChild(area);
+            area.select();
+            ok = document.execCommand('copy');
+            area.remove();
+          } catch { ok = false; }
+        }
+        if (!ok) return;
+        setCopiedCommand(true);
+        setTimeout(() => setCopiedCommand(false), 1500);
+      };
+
       const toolbar = (big) => h('div', { style: jobStyles.logBar },
         h('button', { type: 'button', style: follow ? jobStyles.followOn : jobStyles.followOff, onClick: () => setFollow((v) => !v), title: t('bgFollowHint') },
           follow ? `⬇ ${t('bgFollowOn')}` : `⬇ ${t('bgFollowOff')}`),
-        h('input', {
-          style: jobStyles.logSearch,
-          placeholder: t('bgSearchPh'),
-          value: search,
-          onChange: (e) => setSearch(e.target.value),
-        }),
-        h('button', { type: 'button', style: jobStyles.minibtn, onClick: copy }, copied ? t('bgCopied') : t('bgCopy')),
+        h('div', { style: jobStyles.logSearchWrap },
+          h('input', {
+            style: { ...jobStyles.logSearch, width: '100%', minWidth: 0, boxSizing: 'border-box', ...(search.length > 0 ? { paddingRight: '28px' } : null) },
+            placeholder: t('bgSearchPh'),
+            value: search,
+            onChange: (e) => setSearch(e.target.value),
+          }),
+          search.length > 0
+            ? h('button', {
+              type: 'button',
+              className: 'dsh-sw-search-clear',
+              style: jobStyles.logSearchClear,
+              title: t('bgSearchClear'),
+              'aria-label': t('bgSearchClear'),
+              onClick: () => setSearch(''),
+            }, '×')
+            : null),
+        big ? h('button', { type: 'button', style: jobStyles.minibtn, onClick: copyLaunchedCommand }, copiedCommand ? t('bgCopied') : t('bgCopyCommand')) : null,
+        h('button', { type: 'button', style: jobStyles.minibtn, onClick: copy }, copied ? t('bgCopied') : t('bgCopyLog')),
         h('button', { type: 'button', style: jobStyles.minibtn, onClick: download }, t('bgDownload')),
-        h('button', { type: 'button', style: jobStyles.minibtn, onClick: () => setFull((v) => !v) }, big ? t('bgExitFull') : t('bgFullscreen')));
+        big ? null : h('button', { type: 'button', style: jobStyles.minibtn, onClick: () => setFull((v) => !v) }, t('bgFullscreen')));
 
-      /** The terminal surface: chrome bar + scrollable body. */
-      const terminal = (bodyRef, bodyStyle, title) => h('div', { style: jobStyles.term },
+      /** The terminal surface: chrome bar, the launched command, then the scrollable output. */
+      const commandText = typeof props.job?.command === 'string' ? props.job.command.trim() : '';
+      const commandRow = commandText.length > 0
+        ? h('div', { className: 'dsh-sw-term-cmd', style: { ...jobStyles.termLine, ...jobStyles.termCmd }, title: commandText },
+          h('span', { style: jobStyles.gutter }, '$'),
+          h('span', { style: jobStyles.lineText }, commandText))
+        : null;
+      const terminal = (bodyRef, bodyStyle, title, outerStyle) => h('div', { style: { ...jobStyles.term, ...(outerStyle ?? null) } },
         h('div', { style: jobStyles.termChrome },
           h('span', { style: jobStyles.termDot('#ff5f56') }),
           h('span', { style: jobStyles.termDot('#ffbd2e') }),
           h('span', { style: jobStyles.termDot('#27c93f') }),
           h('span', { style: jobStyles.termTitle }, title ?? '')),
-        h('div', { ref: bodyRef, style: { ...jobStyles.termBody, ...bodyStyle }, onScroll }, renderLines()));
+        h('div', { ref: bodyRef, style: { ...jobStyles.termBody, ...bodyStyle }, onScroll }, commandRow, renderLines()));
 
       return h('div', null,
         h('div', { style: { display: 'flex', flexDirection: 'column' } },
           toolbar(false),
           terminal(boxRef, { maxHeight: '260px', overflow: 'auto' }, props.job?.label ?? '')),
         full
-          ? h('div', { style: jobStyles.modalMask, onClick: (e) => { if (e.target === e.currentTarget) setFull(false); } },
-            h('div', { style: jobStyles.modalBox },
-              h('div', { style: jobStyles.modalHead },
-                h('strong', { style: { flex: '1 1 auto', fontSize: '13px' } }, props.job?.label ?? 'log'),
-                h('button', { type: 'button', style: jobStyles.minibtn, onClick: () => setFull(false) }, '✕')),
-              toolbar(true),
-              terminal(modalBoxRef, { flex: '1 1 auto', overflow: 'auto', borderRadius: '0 0 8px 8px' }, props.job?.label ?? '')))
+          ? ReactDOM.createPortal(
+            h('div', { style: jobStyles.modalMask, onClick: (e) => { if (e.target === e.currentTarget) setFull(false); } },
+              h('div', { style: jobStyles.modalBox },
+                h('div', { style: jobStyles.modalHead },
+                  h('strong', { style: { flex: '1 1 auto', fontSize: '13px' } }, props.job?.label ?? 'log'),
+                  h('button', { type: 'button', style: jobStyles.modalClose, title: t('bgExitFull'), 'aria-label': t('bgExitFull'), onClick: () => setFull(false) }, '✕')),
+                h('div', { style: jobStyles.modalBody },
+                  h('div', { className: 'dsh-sw-full-meta', style: jobStyles.fullMeta },
+                    props.job?.shellLabel ? h('span', { style: jobStyles.fullMetaItem }, `${t('bgTerminalMeta')}：${props.job.shellLabel}`) : null,
+                    props.job?.cwd ? h('span', { style: jobStyles.fullMetaItem }, `${t('bgExecPath')}：${props.job.cwd}`) : null),
+                  toolbar(true),
+                  terminal(
+                    modalBoxRef,
+                    { flex: '1 1 auto', minHeight: 0, overflow: 'auto' },
+                    props.job?.label ?? '',
+                    { flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' },
+                  )))),
+            document.body,
+          )
           : null);
     }
 
@@ -2326,6 +2415,7 @@ window.__ModuleLoader__.load({
         }
       };
       const [view, setView] = React.useState('session'); // 'session' | 'all'
+      const [jobFilter, setJobFilter] = React.useState('all'); // 'all' | 'running' | 'failed'
       const [data, setData] = React.useState(null); // { active, groups, total } or { jobs }
       const [error, setError] = React.useState(null);
       const [expanded, setExpanded] = React.useState(() => new Set());
@@ -2583,11 +2673,11 @@ window.__ModuleLoader__.load({
                 h('span', { style: { ...jobStyles.metaStatus, color: tone } }, status),
                 h('span', { style: jobStyles.metaTime }, duration))),
             h('div', { style: jobStyles.jobActions },
-              h('button', { type: 'button', className: 'dsh-sw-copy', style: jobStyles.minibtnQuiet, title: job.command || job.label, onClick: () => copyCommand(job) }, copiedJob === job.id ? t('bgCopied') : t('bgCopy')),
-              h('button', { type: 'button', className: 'dsh-sw-log', style: jobStyles.btnLog, onClick: () => toggleLog(job.id) }, isOpen ? t('bgCloseLog') : t('bgOpenLog')),
+              h('button', { type: 'button', className: 'dsh-sw-copy', style: jobStyles.btnLog, title: job.command || job.label, onClick: () => copyCommand(job) }, copiedJob === job.id ? t('bgCopied') : t('bgCopyCommand')),
+              h('button', { type: 'button', className: 'dsh-sw-log', style: isOpen ? jobStyles.btnLogOpen : jobStyles.btnLog, onClick: () => toggleLog(job.id) }, isOpen ? t('bgCloseLog') : t('bgOpenLog')),
               live
                 ? h('button', { type: 'button', className: 'dsh-sw-danger', style: jobStyles.btnDanger, disabled: busy[job.id] === true, onClick: () => kill(job.id) }, busy[job.id] ? t('bgKilling') : t('bgKill'))
-                : h('button', { type: 'button', className: 'dsh-sw-clean', style: jobStyles.minibtnQuiet, disabled: busy[job.id] === true, title: t('bgCleanupHint'), onClick: () => removeJob(job.id) }, t('bgCleanup')))),
+                : h('button', { type: 'button', className: 'dsh-sw-clean', style: jobStyles.btnLog, disabled: busy[job.id] === true, title: t('bgCleanupHint'), onClick: () => removeJob(job.id) }, t('bgCleanup')))),
           isOpen
             ? h('div', { style: jobStyles.logWrap },
               h('div', { style: jobStyles.logMeta }, `${job.shellLabel ? `${job.shellLabel} · ` : ''}${job.cwd}`),
@@ -2602,6 +2692,12 @@ window.__ModuleLoader__.load({
 
       /** Is a job live (running/stopping/orphan)? */
       const isLive = (job) => job.status === 'running' || job.status === 'stopping' || job.status === 'orphan';
+      const matchesJobFilter = (job) => {
+        if (jobFilter === 'running') return isLive(job);
+        if (jobFilter === 'failed') return !isLive(job) && endKind(job) === 'failed';
+        return true;
+      };
+      const filterEmptyText = () => jobFilter === 'running' ? t('bgFilterEmptyRunning') : jobFilter === 'failed' ? t('bgFilterEmptyFailed') : null;
 
       /**
        * One conversation group. Inside it jobs split into a RUNNING section and
@@ -2631,7 +2727,7 @@ window.__ModuleLoader__.load({
             ? h('button', {
               type: 'button',
               className: 'dsh-sw-act',
-              style: jobStyles.linkBtn,
+              style: jobStyles.btnLog,
               title: t('bgCleanupHint'),
               onClick: (e) => { e.stopPropagation(); cleanupStopped(options.cleanupSession); },
             }, t('bgCleanupStopped'))
@@ -2653,7 +2749,7 @@ window.__ModuleLoader__.load({
           h('span', { style: jobStyles.groupCount }, `· ${jobs.length}`),
           h('span', { style: jobStyles.spacer }),
           canJump
-            ? h('button', { type: 'button', className: 'dsh-sw-jump', style: jobStyles.jumpBtn, title: t('bgJump'), onClick: (e) => { e.stopPropagation(); try { jumpTo(options.ownerId); } catch {} } }, `${t('bgJump')} →`)
+            ? h('button', { type: 'button', className: 'dsh-sw-jump', style: jobStyles.btnLog, title: t('bgJump'), onClick: (e) => { e.stopPropagation(); try { jumpTo(options.ownerId); } catch {} } }, `${t('bgJump')} →`)
             : null);
 
         const card = h('div', { style: jobStyles.card },
@@ -2685,6 +2781,7 @@ window.__ModuleLoader__.load({
       const total = data === null ? 0 : (data.jobs ? data.jobs.length : (data.total ?? 0));
       const body = [];
       let hiddenQuick = 0;
+      let collapsibleKeys = [];
       let quickTotal = 0;
       let visibleTotal = 0;
       if (data !== null) {
@@ -2692,7 +2789,7 @@ window.__ModuleLoader__.load({
           const split = splitQuick(data.jobs);
           hiddenQuick = split.hidden;
           quickTotal = split.quickCount;
-          const visible = split.visible;
+          const visible = split.visible.filter(matchesJobFilter);
           visibleTotal = visible.length;
           const byOwner = groupByOwner(visible);
           const mine = byOwner.get(sessionId) ?? [];
@@ -2701,33 +2798,34 @@ window.__ModuleLoader__.load({
           let index = 0;
           for (const [owner, jobs] of byOwner) {
             index += 1;
+            collapsibleKeys.push(`g${index}`);
             const title = owner ? sessionLabel(jobs[0]) || shortSession(owner) : t('bgNoOwner');
             body.push(renderGroup(`g${index}`, title, jobs, { collapsible: true, ownerId: owner, cleanupSession: owner }));
           }
           if (visible.length === 0) {
-            body.push(h('div', { key: 'empty', style: jobStyles.empty }, hiddenQuick > 0 ? t('bgQuickOnly') : t('bgEmpty')));
+            body.push(h('div', { key: 'empty', style: jobStyles.empty }, filterEmptyText() ?? (hiddenQuick > 0 ? t('bgQuickOnly') : t('bgEmpty'))));
           }
         } else if (view === 'session') {
           // This-conversation view shows ONLY this conversation's jobs. Other
           // conversations live in the 全部 view — earlier they leaked in here,
           // which read as "本会话 shows other sessions' jobs".
           const split = splitQuick(Array.isArray(data.active) ? data.active : []);
-          const active = split.visible;
+          const active = split.visible.filter(matchesJobFilter);
           hiddenQuick = split.hidden;
           quickTotal = split.quickCount;
           visibleTotal = active.length;
           if (active.length === 0) {
-            body.push(h('div', { key: 'empty', style: jobStyles.empty }, hiddenQuick > 0 ? t('bgQuickOnly') : t('bgEmptySession')));
+            body.push(h('div', { key: 'empty', style: jobStyles.empty }, filterEmptyText() ?? (hiddenQuick > 0 ? t('bgQuickOnly') : t('bgEmptySession'))));
             // Only offer the way to 全部 when this conversation is empty; a
             // non-empty list already has the 全部会话 tab right above it.
             const otherCount = splitQuick((Array.isArray(data.groups) ? data.groups : [])
-              .flatMap((g) => g.jobs ?? [])).visible.length;
+              .flatMap((g) => g.jobs ?? [])).visible.filter(matchesJobFilter).length;
             if (otherCount > 0) {
               body.push(h('button', {
                 key: 'other-hint',
                 type: 'button',
                 className: 'dsh-sw-jump',
-                style: jobStyles.otherHint,
+                style: { ...jobStyles.btnLog, alignSelf: 'center', margin: '2px auto 0' },
                 onClick: () => setView('all'),
               }, `${t('bgOtherHint')} ${otherCount} · ${t('bgViewAll')} →`));
             }
@@ -2737,6 +2835,16 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const anyCollapsed = collapsibleKeys.some((key) => collapsed.current.has(key));
+      const toggleAllGroups = () => {
+        const set = collapsed.current;
+        if (anyCollapsed) {
+          for (const key of collapsibleKeys) set.delete(key);
+        } else {
+          for (const key of collapsibleKeys) set.add(key);
+        }
+        setExpanded(new Set(set));
+      };
       return h('div', { style: jobStyles.root },
         h('style', null, jobCss),
         h('div', { style: jobStyles.toolbar },
@@ -2745,8 +2853,19 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', style: jobStyles.segBtn(view === 'all'), 'aria-pressed': view === 'all', onClick: () => setView('all') }, t('bgAll'))),
           h('span', { style: jobStyles.countPill }, data === null ? '…' : `${visibleTotal}`),
           h('span', { style: jobStyles.spacer }),
-          h('button', { type: 'button', className: 'dsh-sw-act', style: jobStyles.linkBtn, title: t('bgCleanupHint'), onClick: () => cleanupStopped(view === 'session' ? sessionId : undefined) }, t('bgCleanupStopped')),
-          h('button', { type: 'button', className: 'dsh-sw-act', style: jobStyles.linkBtn, onClick: () => load() }, t('bgRefresh'))),
+          h('div', { style: jobStyles.seg },
+            ...[['all', 'bgFilterAll'], ['running', 'bgFilterRunning'], ['failed', 'bgFilterFailed']].map(([key, label]) =>
+              h('button', {
+                key, type: 'button',
+                style: jobStyles.segBtn(jobFilter === key),
+                'aria-pressed': jobFilter === key,
+                onClick: () => setJobFilter(key),
+              }, t(label)))),
+          view === 'all' && collapsibleKeys.length > 0
+            ? h('button', { type: 'button', className: 'dsh-sw-act', style: jobStyles.toolBtn, onClick: toggleAllGroups }, anyCollapsed ? t('bgExpandAll') : t('bgCollapseAll'))
+            : null,
+          h('button', { type: 'button', className: 'dsh-sw-act', style: jobStyles.toolBtn, title: t('bgCleanupHint'), onClick: () => cleanupStopped(view === 'session' ? sessionId : undefined) }, t('bgCleanupStopped')),
+          h('button', { type: 'button', className: 'dsh-sw-act', style: jobStyles.toolBtn, onClick: () => load() }, t('bgRefresh'))),
         h('div', { style: jobStyles.options },
           jobToggle(autoCleanup.enabled === true, (checked) => updateAutoCleanup({ enabled: checked }), t('bgAutoCleanup'), t('bgAutoHint')),
           autoCleanup.enabled
@@ -2759,7 +2878,8 @@ window.__ModuleLoader__.load({
                   const n = Number.parseInt(e.target.value, 10);
                   if (Number.isFinite(n)) updateAutoCleanup({ keep: Math.max(0, n) });
                 },
-              }))
+              }),
+              h('span', null, t('bgAutoKeepUnit')))
             : null,
           jobToggle(
             hideQuick,
