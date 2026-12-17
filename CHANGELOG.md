@@ -60,8 +60,12 @@ All notable changes to this project are documented here. The format follows
   stopped and Refresh, two compact switches for auto-cleanup and the
   quick-command filter, and one rounded card per conversation with running
   and stopped sections. Job rows put the label over its id/pid/status/elapsed
-  meta line and keep 日志 / 停止 / 清理 on the right, wrapping cleanly in a
-  narrow dock; "前往会话" moved to the group heading.
+  meta line — id/pid in a muted tone, the status in its semantic colour
+  (green running/finished, amber stopping/killed, red failed) and the elapsed
+  time in the info blue — and keep the log (blue), stop (red) and clean-up
+  (quiet) actions on the right, wrapping cleanly in a narrow dock. 前往会话
+  moved to the group heading, and the hidden quick-command count sits on the
+  filter label (隐藏快速结束的一次性命令（3条）) instead of a separate hint line.
 
 ### Fixed
 

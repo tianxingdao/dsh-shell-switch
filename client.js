@@ -274,8 +274,7 @@ window.__ModuleLoader__.load({
       cardInspect: 'Inspect',
       cardNoOutput: '(no output)',
       bgHideQuick: 'Hide quick one-shot jobs',
-      bgQuickHidden: 'quick one-shot job(s) hidden',
-      bgQuickShow: 'Show',
+      bgQuickCount: ' ({n})',
       bgQuickOnly: 'Only quick one-shot commands here. Long-running services (java, node, go, python, web) appear once they start.',
     };
 
@@ -440,8 +439,7 @@ window.__ModuleLoader__.load({
       cardInspect: '检查调用',
       cardNoOutput: '（无输出）',
       bgHideQuick: '隐藏快速结束的一次性命令',
-      bgQuickHidden: '条快速结束的任务已隐藏',
-      bgQuickShow: '显示',
+      bgQuickCount: '（{n}条）',
       bgQuickOnly: '当前只有快速结束的一次性命令。java / node / go / python / web 这类长时服务启动后会出现在这里。',
     };
 
@@ -1918,7 +1916,6 @@ window.__ModuleLoader__.load({
       switchTrackOn: { background: 'var(--dsw-alias-brand-primary)' },
       switchKnob: { position: 'absolute', top: '2px', width: '13px', height: '13px', borderRadius: '50%', background: '#fff', boxShadow: '0 1px 2px rgba(0, 0, 0, 0.25)', transition: 'left .15s', pointerEvents: 'none' },
       optNum: { width: '46px', boxSizing: 'border-box', padding: '2px 6px', fontSize: '12px', lineHeight: '16px', borderRadius: '6px', border: '1px solid rgba(127, 127, 127, 0.35)', background: 'transparent', color: 'var(--dsw-alias-label-primary)' },
-      quickNote: { display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' },
 
       // --- list ----------------------------------------------------------
       scroller: { flex: '1 1 auto', overflow: 'auto', minHeight: 0, padding: '10px 12px 14px', display: 'grid', gap: '12px', alignContent: 'start' },
@@ -1934,12 +1931,17 @@ window.__ModuleLoader__.load({
       sectionLabel: { fontWeight: 600, letterSpacing: '0.02em' },
       job: { display: 'flex', alignItems: 'flex-start', gap: '10px', padding: '10px 14px', flexWrap: 'wrap' },
       jobBorder: { borderTop: '1px solid rgba(127, 127, 127, 0.12)' },
-      dot: (status) => ({ width: '8px', height: '8px', borderRadius: '50%', flex: '0 0 auto', marginTop: '6px', background: status === 'running' ? 'var(--dsw-alias-state-success-primary)' : status === 'failed' ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-label-secondary)' }),
+      dot: (tone) => ({ width: '8px', height: '8px', borderRadius: '50%', flex: '0 0 auto', marginTop: '6px', background: tone }),
       jobMain: { flex: '1 1 220px', minWidth: 0, display: 'grid', gap: '2px' },
       label: { fontSize: '13px', lineHeight: '1.5', color: 'var(--dsw-alias-label-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-      meta: { fontSize: '11.5px', lineHeight: '1.5', color: 'var(--dsw-alias-label-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      meta: { fontSize: '11.5px', lineHeight: '1.5', color: 'var(--dsw-alias-label-secondary)', display: 'inline-flex', alignItems: 'center', flexWrap: 'wrap', columnGap: '8px', rowGap: '2px', minWidth: 0 },
+      metaParts: { color: 'var(--dsw-alias-label-tertiary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
+      metaStatus: { fontWeight: 600, whiteSpace: 'nowrap' },
+      metaTime: { color: 'var(--dsw-alias-state-business-primary)', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
       jobActions: { display: 'flex', alignItems: 'center', gap: '6px', flex: '0 0 auto', marginLeft: 'auto' },
       minibtn: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: 'none', background: 'rgba(127, 127, 127, 0.14)', color: 'var(--dsw-alias-label-primary)', whiteSpace: 'nowrap' },
+      btnLog: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: 'none', background: 'rgba(65, 118, 230, 0.10)', color: 'var(--dsw-alias-state-business-primary)', whiteSpace: 'nowrap' },
+      btnDanger: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: 'none', background: 'rgba(236, 19, 19, 0.08)', color: 'var(--dsw-alias-state-error-primary)', whiteSpace: 'nowrap' },
       minibtnQuiet: { padding: '4px 8px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: 'none', background: 'transparent', color: 'var(--dsw-alias-label-secondary)', whiteSpace: 'nowrap' },
       logWrap: { padding: '0 14px 12px' },
       logMeta: { fontSize: '11.5px', lineHeight: '1.6', color: 'var(--dsw-alias-label-secondary)', wordBreak: 'break-all', marginBottom: '6px' },
@@ -2489,30 +2491,44 @@ window.__ModuleLoader__.load({
         }
       };
 
+      /** Semantic tone used by both the dot and the status text. */
+      const statusTone = (job) => {
+        if (job.status === 'running' || job.status === 'orphan') return 'var(--dsw-alias-state-success-primary)';
+        if (job.status === 'stopping' || job.status === 'killed') return 'var(--dsw-alias-state-warn-primary)';
+        if (job.status === 'failed') return 'var(--dsw-alias-state-error-primary)';
+        return job.exitCode !== null && job.exitCode !== undefined && job.exitCode !== 0
+          ? 'var(--dsw-alias-state-error-primary)'
+          : 'var(--dsw-alias-state-success-primary)';
+      };
+
       const renderJob = (job, opts) => {
         const options = opts ?? {};
         const isOpen = openLog === job.id;
         const live = job.status === 'running' || job.status === 'stopping' || job.status === 'orphan';
         const shortId = String(job.id ?? '').replace(/^bg-/, '');
-        const metaParts = [];
-        if (shortId) metaParts.push(`#${shortId}`);
-        if (job.pid) metaParts.push(`pid ${job.pid}`);
-        metaParts.push(statusLabel(job.status));
-        if (job.promoted) metaParts.push(t('bgPromoted'));
-        if (job.adopted) metaParts.push(t('bgAdopted'));
-        metaParts.push(elapsed(job.startedAt, job.endedAt));
-        const meta = metaParts.join(' · ');
-        const failed = job.status === 'failed';
+        const neutralParts = [];
+        if (shortId) neutralParts.push(`#${shortId}`);
+        if (job.pid) neutralParts.push(`pid ${job.pid}`);
+        if (job.promoted) neutralParts.push(t('bgPromoted'));
+        if (job.adopted) neutralParts.push(t('bgAdopted'));
+        const neutral = neutralParts.join(' · ');
+        const status = statusLabel(job.status);
+        const duration = elapsed(job.startedAt, job.endedAt);
+        const tone = statusTone(job);
+        const meta = [neutral, status, duration].filter(Boolean).join(' · ');
         return h('div', { key: job.id },
           h('div', { style: { ...jobStyles.job, ...(options.border === true ? jobStyles.jobBorder : null) } },
-            h('span', { style: jobStyles.dot(job.status), title: statusLabel(job.status) }),
+            h('span', { style: jobStyles.dot(tone), title: status }),
             h('div', { style: jobStyles.jobMain },
               h('span', { style: jobStyles.label, title: job.command ?? job.label }, job.label),
-              h('span', { style: { ...jobStyles.meta, ...(failed ? { color: 'var(--dsw-alias-state-error-primary)' } : null) }, title: meta }, meta)),
+              h('span', { style: jobStyles.meta, title: meta },
+                neutral ? h('span', { style: jobStyles.metaParts }, neutral) : null,
+                h('span', { style: { ...jobStyles.metaStatus, color: tone } }, status),
+                h('span', { style: jobStyles.metaTime }, duration))),
             h('div', { style: jobStyles.jobActions },
-              h('button', { type: 'button', style: jobStyles.minibtn, onClick: () => toggleLog(job.id) }, isOpen ? t('bgCloseLog') : t('bgOpenLog')),
+              h('button', { type: 'button', style: jobStyles.btnLog, onClick: () => toggleLog(job.id) }, isOpen ? t('bgCloseLog') : t('bgOpenLog')),
               live
-                ? h('button', { type: 'button', style: jobStyles.minibtn, disabled: busy[job.id] === true, onClick: () => kill(job.id) }, busy[job.id] ? t('bgKilling') : t('bgKill'))
+                ? h('button', { type: 'button', style: jobStyles.btnDanger, disabled: busy[job.id] === true, onClick: () => kill(job.id) }, busy[job.id] ? t('bgKilling') : t('bgKill'))
                 : h('button', { type: 'button', style: jobStyles.minibtnQuiet, disabled: busy[job.id] === true, title: t('bgCleanupHint'), onClick: () => removeJob(job.id) }, t('bgCleanup')))),
           isOpen
             ? h('div', { style: jobStyles.logWrap },
@@ -2679,12 +2695,11 @@ window.__ModuleLoader__.load({
                 },
               }))
             : null,
-          jobToggle(hideQuick, toggleHideQuick, t('bgHideQuick'), t('bgQuickOnly')),
-          hiddenQuick > 0
-            ? h('span', { style: jobStyles.quickNote },
-              h('span', null, `${hiddenQuick} ${t('bgQuickHidden')}`),
-              h('button', { type: 'button', style: jobStyles.linkBtn, onClick: () => toggleHideQuick() }, t('bgQuickShow')))
-            : null),
+          jobToggle(
+            hideQuick,
+            toggleHideQuick,
+            `${t('bgHideQuick')}${hiddenQuick > 0 ? t('bgQuickCount').replace('{n}', String(hiddenQuick)) : ''}`,
+            t('bgQuickOnly'))),
         error !== null ? h('div', { style: jobStyles.err, role: 'alert' }, error) : null,
         h('div', { style: jobStyles.scroller }, body));
     }
