@@ -262,6 +262,19 @@ test('a promoted job cannot outlive a host restart', () => {
   sessions.dispose();
 });
 
+test('bg_start asks for the job label in the user conversation language', async () => {
+  const { buildBackgroundTools } = await import('../background-tools.js');
+  const tools = buildBackgroundTools({
+    sessions: new BackgroundSessions({ debug: () => {} }),
+    resolve: async () => ({ argv: ['bash', '-c', 'true'], cwd: tempHome, shellLabel: 'test bash' }),
+    defineTool: (definition) => definition,
+    ToolArgsError: class extends Error {},
+  });
+  const start = tools.find((tool) => tool.name === 'bg_start');
+  assert.match(start.parameters.label.description, /language the user is writing in/i);
+  assert.match(start.description, /same language as the user is writing in/i);
+});
+
 test('bg_list output is lossless JSON for a promoted job', async () => {
   // The tool layer validates a result as JSON, and `undefined` is not a JSON
   // value: a promoted job (no pid of its own) used to fail the whole call with

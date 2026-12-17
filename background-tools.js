@@ -38,6 +38,7 @@ export function buildBackgroundTools(deps) {
       'Start a LONG-RUNNING command as a detached background process and return its job id immediately. '
       + 'The process keeps running after this tool call ends (and after the harness restarts) — use it for dev servers, watchers, and daemons '
       + '(java/node/go/python/web apps, `npm run dev`, `go run`, `uvicorn`, `docker compose up`, tail -f). '
+      + 'Pass a short `label` in the same language as the user is writing in, so the jobs list is readable to them. '
       + 'Do NOT use it for one-shot commands that finish on their own (git, npm install, builds, tests, echo, curl, file edits): run those with `bash`, '
       + 'which returns their output directly. A command that ends within seconds pollutes the background list and gives you nothing that a foreground run would not; '
       + 'a job that stops without having written a single log byte is discarded and will not be listed. '
@@ -46,7 +47,7 @@ export function buildBackgroundTools(deps) {
       + 'Read its output with bg_output, stop it with bg_kill.',
     parameters: {
       command: { type: 'string', required: true, description: 'The command to run in the background, in the selected shell dialect.' },
-      label: { type: 'string', description: 'Optional short label shown in the job list; defaults to the command.' },
+      label: { type: 'string', description: 'Short label shown in the job list. Write it in the language the user is writing in (a Chinese conversation gets a Chinese label, e.g. 「预览服务器 8097」), not always English; keep it under about 20 characters. Defaults to the raw command.' },
       workdir: { type: 'string', description: 'Working directory. Defaults to the session workspace; a relative path resolves against it.' },
     },
     output: {
