@@ -226,8 +226,9 @@ window.__ModuleLoader__.load({
       bgRefresh: 'Refresh',
       bgRunning: 'running',
       bgExited: 'exited',
-      bgKilled: 'killed',
+      bgKilled: 'stopped',
       bgFailed: 'failed',
+      bgExitCode: 'exit {n}',
       bgOrphan: 'detached',
       bgPromoted: 'took over on timeout',
       bgJobId: 'job id',
@@ -392,6 +393,7 @@ window.__ModuleLoader__.load({
       bgExited: '已结束',
       bgKilled: '已停止',
       bgFailed: '失败',
+      bgExitCode: '退出码 {n}',
       bgOrphan: '已脱管',
       bgPromoted: '超时接管',
       bgJobId: '任务 id',
@@ -2488,13 +2490,16 @@ window.__ModuleLoader__.load({
         setOpenLog((prev) => (prev === jobId ? null : jobId));
       };
 
-      const statusLabel = (status) => {
-        switch (status) {
+      const statusLabel = (job) => {
+        switch (job.status) {
           case 'running': return t('bgRunning');
           case 'stopping': return t('bgStopping');
           case 'killed': return t('bgKilled');
           case 'failed': return t('bgFailed');
-          default: return t('bgExited');
+          default:
+            return job.exitCode !== null && job.exitCode !== undefined && job.exitCode !== 0
+              ? `${t('bgFailed')} · ${t('bgExitCode').replace('{n}', String(job.exitCode))}`
+              : t('bgExited');
         }
       };
 
@@ -2518,7 +2523,7 @@ window.__ModuleLoader__.load({
         if (job.pid) neutralParts.push(`pid ${job.pid}`);
         if (job.promoted) neutralParts.push(t('bgPromoted'));
         const neutral = neutralParts.join(' · ');
-        const status = statusLabel(job.status);
+        const status = statusLabel(job);
         const duration = elapsed(job.startedAt, job.endedAt);
         const tone = statusTone(job);
         const meta = [neutral, status, duration].filter(Boolean).join(' · ');
