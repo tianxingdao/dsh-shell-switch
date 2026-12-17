@@ -1942,7 +1942,7 @@ window.__ModuleLoader__.load({
       metaParts: { color: 'var(--dsw-alias-label-tertiary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
       metaStatus: { fontWeight: 600, whiteSpace: 'nowrap' },
       metaTime: { fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
-      jobActions: { display: 'flex', alignItems: 'center', gap: '6px', flex: '0 0 auto', marginLeft: 'auto' },
+      jobActions: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '6px', rowGap: '4px', flex: '0 1 auto', marginLeft: 'auto', flexWrap: 'wrap' },
       minibtn: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: '1px solid rgba(127, 127, 127, 0.24)', background: 'rgba(127, 127, 127, 0.06)', color: 'var(--dsw-alias-label-primary)', whiteSpace: 'nowrap' },
       btnLog: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: '1px solid rgba(65, 118, 230, 0.30)', background: 'rgba(65, 118, 230, 0.08)', color: 'var(--dsw-alias-state-business-primary)', whiteSpace: 'nowrap' },
       btnDanger: { padding: '4px 10px', fontSize: '12px', lineHeight: '16px', cursor: 'pointer', borderRadius: '7px', border: '1px solid rgba(236, 19, 19, 0.30)', background: 'rgba(236, 19, 19, 0.07)', color: 'var(--dsw-alias-state-error-primary)', whiteSpace: 'nowrap' },
@@ -1993,6 +1993,7 @@ window.__ModuleLoader__.load({
       '.dsh-sw-log:hover{background:rgba(65,118,230,0.16)}',
       '.dsh-sw-danger:hover{background:rgba(236,19,19,0.15)}',
       '.dsh-sw-clean:hover{background:rgba(127,127,127,0.10);color:var(--dsw-alias-label-primary)}',
+      '.dsh-sw-copy:hover{background:rgba(127,127,127,0.10);color:var(--dsw-alias-label-primary)}',
     ].join('');
 
     /** One compact switch + label for the jobs-panel options row. */
@@ -2340,6 +2341,9 @@ window.__ModuleLoader__.load({
       // default, and the choice sticks across sessions. The state mirrors the
       // checkbox label ("hide …"): checked means hiding is on, so the checkbox
       // never reads unchecked while rows are actually being hidden.
+      const [copiedJob, setCopiedJob] = React.useState(null);
+      const copyTimer = React.useRef(null);
+      React.useEffect(() => () => { if (copyTimer.current !== null) clearTimeout(copyTimer.current); }, []);
       const [hideQuick, setHideQuick] = React.useState(() => {
         try { return window.localStorage.getItem('dsh-shell-switch:hideQuick') !== '0'; } catch { return true; }
       });
@@ -2494,6 +2498,32 @@ window.__ModuleLoader__.load({
         setOpenLog((prev) => (prev === jobId ? null : jobId));
       };
 
+      /** Copy one job's command to the clipboard, briefly confirming on the button. */
+      const copyCommand = async (job) => {
+        const value = job.command || job.label || '';
+        let ok = false;
+        try {
+          await navigator.clipboard.writeText(value);
+          ok = true;
+        } catch {
+          try {
+            const area = document.createElement('textarea');
+            area.value = value;
+            area.setAttribute('readonly', '');
+            area.style.position = 'fixed';
+            area.style.opacity = '0';
+            document.body.appendChild(area);
+            area.select();
+            ok = document.execCommand('copy');
+            area.remove();
+          } catch { ok = false; }
+        }
+        if (!ok) return;
+        setCopiedJob(job.id);
+        if (copyTimer.current !== null) clearTimeout(copyTimer.current);
+        copyTimer.current = setTimeout(() => setCopiedJob(null), 1500);
+      };
+
       /** How a non-live job ended: manual stop, tool-call stop, normal exit or failure. */
       const endKind = (job) => {
         if (job.status === 'killed') return job.killSource === 'manual' ? 'manual' : 'call';
@@ -2552,6 +2582,7 @@ window.__ModuleLoader__.load({
                 h('span', { style: { ...jobStyles.metaStatus, color: tone } }, status),
                 h('span', { style: jobStyles.metaTime }, duration))),
             h('div', { style: jobStyles.jobActions },
+              h('button', { type: 'button', className: 'dsh-sw-copy', style: jobStyles.minibtnQuiet, title: job.command || job.label, onClick: () => copyCommand(job) }, copiedJob === job.id ? t('bgCopied') : t('bgCopy')),
               h('button', { type: 'button', className: 'dsh-sw-log', style: jobStyles.btnLog, onClick: () => toggleLog(job.id) }, isOpen ? t('bgCloseLog') : t('bgOpenLog')),
               live
                 ? h('button', { type: 'button', className: 'dsh-sw-danger', style: jobStyles.btnDanger, disabled: busy[job.id] === true, onClick: () => kill(job.id) }, busy[job.id] ? t('bgKilling') : t('bgKill'))

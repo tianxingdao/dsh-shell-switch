@@ -63,7 +63,8 @@ All notable changes to this project are documented here. The format follows
   meta line — id/pid muted, green reserved for a running job and red for a
   failed or non-zero exit, every other state neutral, and the elapsed time
   in the same neutral tone. 日志 / 停止 / 清理 are bordered pills with
-  their own colours, and the toolbar (清理已停止 / 刷新) plus the group heading
+  their own colours; every row also has a neutral 复制 button that copies its
+  command and briefly reads 已复制. The toolbar (清理已停止 / 刷新) plus the group heading
   action (前往会话) use matching bordered buttons, with the jump kept neutral
   (no accent colour). 重启后接续 is no longer
   shown next to pid. The hidden quick-command count sits on the filter label
