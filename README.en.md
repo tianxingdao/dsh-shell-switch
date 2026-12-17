@@ -22,7 +22,7 @@ After:  "ls" runs in Niubash bash 5.3 directly, with the same output, exit codes
 
 **Embedded bash (bundled)**: the plugin can ship its own Niubash bash — ready to use on Windows. It supports **online update check, one-click upgrade, and rollback** (see "Embedded Niubash" below).
 
-![Embedded bash card (check update / up to date / installed versions)](docs/screenshots/embedded-update.png)
+![Embedded bash card (current version / update to a new version / roll back to the old one)](docs/screenshots/embedded-update.png)
 
 **Background jobs sidebar (requires `dsh-better-sidebar`)**: per-conversation / all-conversations views, running / stopped groups; expand a job for a **terminal-style streaming log** (line numbers, ANSI colors, follow, search, copy, download, fullscreen) with one-click stop.
 
@@ -195,21 +195,48 @@ With [`dsh-better-sidebar`](https://github.com/omdsh-dev/DSH-better-sidebar) ins
 
 > Note: `bg_*` tools and the sidebar tab come from the Host half, so **restarting DSH (reloading this bundle) is required after changing the plugin**; `client.js` is read from disk on demand at `/plugins/<id>/client.js`, so a page refresh picks up client changes.
 
+### Shell switch in the composer
+
+The composer tool row (`conversation.input.left`, left of the permission
+control) carries a compact shell switch — `>_ Niubash ▾` — showing the shell
+commands actually run in. Its menu starts with a "Shell switch" caption; without
+that line a bare shell name says nothing about what the control does. Below it
+every selectable shell is listed, and picking one applies to the next command
+with no restart and no trip through Settings.
+
+- A tick marks the **saved** choice; with nothing saved it sits on
+  **Follow global setting**, and the right column always shows the version so no
+  information is repeated;
+- **Follow global setting** clears the override here and falls back to the
+  plugin's own config and auto-detection — the same thing the settings page
+  calls Reset, worded for this context;
+- The last row, "Hide from this box", removes the switch from the conversation
+  input. It can then only come back from Settings → Shell, where
+  "Show the shell switch in the composer" is on by default — otherwise hiding it
+  would be a one-way door;
+- It is the same selection the settings page edits: change it in one place and
+  the other reflects it;
+- The menu uses the same white card styling as the permission and model menus
+  rather than a tinted overlay.
 ### Settings → Shell selector
+
+It is one page with no tabs, laid out the way the host's own settings pages are: a muted group heading over a rounded card, each row carrying a name (optionally with one line of description) on the left and its control on the right, divided by hairlines. The groups are **Shell** (pick a shell, Save, Advanced, Add manually, Rescan), **Behaviour** (two switches), **Status details**, **Built-in Niubash**, and **Notes and limits**. Installing or switching the bundled bash is part of choosing a shell, and the explanations are short enough to read once.
+
+The **Advanced** button to the right of Save opens the settings of whichever shell the dropdown shows (display name, hidden, extra arguments, environment, PATH prefix) and names that shell in its title; changing the dropdown changes whose settings you edit, and every shell keeps its own. It therefore cannot be a tab of its own — detached from the dropdown you cannot tell which entry it edits.
 
 - The dropdown groups entries as **Built-in bash**, **Manually added**, **Bash-compatible** (Git Bash, Niubash, MSYS2, Cygwin, WSL bash), **PowerShell series** (`pwsh.exe`, the Microsoft Store alias, Windows PowerShell 5.1), and **Detected but not selectable** (`cmd.exe`, Niubash's `winuxsh.exe`, WSL distributions without bash);
 - Every entry shows its version and full path;
-- **Manual path**: enter an executable path when auto-detection misses a shell. The plugin verifies that it exists and is a bash-family shell or PowerShell, then adds it to the dropdown without selecting it; choose it and Save as usual. Manual entries can be removed later;
-- The card shows the effective shell, the saved choice, the fallback config, and the sandbox mode;
+- **Manual path**: when auto-detection misses a shell, click **Add manually** in the General tab to reveal the input. The plugin verifies that the path exists and is a bash-family shell or PowerShell, then adds it to the dropdown without selecting it; choose it and Save as usual. Manual entries can be removed later;
+- **Status details** appears only on a **fallback** — the saved shell is gone and another one runs; it then shows the saved choice, the shell in effect and its path. In every other case the group is absent, because the dropdown already says what runs. Sandbox, fallback config, note and version are not listed at all: the sandbox is a session policy, the fallback is internal behaviour, and the note and version are already in the shell name and the dropdown entries;
 - **Save** writes `%DSH_HOME%\shell-switch.json`; the next command uses it;
 - **Reset** clears the choice and falls back to the plugin's `shell` / `shellPath` / auto-detection;
 - **Rescan** re-reads the registry and refreshes versions (useful after installing a new shell; this one waits for the scan, every other call is served from cache).
 
-When `dsh-better-sidebar` is installed, this page also shows **New sidebar terminals follow this shell selection**, enabled by default. The terminal dropdown lists the same detected shells (including separate WSL distributions); following affects only newly opened terminals, and an explicit terminal-dropdown selection takes precedence. If better-sidebar is absent the checkbox is hidden and the rest of the plugin is unaffected; installing it later activates the integration automatically.
+When `dsh-better-sidebar` is installed, the **General** tab also shows **New sidebar terminals follow this shell selection**, enabled by default (label only, no hint text). The terminal dropdown lists the same detected shells (including separate WSL distributions); following affects only newly opened terminals, and an explicit terminal-dropdown selection takes precedence. If better-sidebar is absent the checkbox is hidden and the rest of the plugin is unaffected; installing it later activates the integration automatically.
 
 ### Advanced settings per shell
 
-**Advanced settings for this shell**, below the selector, applies to **whichever entry the dropdown currently shows**. It is stored per `path#distro`, so entries do not affect each other, and it covers foreground calls, background jobs and promoted jobs alike.
+**Advanced settings for this shell** opens from the **Advanced** button beside Save in the **General** tab and applies to **whichever entry the dropdown currently shows** (the summary names that shell, so it cannot be edited against the wrong one). It is stored per `path#distro`, so entries do not affect each other, and it covers foreground calls, background jobs and promoted jobs alike. It has no tab of its own on purpose: every shell carries its own arguments, environment and PATH prefix, and detached from the selector it would be unclear which entry the form belongs to.
 
 | Field | Effect | Example |
 |---|---|---|
@@ -233,11 +260,11 @@ The plugin can **carry its own bash** so a machine with no bash at all works out
 - **Command channel**: the bundled Niubash uses the official `--ec <base64>` encoded-command handoff, so commands pass through verbatim and quoting never breaks; exit codes and UTF-8 output match a normal bash.
 - **Unpacking never depends on PATH**: the system bsdtar is used by absolute path (`%SystemRoot%\System32\tar.exe`); when it is absent the PATH `tar` is called with bare names and a working directory, so no argument carries a drive letter. A GNU tar first on PATH (Git Bash, MSYS2, Cygwin) reads the `C:` as `host:path` and shells out to rsh — `tar (child): Cannot connect to C: resolve failed` — and that no longer breaks install or upgrade.
 - **Self-check after unpacking**: the package is checked for completeness (`niu.exe` plus `winuxcmd\bin\bash.exe`/`sh.exe`) and then run once in the host process (`niu -c ':'`), which finishes the first-run setup of `winuxcmd` and the state file. Only then does the `current` pointer move, so a broken package fails at install time instead of surfacing as `os error 5` on the first command.
-- **Install / remove**: the "Embedded Niubash" card in Settings shows "Download bundled bash" when missing and "Remove bundled bash" when present. `embedded.autoInstall` also downloads it in the background on first start.
+- **Install / remove**: the "Embedded Niubash" block in the **Built-in Niubash** tab of Settings shows "Download bundled bash" when missing and "Remove bundled bash" when present. `embedded.autoInstall` also downloads it in the background on first start.
 - **Online check / one-click upgrade / rollback** (the card above):
-  - **Check update** queries the GitHub Releases API for the latest tag and compares it to the installed version with **semantic version comparison** (`1.10.0 > 1.9.0`, not string compare), showing "Up to date" or "New version v X.Y.Z".
+  - **Check update** queries the GitHub Releases API for the latest tag and compares it to the installed version with **semantic version comparison** (`1.10.0 > 1.9.0`, not string compare), showing "Up to date"; when a newer version exists the Update button states it ("Update → v X.Y.Z") and the body does not repeat the number.
   - **Upgrade** appears when a newer version exists: it downloads the new version into its own directory → **runs the post-unpack self-check** (completeness plus one warm-up run) → only then flips the `current` pointer to the new version (atomic; on failure the old version stays usable).
-  - **Rollback** keeps the **most recent** previous version; the card lists **installed versions** and offers **Rollback**. Rollback is an explicit pointer rewrite and is **not** blocked by the downgrade guard.
+  - **Rollback** keeps only the **most recent** previous version and names it on the button ("Roll back → v X.Y.Z"). Rollback is an explicit pointer rewrite and is **not** blocked by the downgrade guard.
   - **No downgrade**: `updateEmbedded` has a **downgrade guard** — it refuses to install a version lower than the current one (unless `allowDowngrade`). So even if a future plugin build pins a lower `EMBEDDED_VERSION`, it will **never downgrade** a user who already upgraded. Resolution order: `current` pointer → newest installed → pinned fallback.
   - **Startup check (notify only, no download)**: with `embedded.checkOnStartup` the plugin checks once, non-blocking, at startup and only badges the card — it **never auto-downloads or switches**.
   - **Network resilience**: the update check is read-only and soft-fails (returns `unknown`, never throws/blocks); downloads use **streaming writes with resume-on-reset retries** (up to 5 attempts, resuming from already-received bytes via HTTP Range), so they complete even on flaky links that reset (`ECONNRESET`).
@@ -318,6 +345,11 @@ Key decisions:
 
 The `shell-switch` row in the profile patch:
 
+`timeoutMs`, `maxTimeoutMs`, `maxOutputBytes`, `maxSpillBytes`, and `graceMs` are
+this plugin's own shell execution budget. They are separate from the official
+terminal executor's "Command timeout" and "Per-stream output cap" on the
+Plugins → Terminal page and do not affect each other.
+
 ```yaml
 - id: shell-switch
   name: dsh-shell-switch
@@ -391,6 +423,7 @@ Host-internal endpoints, reachable only from the same origin (used by the Settin
 | `POST` | `/api/dsh-shell-switch/custom/remove` | `{ "path": "…" }` remove a manual picker entry |
 | `POST` | `/api/dsh-shell-switch/shell/config` | `{ "path": "…", "distro": "…", "config": { "label", "hidden", "args", "env", "pathPrepend" } }` store one shell's advanced settings; an empty `config` clears them |
 | `POST` | `/api/dsh-shell-switch/terminal/follow` | `{ "follow": true }` enable/disable terminal following; persists across restarts |
+| `POST` | `/api/dsh-shell-switch/ui` | `{ "composerPicker": false }` hide/show the composer shell switch (shown by default) |
 | `GET` | `/api/dsh-shell-switch/jobs?session=<id>` | Background jobs grouped: this conversation + others |
 | `GET` | `/api/dsh-shell-switch/jobs?all=1` | All background jobs (flat list) |
 | `GET` | `/api/dsh-shell-switch/jobs/<id>/log?offset=N&limit=M` | Incremental log read from byte offset |

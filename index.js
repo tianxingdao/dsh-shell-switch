@@ -36,6 +36,7 @@ import {
   shellArgv,
   shellConfigKey,
   shellEnv,
+  shellSwitchEnvFacts,
 } from './argv.js';
 import { BackgroundSessions, DEFAULT_MAX_JOBS, DEFAULT_MAX_LOG_BYTES, DEFAULT_AUTO_CLEANUP_KEEP } from './background.js';
 import { buildBackgroundTools } from './background-tools.js';
@@ -307,6 +308,7 @@ function readStore() {
   let customPaths = [];
   let shellConfigs = {};
   let followTerminal = true;
+  let composerPicker = true;
   let autoCleanup;
   let autoCleanupKeep;
   if (stamp !== 0) {
@@ -333,13 +335,16 @@ function readStore() {
       // Absent means enabled for existing installs; only an explicit false
       // disables terminal following.
       if (parsed?.followTerminal === false) followTerminal = false;
+      // Absent means shown, so the switch appears for existing installs too;
+      // only an explicit false hides it.
+      if (parsed?.composerPicker === false) composerPicker = false;
       if (typeof parsed?.autoCleanup === 'boolean') autoCleanup = parsed.autoCleanup;
       if (Number.isFinite(parsed?.autoCleanupKeep)) autoCleanupKeep = Math.max(0, Math.floor(parsed.autoCleanupKeep));
     } catch {
       // A corrupt file behaves like an empty one.
     }
   }
-  storeCache = { at: stamp, value: { shell, customPaths, shellConfigs, followTerminal, autoCleanup, autoCleanupKeep } };
+  storeCache = { at: stamp, value: { shell, customPaths, shellConfigs, followTerminal, composerPicker, autoCleanup, autoCleanupKeep } };
   return storeCache.value;
 }
 
@@ -368,6 +373,7 @@ function writeStore(patch) {
   );
   if (Object.keys(configs).length > 0) payload.shellConfigs = configs;
   payload.followTerminal = next.followTerminal !== false;
+  payload.composerPicker = next.composerPicker !== false;
   if (typeof next.autoCleanup === 'boolean') payload.autoCleanup = next.autoCleanup;
   if (Number.isFinite(next.autoCleanupKeep)) payload.autoCleanupKeep = Math.max(0, Math.floor(next.autoCleanupKeep));
   const file = selectionFile();
@@ -968,6 +974,8 @@ function pathShells() {
 }
 
 let discovery = { at: 0, shells: [] };
+/** Last non-empty discovery, kept after the cache is dropped for a re-scan. */
+let lastDiscoveredShells = [];
 
 /** Live embedded-Niubash options, set by `apply` from the row config. */
 let embeddedOptions = { enabled: isWin, autoInstall: true, baseUrl: '', releasesApi: '' };
@@ -1167,6 +1175,7 @@ async function discoverShells(refresh = false) {
     shell.advanced = advanced;
   }
   discovery = { at: Date.now(), shells };
+  lastDiscoveredShells = shells;
   return shells;
 }
 
@@ -2161,6 +2170,7 @@ async function statePayload(ctx, config, refresh, settle = false) {
       follow: readStore().followTerminal !== false,
       selectedPath: decision.shell === undefined ? null : terminalPathForShell(decision.shell),
     },
+    ui: { composerPicker: readStore().composerPicker !== false },
     sandbox: policy ?? null,
     settingsFile: selectionFile(),
     defaults: { shell: String(valueOf(config.shell, DEFAULT_SHELL) ?? DEFAULT_SHELL) },
@@ -2434,6 +2444,22 @@ function registerRoutes(ctx, config) {
             return json(res, 400, { ok: false, error: 'follow must be a boolean' });
           }
           writeStore({ followTerminal: body.follow });
+          return json(res, 200, await statePayload(ctx, config, false));
+        }
+        if (req.method === 'POST' && tail === '/ui') {
+          if (!String(req.headers['content-type'] ?? '').toLowerCase().includes('application/json')) {
+            return json(res, 415, { ok: false, error: 'content-type must be application/json' });
+          }
+          let body;
+          try {
+            body = await readJson(req);
+          } catch {
+            return json(res, 400, { ok: false, error: 'invalid JSON body' });
+          }
+          if (typeof body?.composerPicker !== 'boolean') {
+            return json(res, 400, { ok: false, error: 'composerPicker must be a boolean' });
+          }
+          writeStore({ composerPicker: body.composerPicker });
           return json(res, 200, await statePayload(ctx, config, false));
         }
         if (backgroundSessions === null) {
@@ -2764,6 +2790,45 @@ function detachAgent(agent) {
 }
 
 /**
+ * DSH 0.3's `ctx.shellEnv` registry: expose the shell chosen in the selector
+ * to every model shell call as trusted DSH_* facts. The service is optional:
+ * ctx.inject runs the callback only when the host provides it (0.2.x hosts do
+ * not), so the plugin keeps loading without it.
+ * @param {import('@deepseek-ai/cordis').Context} ctx - the plugin context.
+ * @param {Record<string, unknown>} config - the validated row config.
+ */
+function registerShellEnvFacts(ctx, config) {
+  ctx.inject(['shellEnv'], (serviceCtx) => {
+    serviceCtx.effect(() => {
+      const service = serviceCtx.shellEnv ?? serviceCtx.get?.('shellEnv');
+      if (service === undefined || typeof service.register !== 'function') return () => {};
+      return service.register({
+        name: 'dsh-shell-switch',
+        variables: {
+          DSH_SHELL_SWITCH_SHELL: { description: 'Display name of the shell chosen in dsh-shell-switch.' },
+          DSH_SHELL_SWITCH_SHELL_PATH: { description: 'Executable path of the shell chosen in dsh-shell-switch.' },
+        },
+        resolve: () => {
+          try {
+            const known = discovery.shells.length > 0 ? discovery.shells : lastDiscoveredShells;
+            const chosen = resolveShell(config, known).shell;
+            if (chosen !== undefined) return shellSwitchEnvFacts(chosen);
+            // A call racing the first discovery still sees the stored choice.
+            const saved = readSelection();
+            if (saved !== null) return shellSwitchEnvFacts({ path: saved.path });
+            const configured = String(valueOf(config?.shellPath, '') ?? '');
+            if (configured.length > 0) return shellSwitchEnvFacts({ path: configured });
+            return {};
+          } catch {
+            return {};
+          }
+        },
+      });
+    }, 'dsh-shell-switch: shellEnv contributor');
+  });
+}
+
+/**
  * Mount the settings API and give every Agent (existing and future) its own
  * configurable bash tool.
  * @param {import('@deepseek-ai/cordis').Context} ctx - the plugin context.
@@ -2857,6 +2922,7 @@ export function apply(ctx, config) {
     };
   }, 'dsh-shell-switch: per-agent bash tool');
   ctx.effect(() => registerRoutes(ctx, config), 'dsh-shell-switch: settings API');
+  registerShellEnvFacts(ctx, config);
   // Optional better-sidebar / official-terminal integration. The controller is
   // decorated in memory only: no other plugin's files or Config are changed.
   ctx.inject(['terminalController'], (serviceCtx) => {

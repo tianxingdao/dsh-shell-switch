@@ -182,6 +182,22 @@ export function shellEnv(shell, config, base = {}) {
 }
 
 /**
+ * The DSH_* environment facts dsh-shell-switch contributes for the chosen shell.
+ *
+ * They go through DSH 0.3's `ctx.shellEnv` registry, so each managed shell call
+ * can tell which shell the selector chose without parsing its prompt. Returns
+ * an empty map when no shell has been resolved yet.
+ * @param {Record<string, unknown> | undefined} shell - the resolved shell entry.
+ * @returns {{ DSH_SHELL_SWITCH_SHELL?: string, DSH_SHELL_SWITCH_SHELL_PATH?: string }} declared values.
+ */
+export function shellSwitchEnvFacts(shell) {
+  const shellPath = typeof shell?.path === 'string' ? shell.path : '';
+  if (shellPath.length === 0) return {};
+  const label = typeof shell?.label === 'string' && shell.label.length > 0 ? shell.label : path.basename(shellPath);
+  return { DSH_SHELL_SWITCH_SHELL: label, DSH_SHELL_SWITCH_SHELL_PATH: shellPath };
+}
+
+/**
  * Build the argv that runs one command through WSL.
  *
  * Two translations are required, because the child process is inside the

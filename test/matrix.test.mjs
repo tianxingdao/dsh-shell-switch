@@ -34,6 +34,7 @@ import {
   shellArgv,
   shellConfigKey,
   shellEnv,
+  shellSwitchEnvFacts,
   toWslPath,
   wslCommand,
 } from '../argv.js';
@@ -277,6 +278,16 @@ test('environment and PATH prefixes reach the shell, on both paths', () => {
   // WSL sets them inside the distro, so bash itself sees them.
   const wslArgv = wslCommand('/wsl.exe', 'echo hi', 'C:\\w', 'Ubuntu-24.04', [], { A: '1' });
   assert.ok(wslArgv.join(' ').includes('-e env A=1 bash'), 'wsl goes through env(1)');
+});
+
+test('the shellEnv facts name the chosen shell and its executable path', () => {
+  assert.deepEqual(shellSwitchEnvFacts(GIT_BASH), {
+    DSH_SHELL_SWITCH_SHELL: 'git bash',
+    DSH_SHELL_SWITCH_SHELL_PATH: GIT_BASH.path,
+  });
+  // A hand-made selection can carry only a path; the basename still names it.
+  assert.equal(shellSwitchEnvFacts({ path: 'C:\\tools\\my-bash.exe' }).DSH_SHELL_SWITCH_SHELL, 'my-bash.exe');
+  assert.deepEqual(shellSwitchEnvFacts(undefined), {}, 'nothing is declared until a shell resolves');
 });
 
 test('a stored config is normalized, capped and never trusted blindly', () => {

@@ -76,26 +76,71 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // The settings page and the composer switch are two views of one setting.
+    // Without a broadcast the composer switch cannot come back after being
+    // hidden: while hidden it renders nothing, so nothing there would ever ask
+    // the host again, and the checkbox in Settings would look broken.
+    const stateSubscribers = new Set();
+
+    function publishState(state) {
+      writeStateCache(state);
+      for (const notify of [...stateSubscribers]) {
+        try {
+          notify(state);
+        } catch {
+          // One dead subscriber must not stop the rest from updating.
+        }
+      }
+    }
+
+    /** Follow the shared state: re-render whenever any view publishes a reply. */
+    function useStateSubscription(setState) {
+      React.useEffect(() => {
+        stateSubscribers.add(setState);
+        // A write may have landed while this view was unmounted.
+        const cached = readStateCache();
+        if (cached !== null) setState(cached);
+        const onStorage = (event) => {
+          if (event.key !== STATE_CACHE_KEY) return;
+          const next = readStateCache();
+          if (next !== null) setState(next);
+        };
+        // Another tab or window can flip the same preference.
+        window.addEventListener('storage', onStorage);
+        return () => {
+          stateSubscribers.delete(setState);
+          window.removeEventListener('storage', onStorage);
+        };
+      }, [setState]);
+    }
+
     /** English copy for the Shell selector page. */
     const en = {
+      shellPageTitle: 'Shell selector (dsh-shell-switch)',
+      shellPageHint: 'dsh-shell-switch supplies the bash tool on this host: choose the local shell it runs below.',
+      limitsNote: 'and the Command timeout / Per-stream output cap on the Plugins → Terminal page belong to the official terminal executor only — this plugin has its own timeoutMs / maxOutputBytes.',
+      notesTitle: 'Notes and limits',
+      caveatJoin: ' ',
+      detailsTitle: 'Status details',
+      groupShell: 'Shell',
+      groupBehavior: 'Behaviour',
+      embActions: 'Install and update',
       nav: 'Shell',
       title: 'Shell selector',
-      description: 'Choose which local shell the bash tool runs commands in. The change applies to the next command — no restart needed.',
-      shell: 'Shell executable',
+      shell: 'Shell choice',
       compatible: 'Bash-compatible',
       powershell: 'PowerShell series',
       other: 'Detected, not bash-compatible',
       detected: 'Detected shells',
       effective: 'In effect now',
       selected: 'Saved choice',
-      defaults: 'Falls back to',
-      none: 'No shell selected yet',
-      version: 'version',
       path: 'path',
-      sandbox: 'Sandbox',
-      sandboxHint: 'Commands still run under the session file policy; the sandbox is not changed by this page.',
+      sandboxHint: 'Commands still run under the session file policy and this page never changes the sandbox;',
       refresh: 'Rescan',
       advTitle: 'Advanced settings for this shell',
+      advToggle: 'Advanced',
+      advExpand: 'Configure',
+      advCollapse: 'Collapse',
       advHint: 'Applies to every command this shell runs — foreground and background alike. Other shells keep their own.',
       advLabel: 'Display name',
       advLabelPlaceholder: 'e.g. JDK 17 bash (empty: the detected name)',
@@ -110,19 +155,25 @@ window.__ModuleLoader__.load({
       advClear: 'Clear',
       advSaved: 'Advanced settings saved.',
       advIgnored: 'ignored (no KEY=VALUE): ',
+      composerTitle: 'Command shell',
+      composerHeader: 'Shell switch',
+      composerNone: 'Auto',
+      composerFollowGlobal: 'Follow global setting',
+      composerHide: 'Hide from this box',
+      composerHideHint: 'Bring it back from Settings → Shell.',
+      composerPickerToggle: 'Show the shell switch in the composer',
+      composerPickerSaved: 'Composer shell switch updated.',
       save: 'Save',
-      saving: 'Saving…',
       reset: 'Use default',
       saved: 'Saved. The next bash command uses this shell.',
       resetDone: 'Reset to the deployment default.',
       terminalFollow: 'New sidebar terminals follow this shell selection',
-      terminalFollowHint: 'The terminal dropdown also lists every shell detected here. Following applies to newly opened terminals; close and reopen an existing terminal to change its shell. An explicit choice in the terminal dropdown still wins.',
       terminalFollowSaved: 'Terminal following preference saved.',
       terminalFollowFailed: 'Could not save the terminal preference',
-      manualLabel: 'Or enter a shell path manually',
+      manualAdd: 'Add manually',
+      manualCancel: 'Cancel',
       manualPlaceholder: 'e.g. D:\\tools\\git\\bin\\bash.exe',
       manualUse: 'Add this path',
-      manualHint: 'Use this when auto-detection misses your shell. The path is validated (must exist and be a bash-family shell or PowerShell) and added to the dropdown above — pick it there and Save.',
       manualGroup: 'Manually added',
       manualTag: 'manual',
       manualRemove: 'Remove',
@@ -135,13 +186,13 @@ window.__ModuleLoader__.load({
       saveFailed: 'The change was not accepted',
       loadFailed: 'Could not read the shell list',
       settingsFile: 'Saved in',
-      pwshHiddenNote: 'While this plugin is active, on Windows the shipped pwsh tool is hidden from every Agent; disable or remove the plugin to bring it back.',
-      note: 'Note',
+      pwshHiddenNote: 'on Windows the shipped pwsh tool stays hidden from every Agent while this plugin is active (disable or remove it to bring it back),',
       embGroup: 'Built-in bash (bundled)',
-      embTitle: 'Built-in Niubash (bash)',
+      embTitle: 'Built-in Niubash',
       embStateInstalled: 'Installed',
+      embCurrentVersion: 'Current version',
       embStateMissing: 'Not installed',
-      embExplain: 'A self-contained bash shipped by this plugin — no separate Niubash/Git Bash install needed. On Windows it is the ready-to-go option; on Linux/macOS your system bash already works, so this is optional.',
+      embExplain: 'The bash bundled with this plugin — Windows needs no separate Bash install. Linux/macOS already ship bash, so this item is optional.',
       embInstall: 'Download built-in bash',
       embRemove: 'Remove built-in bash',
       embWorking: 'Working…',
@@ -157,7 +208,6 @@ window.__ModuleLoader__.load({
       embCheck: 'Check for updates',
       embChecking: 'Checking…',
       embUpToDate: 'Up to date',
-      embAvailable: 'Update available',
       embUpdate: 'Update',
       embUpdating: 'Updating…',
       embRollback: 'Roll back',
@@ -168,7 +218,6 @@ window.__ModuleLoader__.load({
       embUpdated: 'Built-in bash updated',
       embRolledBack: 'Rolled back',
       embVersion: 'Version',
-      embVersions: 'Installed versions',
       // Background jobs tab (better-sidebar).
       bgNav: 'Background jobs',
       bgDescription: 'Detached background processes started with bg_start — they keep running after the tool call and the harness restart.',
@@ -232,24 +281,32 @@ window.__ModuleLoader__.load({
 
     /** Simplified Chinese copy for the Shell selector page. */
     const zh = {
+      shellPageTitle: 'Shell 选择器（dsh-shell-switch）',
+      shellPageHint: '本机实际的 bash 工具由 dsh-shell-switch 提供：在下面选择它运行的本地 shell。',
+      limitsNote: '而插件 → 终端 页的「命令超时」「单流输出上限」只作用于官方终端执行器，本插件另有自己的 timeoutMs / maxOutputBytes。',
+      notesTitle: '提示与限制',
+      // Chinese clauses already end in punctuation; a space would show as a gap.
+      caveatJoin: '',
+      detailsTitle: '状态详情',
+      groupShell: '常规',
+      groupBehavior: '行为',
+      embActions: '安装与更新',
       nav: 'Shell',
       title: 'Shell 选择器',
-      description: '选择 bash 工具实际调用的本机 shell。保存后下一条命令即生效，不需要重启。',
-      shell: 'Shell 可执行文件',
+      shell: 'Shell 选择',
       compatible: '可用于 bash',
       powershell: 'PowerShell系列',
       other: '已检测到，但不是 bash 方言',
       detected: '检测到的 shell',
       effective: '当前生效',
       selected: '已保存的选择',
-      defaults: '回退配置',
-      none: '尚未选择 shell',
-      version: '版本',
       path: '路径',
-      sandbox: '沙箱',
-      sandboxHint: '命令仍受会话文件策略约束；本页不会改动沙箱设置。',
+      sandboxHint: '命令仍受会话文件策略约束、本页不改动沙箱，',
       refresh: '重新扫描',
       advTitle: '此 shell 的高级配置',
+      advToggle: '高级',
+      advExpand: '配置',
+      advCollapse: '收起',
       advHint: '作用于这个 shell 的所有命令（前台与后台），其它 shell 互不影响。',
       advLabel: '显示名',
       advLabelPlaceholder: '例如 JDK 17 bash（留空则用检测到的名字）',
@@ -264,19 +321,25 @@ window.__ModuleLoader__.load({
       advClear: '清除',
       advSaved: '高级配置已保存。',
       advIgnored: '已忽略（缺少 KEY=VALUE）：',
+      composerTitle: '命令终端',
+      composerHeader: 'Shell 选择',
+      composerNone: '自动',
+      composerFollowGlobal: '跟随全局',
+      composerHide: '不再显示',
+      composerHideHint: '可在 设置 → Shell 中重新开启。',
+      composerPickerToggle: '在对话框中显示 Shell 选择器',
+      composerPickerSaved: '对话框里的 Shell 选择器设置已保存。',
       save: '保存',
-      saving: '保存中…',
       reset: '恢复默认',
       saved: '已保存，下一条 bash 命令将使用该 shell。',
       resetDone: '已恢复为部署默认值。',
       terminalFollow: '新建侧边终端跟随这里的 Shell 选择',
-      terminalFollowHint: '终端下拉框也会列出这里检测到的 Shell。跟随只对新建的终端生效；已有终端需关闭后重开。你在终端下拉里单独选择的 Shell 仍优先。',
       terminalFollowSaved: '终端跟随设置已保存。',
       terminalFollowFailed: '终端跟随设置保存失败',
-      manualLabel: '或手动输入 shell 路径',
+      manualAdd: '手动添加',
+      manualCancel: '取消',
       manualPlaceholder: '例如 D:\\tools\\git\\bin\\bash.exe',
       manualUse: '添加此路径',
-      manualHint: '自动检测漏掉你的 shell 时用这个。路径会被校验（必须存在、是 bash 方言或 PowerShell），并添加到上方下拉框——在上方选中它再点保存。',
       manualGroup: '手动添加',
       manualTag: '手动',
       manualRemove: '移除',
@@ -289,13 +352,13 @@ window.__ModuleLoader__.load({
       saveFailed: '修改未被接受',
       loadFailed: '读取 shell 列表失败',
       settingsFile: '保存位置',
-      pwshHiddenNote: '本插件启用期间，如果是 Windows 环境，官方 pwsh 工具对所有 Agent 隐藏；停用或卸载本插件即可恢复。',
-      note: '说明',
+      pwshHiddenNote: '在 Windows 上本插件启用期间官方 pwsh 工具对所有 Agent 隐藏（停用或卸载即恢复），',
       embGroup: '内置 bash（插件自带）',
-      embTitle: '内置 Niubash（bash）',
+      embTitle: '内置 Niubash',
       embStateInstalled: '已安装',
+      embCurrentVersion: '当前版本',
       embStateMissing: '未安装',
-      embExplain: '本插件自带的 bash，无需另装 Niubash / Git Bash。Windows 上开箱即用；Linux/macOS 系统已有 bash，此项为可选项。',
+      embExplain: '本插件自带的 bash，Windows 上无需另装 Bash。Linux/macOS 系统已有 bash，此项为可选项。',
       embInstall: '下载内置 bash',
       embRemove: '移除内置 bash',
       embWorking: '处理中…',
@@ -311,7 +374,6 @@ window.__ModuleLoader__.load({
       embCheck: '检查更新',
       embChecking: '检查中…',
       embUpToDate: '已是最新',
-      embAvailable: '有新版本',
       embUpdate: '更新',
       embUpdating: '更新中…',
       embRollback: '回退',
@@ -322,7 +384,6 @@ window.__ModuleLoader__.load({
       embUpdated: '内置 bash 已更新',
       embRolledBack: '已回退',
       embVersion: '版本',
-      embVersions: '已安装版本',
       // 后台任务 tab（better-sidebar）。
       bgNav: '后台任务',
       bgDescription: '由 bg_start 启动的分离后台进程，工具调用结束后仍继续运行（重启 harness 也不受影响）。',
@@ -466,17 +527,106 @@ window.__ModuleLoader__.load({
       page: { display: 'grid', gap: '18px', maxWidth: '760px' },
       title: { margin: 0, fontSize: '18px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' },
       description: { margin: 0, fontSize: '13px', lineHeight: 1.6, color: 'var(--dsw-alias-label-secondary)' },
-      field: { display: 'grid', gap: '8px' },
-      label: { fontSize: '13px', fontWeight: 500, color: 'var(--dsw-alias-label-primary)' },
-      select: {
+
+      // --- Native settings shape: a muted group heading over a rounded card of
+      // label/description rows, each with its control on the right. The host's
+      // own settings pages are built exactly this way, so the Shell page reads
+      // as part of them instead of as a form pasted on top.
+      stack: { display: 'grid', gap: '8px' },
+      groupTitle: { margin: 0, fontSize: '13px', fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' },
+      cardBox: {
+        border: '1px solid var(--dsw-alias-border-l1)', borderRadius: '12px',
+        background: 'var(--dsw-alias-bg-layer-1)', overflow: 'hidden',
+      },
+      srow: { display: 'flex', alignItems: 'center', gap: '16px', padding: '13px 16px' },
+      srowBorder: { borderTop: '1px solid var(--dsw-alias-border-l1)' },
+      srowMain: { display: 'grid', gap: '2px', minWidth: 0, flex: '1 1 auto' },
+      srowTitle: { fontSize: '13px', lineHeight: 1.5, color: 'var(--dsw-alias-label-primary)' },
+      srowDesc: { fontSize: '12px', lineHeight: 1.5, color: 'var(--dsw-alias-label-secondary)' },
+      srowControl: { display: 'flex', alignItems: 'center', gap: '8px', flex: '0 0 auto' },
+      pill: {
+        display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '6px 12px',
+        borderRadius: '8px', border: 'none', background: 'rgba(127, 127, 127, 0.14)',
+        color: 'var(--dsw-alias-label-primary)', fontSize: '13px', lineHeight: 1.4,
+        cursor: 'pointer', whiteSpace: 'nowrap',
+      },
+      pillPrimary: { background: 'var(--dsw-alias-brand-primary)', color: '#fff' },
+      pillQuiet: { background: 'transparent', color: 'var(--dsw-alias-label-secondary)' },
+      switch: { position: 'relative', display: 'inline-flex', width: '36px', height: '20px', flex: '0 0 auto', cursor: 'pointer' },
+      switchInput: { position: 'absolute', inset: 0, width: '100%', height: '100%', margin: 0, opacity: 0, cursor: 'pointer' },
+      switchTrack: { position: 'absolute', inset: 0, borderRadius: '999px', background: 'rgba(127, 127, 127, 0.24)', transition: 'background .15s' },
+      switchTrackOn: { background: 'var(--dsw-alias-brand-primary)' },
+      switchKnob: {
+        position: 'absolute', top: '2px', width: '16px', height: '16px', borderRadius: '50%',
+        background: '#fff', boxShadow: '0 1px 2px rgba(0, 0, 0, 0.25)',
+        transition: 'left .15s', pointerEvents: 'none',
+      },
+      noteRow: { padding: '12px 16px', fontSize: '12px', lineHeight: 1.65, color: 'var(--dsw-alias-label-secondary)' },
+      inlineRow: { display: 'flex', alignItems: 'center', gap: '8px', padding: '12px 16px' },
+      formBlock: { display: 'grid', gap: '10px', padding: '14px 16px' },
+      formLabel: { fontSize: '13px', fontWeight: 500, color: 'var(--dsw-alias-label-primary)' },
+      selectFull: {
         width: '100%',
+        boxSizing: 'border-box',
         padding: '8px 10px',
         borderRadius: '8px',
-        border: '1px solid var(--dsw-alias-border-l1)',
-        background: 'var(--dsw-alias-bg-layer-1)',
+        // The theme's border token resolves to rgba(0,0,0,.04) here — a field
+        // that disappears into its card. A neutral translucent grey reads the
+        // same in light and dark: it darkens a white surface and lightens a
+        // dark one, so no theme-specific colour is needed.
+        border: '1px solid rgba(127, 127, 127, 0.4)',
+        background: 'rgba(127, 127, 127, 0.06)',
         color: 'var(--dsw-alias-label-primary)',
         fontSize: '13px',
+        appearance: 'none',
+        backgroundImage:
+          "url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'><path d='M2.5 4.5 6 8l3.5-3.5' fill='none' stroke='%23888' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/></svg>\")",
+        backgroundRepeat: 'no-repeat',
+        backgroundPosition: 'right 10px center',
+        paddingRight: '30px',
       },
+      buttonRow: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' },
+      grow: { flex: '1 1 auto' },
+
+      label: { fontSize: '13px', fontWeight: 500, color: 'var(--dsw-alias-label-primary)' },
+      composerWrap: { position: 'relative', display: 'inline-flex' },
+      composerButton: {
+        display: 'inline-flex', alignItems: 'center', gap: '6px',
+        maxWidth: '160px', padding: '3px 8px', borderRadius: '999px',
+        border: '1px solid var(--dsw-alias-border-l1)', background: 'transparent',
+        color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', lineHeight: 1.5,
+        cursor: 'pointer', whiteSpace: 'nowrap',
+      },
+      composerButtonOpen: { background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)' },
+      composerGlyph: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: '11px', opacity: 0.75 },
+      composerLabel: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' },
+      composerCaret: { fontSize: '10px', opacity: 0.7 },
+      // Same look as the permission / model menus next to it: a light card on
+      // the layer colour, not the tinted overlay these used to sit on.
+      composerPanel: {
+        position: 'absolute', bottom: 'calc(100% + 6px)', left: 0, zIndex: 30,
+        minWidth: '220px', maxWidth: '320px', maxHeight: '300px', overflowY: 'auto',
+        display: 'grid', gap: '1px', padding: '4px', borderRadius: '10px',
+        border: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-layer-1)',
+        boxShadow: '0 6px 20px rgba(0, 0, 0, 0.12)',
+      },
+      composerHeader: {
+        padding: '6px 8px 4px', fontSize: '11px', letterSpacing: '0.02em',
+        color: 'var(--dsw-alias-label-secondary)',
+      },
+      composerDivider: {
+        height: '1px', margin: '4px 2px', background: 'var(--dsw-alias-border-l1)',
+      },
+      composerItem: {
+        display: 'flex', alignItems: 'center', gap: '8px', width: '100%',
+        padding: '6px 8px', borderRadius: '7px', border: 'none', background: 'transparent',
+        color: 'var(--dsw-alias-label-primary)', fontSize: '12px', lineHeight: 1.5,
+        textAlign: 'left', cursor: 'pointer',
+      },
+      composerItemActive: { background: 'var(--dsw-alias-bg-layer-2)', fontWeight: 600 },
+      composerCheck: { width: '12px', flex: '0 0 12px', fontSize: '11px', opacity: 0.8 },
+      composerItemSub: { fontSize: '11px', color: 'var(--dsw-alias-label-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+
       row: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' },
       textarea: {
         width: '100%',
@@ -503,17 +653,6 @@ window.__ModuleLoader__.load({
         fontSize: '13px',
         fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
       },
-      manualList: { display: 'grid', gap: '4px', marginTop: '2px' },
-      manualItem: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' },
-      miniRemove: {
-        padding: '2px 8px',
-        fontSize: '11px',
-        borderRadius: '6px',
-        border: '1px solid var(--dsw-alias-border-l1)',
-        background: 'transparent',
-        color: 'var(--dsw-alias-label-secondary)',
-        cursor: 'pointer',
-      },
       button: {
         padding: '7px 14px',
         borderRadius: '8px',
@@ -532,27 +671,46 @@ window.__ModuleLoader__.load({
         fontSize: '13px',
         cursor: 'pointer',
       },
-      card: {
-        display: 'grid',
-        gap: '8px',
-        padding: '12px 14px',
-        borderRadius: '10px',
-        border: '1px solid var(--dsw-alias-border-l1)',
-        background: 'var(--dsw-alias-bg-layer-2)',
-      },
-      line: { display: 'grid', gridTemplateColumns: '96px 1fr', gap: '8px', fontSize: '12px', lineHeight: 1.6 },
+      line: { display: 'grid', gridTemplateColumns: '104px 1fr', gap: '12px', padding: '12px 16px', fontSize: '13px', lineHeight: 1.6 },
+      lineBorder: { borderTop: '1px solid var(--dsw-alias-border-l1)' },
       labelCell: { color: 'var(--dsw-alias-label-secondary)' },
       valueCell: { color: 'var(--dsw-alias-label-primary)', wordBreak: 'break-all', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' },
-      message: { fontSize: '12px', color: 'var(--dsw-alias-state-success-primary)' },
-      error: { fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)' },
+      // Feedback lives on a line that is always there, 18px tall whether it
+      // holds text or not: nothing below it can move, and it cannot collide
+      // with the host's dialog stacking the way a floating toast did (the
+      // toast sat at the right coordinates but painted under the dialog).
+      statusLine: {
+        minHeight: '18px',
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px',
+        marginTop: '2px',
+        fontSize: '12px',
+        lineHeight: '18px',
+      },
+      statusOk: { color: 'var(--dsw-alias-state-success-primary)' },
+      statusBad: { color: 'var(--dsw-alias-state-error-primary)' },
+      statusMark: { fontSize: '12px' },
       hint: { fontSize: '12px', lineHeight: 1.6, color: 'var(--dsw-alias-label-secondary)' },
       toggle: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: 'var(--dsw-alias-label-primary)', cursor: 'pointer' },
       mono: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', wordBreak: 'break-all' },
+      advPanel: {
+        display: 'grid',
+        gap: '8px',
+        padding: '14px 16px',
+        borderRadius: '12px',
+        border: '1px solid var(--dsw-alias-border-l1)',
+        background: 'var(--dsw-alias-bg-layer-1)',
+      },
+      advPanelTitle: { display: 'flex', alignItems: 'baseline', gap: '6px', margin: 0, fontSize: '13px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' },
+      advPanelShell: { fontSize: '12px', fontWeight: 400, color: 'var(--dsw-alias-label-secondary)' },
     };
 
     /** One label/value row inside the "in effect" card. */
     function InfoRow(props) {
-      return h('div', { style: styles.line },
+      return h('div', {
+        style: props.first === true ? styles.line : { ...styles.line, ...styles.lineBorder },
+      },
         h('span', { style: styles.labelCell }, props.label),
         h('span', { style: styles.valueCell }, props.value ?? '—'));
     }
@@ -564,9 +722,17 @@ window.__ModuleLoader__.load({
       // reply re-renders it a moment later, but the page never shows "detecting
       // local shells" again once it has an answer.
       const [state, setState] = React.useState(readStateCache);
+      useStateSubscription(setState);
       const [draft, setDraft] = React.useState('');
       const [busy, setBusy] = React.useState(false);
       const [message, setMessage] = React.useState(null);
+      // Success text is a toast now, so it has to clear itself; errors stay
+      // inline (they are not transient and the user must be able to re-read).
+      React.useEffect(() => {
+        if (message === null) return undefined;
+        const timer = setTimeout(() => setMessage((current) => (current === message ? null : current)), 2800);
+        return () => clearTimeout(timer);
+      }, [message]);
       const [error, setError] = React.useState(null);
       const [embBusy, setEmbBusy] = React.useState(false);
       const [embMsg, setEmbMsg] = React.useState(null);
@@ -574,6 +740,7 @@ window.__ModuleLoader__.load({
       const [embOp, setEmbOp] = React.useState(null);
       const [embProgress, setEmbProgress] = React.useState(null);
       const [manualPath, setManualPath] = React.useState('');
+      const [manualAddOpen, setManualAddOpen] = React.useState(false);
       const betterSidebar = useBetterSidebarPresent();
       // Follow-up reads while the host is still probing (see `load`).
       const retryTimer = React.useRef(null);
@@ -582,6 +749,7 @@ window.__ModuleLoader__.load({
       // Per-shell advanced settings, edited for the entry the dropdown shows.
       const [adv, setAdv] = React.useState({ label: '', hidden: false, args: '', env: '', pathPrepend: '' });
       const [advMsg, setAdvMsg] = React.useState(null);
+      const [advOpen, setAdvOpen] = React.useState(false);
       const advApplied = React.useRef(null);
       // Which shell the message in the form belongs to: the confirmation is
       // dropped when the dropdown moves to another entry, not when the form is
@@ -729,7 +897,7 @@ window.__ModuleLoader__.load({
           const tail = settle === true ? '/state?refresh=1&settle=1' : force === true ? '/state?refresh=1' : '/state';
           const next = await request(tail);
           setState(next);
-          writeStateCache(next);
+          publishState(next);
           syncTerminalPreference(next);
           setDraft(next.selected?.path ?? next.effective?.path ?? '');
           // Surface a startup update-check result without requiring a click.
@@ -829,7 +997,7 @@ window.__ModuleLoader__.load({
             }),
           });
           setState(next);
-          writeStateCache(next);
+          publishState(next);
           advApplied.current = null; // refill from what the host actually stored
           setAdvMsg(parsed.ignored.length > 0
             ? `${t('advSaved')} · ${t('advIgnored')}${parsed.ignored.join(' , ')}`
@@ -904,6 +1072,29 @@ window.__ModuleLoader__.load({
         }
       };
 
+      // The composer switch can be hidden from the switch itself; this is the
+      // only way back, so it always sits here.
+      const toggleComposerPicker = async (show) => {
+        setBusy(true);
+        setError(null);
+        setMessage(null);
+        try {
+          const next = await request('/ui', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ composerPicker: show }),
+          });
+          // Publish, not just setState: the composer switch itself has to hear
+          // about it, and while hidden it renders nothing that could reload.
+          publishState(next);
+          setMessage(t('composerPickerSaved'));
+        } catch (failure) {
+          setError(`${t('terminalFollowFailed')}：${failure.message}`);
+        } finally {
+          setBusy(false);
+        }
+      };
+
       const addManual = async () => {
         const value = manualPath.trim();
         if (value === '') return;
@@ -920,6 +1111,7 @@ window.__ModuleLoader__.load({
           });
           setState(next);
           setManualPath('');
+          setManualAddOpen(false);
           setMessage(t('added'));
         } catch (failure) {
           setError(`${t('addFailed')}：${failure.message}`);
@@ -971,126 +1163,210 @@ window.__ModuleLoader__.load({
       const activeShell = all.find((shell) => optionValue(shell) === activeValue) ?? null;
       const dirty = draft !== currentValue;
 
+      // `label · version`, unless the "version" is not one: the bundled bash
+      // reports a whole sentence there ("Niubash 1.5.3 — bash-compatible shell
+      // for Windows, Linux, macOS, and Android"), which stretches the option
+      // to three times its width without telling anyone anything new — the
+      // label already carries the version.
+      const optionLabel = (shell) => {
+        const version = typeof shell.version === 'string' ? shell.version : '';
+        return `${shell.label}${version !== '' && version.length <= 16 ? ` · ${version}` : ''}`;
+      };
+
       const groups = [];
       // The embedded Niubash gets its own group at the top — it is the
       // plugin-provided, self-contained bash, never merged with a local Niubash.
       if (embedded !== null) {
         groups.push(h('optgroup', { key: 'embedded', label: t('embGroup') },
           h('option', { key: embedded.path, value: optionValue(embedded), disabled: embedded.installed === false },
-            `${embedded.label}${embedded.version ? ` · ${embedded.version}` : ''}${embedded.installed === false ? `（${t('embNotInstalled')}）` : ''}`)));
+            `${optionLabel(embedded)}${embedded.installed === false ? `（${t('embNotInstalled')}）` : ''}`)));
       }
       // Manually-added paths first (right under embedded) so the user sees the
       // path they just added.
       if (manual.length > 0) groups.push(h('optgroup', { key: 'manual', label: t('manualGroup') },
         manual.map((shell) => h('option', { key: shell.path, value: optionValue(shell) },
-          `${shell.label}${shell.version ? ` · ${shell.version}` : ''}（${t('manualTag')}）`))));
+          `${optionLabel(shell)}（${t('manualTag')}）`))));
       if (compatible.length > 0) groups.push(h('optgroup', { key: 'compatible', label: t('compatible') },
         compatible.map((shell) => h('option', { key: shell.path, value: optionValue(shell) },
-          // Keep the option label terse: `label · version`. The longer
-          // explanatory note is shown in the detail row below the picker, not
-          // inline — an inline note here made rows wrap with a trailing wall of
-          // text (and, before the probe fix, mojibake).
-          `${shell.label}${shell.version ? ` · ${shell.version}` : ''}`))));
+          optionLabel(shell)))));
       if (powershell.length > 0) groups.push(h('optgroup', { key: 'powershell', label: t('powershell') },
         powershell.map((shell) => h('option', { key: shell.path, value: optionValue(shell) },
-          `${shell.label}${shell.version ? ` · ${shell.version}` : ''}`))));
+          optionLabel(shell)))));
       if (others.length > 0) groups.push(h('optgroup', { key: 'others', label: t('other') },
         others.map((shell) => h('option', { key: shell.path, value: optionValue(shell), disabled: true },
           `${shell.label}（${t('incompatible')}）`))));
 
       const selectedShell = shells.find((shell) => optionValue(shell) === currentValue) ?? null;
+      // A stored selection only; null means automatic, which is not a choice
+      // worth a row of its own.
+      const savedChoice = typeof state?.selected?.path === 'string' && state.selected.path !== ''
+        ? state.selected.path
+        : null;
       const embInfo = state.embedded ?? null;
 
-      return h('div', { style: styles.page },
-        h('h2', { style: styles.title }, t('title')),
-        h('p', { style: styles.description }, t('description')),
-        h('div', { style: styles.field },
-          h('label', { style: styles.label, htmlFor: 'shell-switch-select' }, t('shell')),
+      // One page, in the order the questions come: which shell, what that
+      // choice resolves to, how it is tuned, what else follows it, and finally
+      // what it does not control. No tab bar — it all fits and is worth seeing.
+      //
+      // Per-shell tuning opens from the button beside Save and always edits
+      // the entry the dropdown shows: switching the dropdown switches whose
+      // arguments, environment and PATH you are editing, and every shell
+      // keeps its own values. A tab of its own would hide which entry it
+      // tunes.
+      const advPanelEl = advOpen && activeShell !== null
+        ? h('section', { style: styles.advPanel },
+          h('h4', { style: styles.advPanelTitle },
+            t('advTitle'),
+            h('span', { style: styles.advPanelShell }, activeShell.label)),
+          h('p', { style: styles.hint }, t('advHint')),
+          h('label', { style: styles.label, htmlFor: 'shell-adv-label' }, t('advLabel')),
+          h('input', {
+            id: 'shell-adv-label',
+            type: 'text',
+            style: styles.input,
+            placeholder: t('advLabelPlaceholder'),
+            value: adv.label,
+            spellCheck: false,
+            onChange: (event) => setAdv({ ...adv, label: event.target.value }),
+          }),
+          h('label', { style: styles.toggle },
+            h('input', {
+              type: 'checkbox',
+              checked: adv.hidden,
+              onChange: (event) => setAdv({ ...adv, hidden: event.target.checked }),
+            }),
+            h('span', null, t('advHidden'))),
+          h('label', { style: styles.label, htmlFor: 'shell-adv-args' }, t('advArgs')),
+          h('textarea', {
+            id: 'shell-adv-args',
+            style: styles.textarea,
+            placeholder: t('advArgsPlaceholder'),
+            value: adv.args,
+            spellCheck: false,
+            onChange: (event) => setAdv({ ...adv, args: event.target.value }),
+          }),
+          h('label', { style: styles.label, htmlFor: 'shell-adv-env' }, t('advEnv')),
+          h('textarea', {
+            id: 'shell-adv-env',
+            style: styles.textarea,
+            placeholder: t('advEnvPlaceholder'),
+            value: adv.env,
+            spellCheck: false,
+            onChange: (event) => setAdv({ ...adv, env: event.target.value }),
+          }),
+          h('label', { style: styles.label, htmlFor: 'shell-adv-path' }, t('advPath')),
+          h('textarea', {
+            id: 'shell-adv-path',
+            style: styles.textarea,
+            placeholder: t('advPathPlaceholder'),
+            value: adv.pathPrepend,
+            spellCheck: false,
+            onChange: (event) => setAdv({ ...adv, pathPrepend: event.target.value }),
+          }),
+          h('div', { style: styles.row },
+            h('button', { type: 'button', style: styles.primary, disabled: busy, onClick: () => saveAdvanced(false) }, t('advSave')),
+            h('button', { type: 'button', style: styles.button, disabled: busy, onClick: () => saveAdvanced(true) }, t('advClear'))),
+          advMsg !== null
+            ? h('p', { style: { ...styles.statusLine, ...styles.statusOk, margin: 0 }, role: 'status' }, advMsg)
+            : null)
+        : null;
+
+      // The version a roll back would land on: the retained install that is not
+      // the one currently in use. Only two can ever exist, so the button names it
+      // instead of listing them all in the body.
+      const embRollbackTarget = embInfo !== null && Array.isArray(embInfo.versions)
+        ? embInfo.versions.filter((version) => version !== embInfo.version)[0] ?? null
+        : null;
+
+      // --- native settings shape -----------------------------------------
+      // The host's own settings pages are a muted group heading over a rounded
+      // card of label/description rows with the control on the right; these
+      // three builders keep every block on that pattern.
+      const card = (children) => h('div', { style: styles.cardBox }, children);
+      const row = (key, title, desc, control, first) => h('div', {
+        key,
+        style: first === true ? styles.srow : { ...styles.srow, ...styles.srowBorder },
+      },
+        h('div', { style: styles.srowMain },
+          h('span', { style: styles.srowTitle }, title),
+          desc === null || desc === undefined ? null : h('span', { style: styles.srowDesc }, desc)),
+        control === null || control === undefined ? null : h('div', { style: styles.srowControl }, control));
+      const toggleSwitch = (checked, onChange, disabled) => h('label', { style: styles.switch },
+        h('input', {
+          type: 'checkbox',
+          style: styles.switchInput,
+          checked,
+          disabled,
+          onChange: (event) => onChange(event.target.checked),
+        }),
+        h('span', { style: checked ? { ...styles.switchTrack, ...styles.switchTrackOn } : styles.switchTrack }),
+        h('span', { style: { ...styles.switchKnob, left: checked ? '18px' : '2px' } }));
+
+      // One reserved line for both outcomes, directly under the buttons that
+      // cause them. It keeps its 18px whether or not it holds text, so saving
+      // never nudges the page, and it cannot lose a stacking fight with the
+      // host dialog the way an overlaid toast did.
+      const statusLine = h('div', {
+        style: styles.statusLine,
+        role: error !== null ? 'alert' : 'status',
+        'aria-live': 'polite',
+      },
+        error !== null || message !== null
+          ? h('span', { style: error !== null ? styles.statusBad : styles.statusOk },
+            `${error !== null ? '!' : '✓'} ${error !== null ? error : message}`)
+          : null);
+
+      const shellSection = h('div', { style: styles.stack },
+        h('h3', { style: styles.groupTitle }, t('groupShell')),
+        // One block, not one row per action: choosing a shell, saving it and
+        // the neighbours of that choice belong together — spreading them over
+        // five rows put Save a row away from the dropdown it saves and made a
+        // single decision look like five unrelated settings.
+        card(h('div', { style: styles.formBlock },
+          h('label', { style: styles.formLabel, htmlFor: 'shell-switch-select' }, t('shell')),
           h('select', {
             id: 'shell-switch-select',
-            style: styles.select,
+            style: styles.selectFull,
+            title: (state.shells ?? []).find((shell) => optionValue(shell) === (draft === '' ? currentValue : draft))?.label ?? '',
             value: draft === '' ? currentValue : draft,
             disabled: busy,
             onChange: (event) => setDraft(event.target.value),
-          }, groups.length > 0 ? groups : h('option', { value: '' }, t('empty')))),
-        h('div', { style: styles.row },
-          h('button', { type: 'button', style: styles.primary, disabled: busy || !dirty, onClick: save }, busy ? t('saving') : t('save')),
-          h('button', { type: 'button', style: styles.button, disabled: busy, onClick: reset }, t('reset')),
-          h('button', { type: 'button', style: styles.button, disabled: busy, onClick: () => load(false, true) }, t('refresh'))),
-        // Advanced settings of the entry the dropdown shows: a display name,
-        // hiding it from the list, extra arguments, extra environment and PATH
-        // prefixes. Collapsed by default so the page stays short.
-        activeShell !== null
-          ? h('details', { style: styles.field },
-            h('summary', { style: styles.label }, t('advTitle')),
-            h('p', { style: styles.hint }, t('advHint')),
-            h('label', { style: styles.label, htmlFor: 'shell-adv-label' }, t('advLabel')),
-            h('input', {
-              id: 'shell-adv-label',
-              type: 'text',
-              style: styles.input,
-              placeholder: t('advLabelPlaceholder'),
-              value: adv.label,
-              spellCheck: false,
-              onChange: (event) => setAdv({ ...adv, label: event.target.value }),
-            }),
-            h('label', { style: styles.toggle },
-              h('input', {
-                type: 'checkbox',
-                checked: adv.hidden,
-                onChange: (event) => setAdv({ ...adv, hidden: event.target.checked }),
-              }),
-              h('span', null, t('advHidden'))),
-            h('label', { style: styles.label, htmlFor: 'shell-adv-args' }, t('advArgs')),
-            h('textarea', {
-              id: 'shell-adv-args',
-              style: styles.textarea,
-              placeholder: t('advArgsPlaceholder'),
-              value: adv.args,
-              spellCheck: false,
-              onChange: (event) => setAdv({ ...adv, args: event.target.value }),
-            }),
-            h('label', { style: styles.label, htmlFor: 'shell-adv-env' }, t('advEnv')),
-            h('textarea', {
-              id: 'shell-adv-env',
-              style: styles.textarea,
-              placeholder: t('advEnvPlaceholder'),
-              value: adv.env,
-              spellCheck: false,
-              onChange: (event) => setAdv({ ...adv, env: event.target.value }),
-            }),
-            h('label', { style: styles.label, htmlFor: 'shell-adv-path' }, t('advPath')),
-            h('textarea', {
-              id: 'shell-adv-path',
-              style: styles.textarea,
-              placeholder: t('advPathPlaceholder'),
-              value: adv.pathPrepend,
-              spellCheck: false,
-              onChange: (event) => setAdv({ ...adv, pathPrepend: event.target.value }),
-            }),
-            h('div', { style: styles.row },
-              h('button', { type: 'button', style: styles.primary, disabled: busy, onClick: () => saveAdvanced(false) }, t('advSave')),
-              h('button', { type: 'button', style: styles.button, disabled: busy, onClick: () => saveAdvanced(true) }, t('advClear'))),
-            advMsg !== null ? h('p', { style: styles.message }, advMsg) : null)
-          : null,
-        betterSidebar
-          ? h('div', { style: styles.field },
-            h('label', { style: styles.toggle },
-              h('input', {
-                type: 'checkbox',
-                checked: state.terminal?.follow !== false,
-                disabled: busy,
-                onChange: (event) => toggleTerminalFollow(event.target.checked),
-              }),
-              h('span', null, t('terminalFollow'))),
-            h('p', { style: styles.hint }, t('terminalFollowHint')))
-          : null,
-        // Manual path: when auto-detection misses a shell (custom build, odd
-        // install location), let the user type the executable path. Adding puts
-        // it into the dropdown above; you then pick it there and Save.
-        h('div', { style: styles.field },
-          h('label', { style: styles.label, htmlFor: 'shell-switch-manual' }, t('manualLabel')),
-          h('div', { style: styles.row },
+          }, groups.length > 0 ? groups : h('option', { value: '' }, t('empty'))),
+          h('div', { style: styles.buttonRow },
+            h('button', {
+              type: 'button',
+              style: { ...styles.pill, ...styles.pillPrimary },
+              disabled: busy || !dirty,
+              onClick: save,
+              // Fixed label: swapping it for "Saving…" resized the button under
+              // the pointer mid-click and shifted its neighbours. Progress is
+              // carried by `disabled` alone; the outcome lands on the status
+              // line under the row.
+            }, t('save')),
+            activeShell !== null
+              ? h('button', {
+                type: 'button',
+                style: styles.pill,
+                'aria-expanded': advOpen,
+                title: t('advToggle'),
+                onClick: () => setAdvOpen(!advOpen),
+              }, advOpen ? t('advCollapse') : t('advExpand'))
+              : null,
+            h('button', { type: 'button', style: styles.pill, disabled: busy, onClick: reset }, t('reset')),
+            h('button', {
+              type: 'button',
+              style: styles.pill,
+              disabled: busy,
+              onClick: () => setManualAddOpen(!manualAddOpen),
+            }, t('manualAdd')),
+            h('span', { style: styles.grow }),
+            h('button', { type: 'button', style: { ...styles.pill, ...styles.pillQuiet }, disabled: busy, onClick: () => load(false, true) }, t('refresh'))),
+          statusLine)),
+        advPanelEl,
+        // A shell auto-detection missed is a side errand: its input appears on
+        // demand, and an added path can be dropped again right here.
+        manualAddOpen
+          ? card(h('div', { style: styles.inlineRow },
             h('input', {
               id: 'shell-switch-manual',
               type: 'text',
@@ -1102,91 +1378,379 @@ window.__ModuleLoader__.load({
               onChange: (event) => setManualPath(event.target.value),
               onKeyDown: (event) => { if (event.key === 'Enter') addManual(); },
             }),
-            h('button', { type: 'button', style: styles.primary, disabled: busy || manualPath.trim() === '', onClick: addManual }, t('manualUse'))),
-          h('p', { style: styles.hint }, t('manualHint')),
-          // Let the user drop a manually-added path again.
-          manual.length > 0
-            ? h('div', { style: styles.manualList },
-                manual.map((shell) => h('div', { key: shell.path, style: styles.manualItem },
-                  h('span', { style: styles.mono, title: shell.path }, shell.path),
-                  h('button', {
-                    type: 'button',
-                    style: styles.miniRemove,
-                    disabled: busy,
-                    title: t('manualRemove'),
-                    onClick: () => removeManual(shell.path),
-                  }, t('manualRemove')))))
-            : null),
-        message !== null ? h('p', { style: styles.message }, message) : null,
-        error !== null ? h('p', { style: styles.error }, error) : null,
-        // Embedded Niubash status + install/remove/update/rollback.
-        embInfo !== null && embInfo.supported === true
-          ? h('div', { style: styles.card },
-            h('strong', { style: styles.label }, t('embTitle')),
-            h('p', { style: styles.hint },
+            h('button', {
+              type: 'button',
+              style: { ...styles.pill, ...styles.pillPrimary },
+              disabled: busy || manualPath.trim() === '',
+              onClick: addManual,
+            }, t('manualUse')),
+            h('button', {
+              type: 'button',
+              style: styles.pill,
+              disabled: busy,
+              onClick: () => { setManualPath(''); setManualAddOpen(false); },
+            }, t('manualCancel'))))
+          : null,
+        manual.length > 0
+          ? card(manual.map((shell, index) => h('div', {
+            key: shell.path,
+            style: index === 0 ? styles.inlineRow : { ...styles.inlineRow, ...styles.srowBorder },
+          },
+            h('span', {
+              style: { ...styles.mono, flex: '1 1 auto', fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' },
+              title: shell.path,
+            }, shell.path),
+            h('button', {
+              type: 'button',
+              style: styles.pill,
+              disabled: busy,
+              title: t('manualRemove'),
+              onClick: () => removeManual(shell.path),
+            }, t('manualRemove')))))
+          : null);
+
+      const behaviorRows = [];
+      // Following the selection in new terminals is the default, so the label
+      // alone carries it.
+      if (betterSidebar) {
+        behaviorRows.push(row('follow', t('terminalFollow'), null,
+          toggleSwitch(state.terminal?.follow !== false, toggleTerminalFollow, busy), true));
+      }
+      behaviorRows.push(row('composer', t('composerPickerToggle'), null,
+        toggleSwitch(state.ui?.composerPicker !== false, toggleComposerPicker, busy), behaviorRows.length === 0));
+
+      const behaviorSection = h('div', { style: styles.stack },
+        h('h3', { style: styles.groupTitle }, t('groupBehavior')),
+        card(behaviorRows));
+
+      // The status group exists for one case only: the saved shell is gone and
+      // the selection fell back to another one. When saved and effective agree
+      // (or nothing is saved) the dropdown already says what runs, so a card
+      // repeating it is noise — the whole group stays out of the page.
+      const fellBack = savedChoice !== null && state.effective !== null
+        && savedChoice !== state.effective.path;
+      const statusSection = fellBack
+        ? h('div', { style: styles.stack },
+          h('h3', { style: styles.groupTitle }, t('detailsTitle')),
+          card([
+            { label: t('selected'), value: savedChoice },
+            { label: t('effective'), value: state.effective.label },
+            { label: t('path'), value: state.effective.path },
+          ].map((item, index) => h(InfoRow, {
+            key: item.label,
+            first: index === 0,
+            label: item.label,
+            value: item.value,
+          }))))
+        : null;
+
+      // Built-in Niubash: part of choosing a shell, so it stays on this page.
+      const embeddedSection = embInfo !== null && embInfo.supported === true
+        ? h('div', { style: styles.stack },
+          h('h3', { style: styles.groupTitle }, t('embTitle')),
+          card([
+            row('emb-version', t('embCurrentVersion'),
+              embInfo.installed === true ? null : t('embStateMissing'),
+              h('span', { style: { ...styles.srowTitle, color: 'var(--dsw-alias-label-secondary)' } }, `v${embInfo.version}`),
+              true),
+            row('emb-actions', t('embActions'), null, [
               embInfo.installed === true
-                ? `${t('embStateInstalled')} · v${embInfo.version}`
-                : `${t('embStateMissing')} · v${embInfo.version}`),
-            h('p', { style: styles.hint }, t('embExplain')),
-            h('div', { style: styles.row },
-              embInfo.installed === true
-                ? h('button', { type: 'button', style: styles.button, disabled: embBusy, onClick: () => embeddedAction('remove') }, embBusy ? t('embWorking') : t('embRemove'))
-                : h('button', { type: 'button', style: styles.primary, disabled: embBusy, onClick: () => embeddedAction('install') }, embBusy ? t('embWorking') : t('embInstall')),
+                ? h('button', {
+                  key: 'remove',
+                  type: 'button',
+                  style: styles.pill,
+                  disabled: embBusy,
+                  onClick: () => embeddedAction('remove'),
+                }, embBusy ? t('embWorking') : t('embRemove'))
+                : h('button', {
+                  key: 'install',
+                  type: 'button',
+                  style: { ...styles.pill, ...styles.pillPrimary },
+                  disabled: embBusy,
+                  onClick: () => embeddedAction('install'),
+                }, embBusy ? t('embWorking') : t('embInstall')),
               // Update controls only make sense once installed.
               embInfo.installed === true
                 ? h('button', {
-                    type: 'button',
-                    style: styles.button,
-                    disabled: embCheck === 'busy' || embOp !== null,
-                    onClick: checkEmbUpdate,
-                  }, embCheck === 'busy' ? t('embChecking') : t('embCheck'))
+                  key: 'check',
+                  type: 'button',
+                  style: styles.pill,
+                  disabled: embCheck === 'busy' || embOp !== null,
+                  onClick: checkEmbUpdate,
+                }, embCheck === 'busy' ? t('embChecking') : t('embCheck'))
                 : null,
-              // Show Update when a newer version is known; show Roll back when an
-              // older version is retained.
+              // Update when a newer version is known; roll back when an older
+              // one is retained. The button names its target version.
               embInfo.installed === true && embCheck !== null && embCheck !== 'busy' && embCheck.status === 'update-available'
-                ? h('button', { type: 'button', style: styles.primary, disabled: embOp !== null, onClick: updateEmb },
-                    embOp === 'update' ? t('embUpdating') : `${t('embUpdate')} → v${embCheck.latest}`)
+                ? h('button', {
+                  key: 'update',
+                  type: 'button',
+                  style: { ...styles.pill, ...styles.pillPrimary },
+                  disabled: embOp !== null,
+                  onClick: updateEmb,
+                }, embOp === 'update' ? t('embUpdating') : `${t('embUpdate')} → v${embCheck.latest}`)
                 : null,
               embInfo.installed === true && Array.isArray(embInfo.versions) && embInfo.versions.length > 1
-                ? h('button', { type: 'button', style: styles.button, disabled: embOp !== null, onClick: rollbackEmb },
-                    embOp === 'rollback' ? t('embRollingBack') : t('embRollback'))
-                : null),
-            // Update status line.
-            embCheck !== null && embCheck !== 'busy'
-              ? h('p', {
-                  style: embCheck.status === 'update-available' ? styles.message : styles.hint,
-                },
-                embCheck.status === 'update-available'
-                  ? `${t('embAvailable')}：v${embCheck.current ?? '?'} → v${embCheck.latest}`
-                  : embCheck.status === 'up-to-date'
-                    ? `${t('embUpToDate')} · ${t('embCurrent')} v${embCheck.current ?? embInfo.version}`
-                    : `${t('embUnknown')}${embCheck.error ? `：${embCheck.error}` : ''}`)
-              : null,
-            // Installed versions list (for transparency / rollback targets).
-            embInfo.installed === true && Array.isArray(embInfo.versions) && embInfo.versions.length > 0
-              ? h('p', { style: styles.hint }, `${t('embVersions')}：${embInfo.versions.join(', ')}`)
+                ? h('button', {
+                  key: 'rollback',
+                  type: 'button',
+                  style: styles.pill,
+                  disabled: embOp !== null,
+                  onClick: rollbackEmb,
+                }, embOp === 'rollback'
+                  ? t('embRollingBack')
+                  : embRollbackTarget === null ? t('embRollback') : `${t('embRollback')} → v${embRollbackTarget}`)
+                : null,
+            ]),
+            // Only the inconclusive outcomes get a line: an available update is
+            // already spelled out on the button that performs it.
+            embCheck !== null && embCheck !== 'busy' && embCheck.status !== 'update-available'
+              ? h('div', { key: 'emb-check', style: { ...styles.noteRow, ...styles.srowBorder } },
+                embCheck.status === 'up-to-date'
+                  ? `${t('embUpToDate')} · ${t('embCurrent')} v${embCheck.current ?? embInfo.version}`
+                  : `${t('embUnknown')}${embCheck.error ? `：${embCheck.error}` : ''}`)
               : null,
             // Live progress while the host is downloading/extracting.
             embProgress !== null && (embBusy === true || embOp === 'update')
-              ? h('p', { style: styles.hint }, embProgressText(embProgress))
+              ? h('div', { key: 'emb-progress', style: { ...styles.noteRow, ...styles.srowBorder } }, embProgressText(embProgress))
               : null,
-            embMsg !== null ? h('p', { style: styles.message }, embMsg) : null)
-          : null,
-        state.effective !== null
-          ? h('div', { style: styles.card },
-            h('strong', { style: styles.label }, t('effective')),
-            h(InfoRow, { label: t('shell'), value: state.effective.label }),
-            h(InfoRow, { label: t('path'), value: h('span', { style: styles.mono }, state.effective.path) }),
-            state.effective.version ? h(InfoRow, { label: t('version'), value: state.effective.version }) : null,
-            h(InfoRow, { label: t('selected'), value: state.selected?.path ?? t('none') }),
-            h(InfoRow, { label: t('defaults'), value: state.defaults?.shell ?? 'auto' }),
-            state.sandbox ? h(InfoRow, { label: t('sandbox'), value: state.sandbox.mode }) : null,
-            selectedShell?.note ? h(InfoRow, { label: t('note'), value: selectedShell.note }) : null,
-            h('p', { style: styles.hint }, t('sandboxHint')))
-          : h('p', { style: styles.error }, t('empty')),
-        state.warning ? h('p', { style: styles.error }, state.warning) : null,
-        state.pwsh?.hidden === true ? h('p', { style: styles.hint }, t('pwshHiddenNote')) : null,
-        h('p', { style: styles.hint }, `${t('settingsFile')}：${state.settingsFile}`));
+            embMsg !== null
+              ? h('div', { key: 'emb-msg', style: { ...styles.noteRow, ...styles.srowBorder } }, embMsg)
+              : null,
+            // What this is, last: context after the actions, not before them.
+            h('div', { key: 'emb-explain', style: { ...styles.noteRow, ...styles.srowBorder } }, t('embExplain')),
+          ].filter(Boolean)))
+        : null;
+
+      // Everything that only explains or warns closes the page: one sentence
+      // for the behaviour caveats (the pwsh clause is dropped where the tool is
+      // not hidden, so the sentence never claims something untrue) and one row
+      // for the settings file, which is a fact to look up rather than a caveat.
+      const caveats = [
+        t('sandboxHint'),
+        state.pwsh?.hidden === true ? t('pwshHiddenNote') : null,
+        t('limitsNote'),
+      ].filter(Boolean).join(t('caveatJoin'));
+      const noteLines = [
+        caveats,
+        `${t('settingsFile')}：${state.settingsFile}`,
+      ].filter(Boolean);
+      const notesSection = h('div', { style: styles.stack },
+        h('h3', { style: styles.groupTitle }, t('notesTitle')),
+        card(noteLines.map((text, index) => h('div', {
+          key: `note-${index}`,
+          style: index === 0 ? styles.noteRow : { ...styles.noteRow, ...styles.srowBorder },
+        }, text))));
+
+      return h('div', { style: styles.page },
+        props.compact === true ? null : h('h2', { style: styles.title }, t('title')),
+        shellSection,
+        behaviorSection,
+        statusSection,
+        embeddedSection,
+        notesSection,
+        state.warning ? h('p', { style: { ...styles.statusLine, ...styles.statusBad }, role: 'alert' }, state.warning) : null);
+    }
+
+    /**
+     * The dsh-shell-switch block appended to the official Shell settings page
+     * (plugins.detail.section, subject item `shell`). The official page owns
+     * the terminal budget fields; this block brings the actual shell selector
+     * onto the same page.
+     */
+    function ShellPluginsDetailSection(props) {
+      if (props?.subject?.kind !== 'item' || props.subject.id !== 'shell') return null;
+      const t = typeof props.t === 'function' ? props.t : (key) => key;
+      return h('section', {
+        style: {
+          marginTop: '18px', paddingTop: '14px', display: 'grid', gap: '10px',
+          borderTop: '1px solid var(--dsw-alias-border-l1)',
+        },
+      },
+        h('strong', { style: { fontSize: '15px' } }, t('shellPageTitle')),
+        h('p', { style: styles.hint }, t('shellPageHint')),
+        h(ShellSection, { t, compact: true }));
+    }
+
+    /**
+     * Squeeze a detected shell label into a composer-toolbar pill.
+     *
+     * Labels carry the discovery detail the settings page needs ("Git Bash
+     * 2.55.0.2 (scoop)"), which is far too long for a 14px-tall toolbar. Drop
+     * the parenthetical and the dotted version tail; keep the family name.
+     * @param {string} label - a detected shell label.
+     * @returns {string} a short label.
+     */
+    function shortShellLabel(label) {
+      const source = String(label ?? '').trim();
+      let text = source
+        .replace(/\s*\([^)]*\)\s*$/, '')
+        .replace(/\s*·\s*/g, ' ')
+        .replace(/\s+v?\d+\.\d+(?:\.\d+)*\s*$/, '')
+        .trim();
+      return text.length > 0 ? text : source;
+    }
+
+    /**
+     * Compact shell switch for the composer tool row.
+     *
+     * The shell a command runs in is a per-command decision, so it belongs next
+     * to the permission and model controls instead of three dialogs away. This
+     * writes the same selection the settings page writes — the change applies
+     * to the next command, no restart — and reads it back on open so an edit
+     * made in Settings is never shown stale.
+     * @param {{ t: (key: string) => string }} props - slot props with the bound translator.
+     * @returns {unknown} the picker element tree.
+     */
+    function ComposerShellPicker(props) {
+      const t = typeof props.t === 'function' ? props.t : (key) => key;
+      const [state, setState] = React.useState(() => readStateCache());
+      useStateSubscription(setState);
+      const [open, setOpen] = React.useState(false);
+      const [busy, setBusy] = React.useState(false);
+      const [error, setError] = React.useState(null);
+      const box = React.useRef(null);
+
+      const load = React.useCallback(async () => {
+        try {
+          const next = await request('/state');
+          setState(next);
+          publishState(next);
+          setError(null);
+        } catch (failure) {
+          setError(failure.message);
+        }
+      }, []);
+
+      // Paint from the cache, then replace it with the live answer.
+      React.useEffect(() => { load(); }, [load]);
+
+      // The panel lives inside the docked composer, so it has to close itself:
+      // an outside click or Escape, never a page-level overlay.
+      React.useEffect(() => {
+        if (!open) return undefined;
+        const onDown = (event) => {
+          if (box.current !== null && !box.current.contains(event.target)) setOpen(false);
+        };
+        const onKey = (event) => { if (event.key === 'Escape') setOpen(false); };
+        document.addEventListener('mousedown', onDown);
+        document.addEventListener('keydown', onKey);
+        return () => {
+          document.removeEventListener('mousedown', onDown);
+          document.removeEventListener('keydown', onKey);
+        };
+      }, [open]);
+
+      const choose = async (shell) => {
+        setBusy(true);
+        setError(null);
+        try {
+          const next = await request('/select', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(shell === null ? { action: 'reset' } : decodeOption(optionValue(shell))),
+          });
+          setState(next);
+          publishState(next);
+          syncTerminalPreference(next);
+          setOpen(false);
+        } catch (failure) {
+          setError(`${t('saveFailed')}：${failure.message}`);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      // Hiding is a per-install preference: the switch disappears from every
+      // conversation box until it is switched back on in Settings.
+      const hide = async () => {
+        setBusy(true);
+        setError(null);
+        try {
+          const next = await request('/ui', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ composerPicker: false }),
+          });
+          setState(next);
+          publishState(next);
+          setOpen(false);
+        } catch (failure) {
+          setError(`${t('saveFailed')}：${failure.message}`);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      if (state?.ui?.composerPicker === false) return null;
+
+      const current = state?.effective ?? null;
+      const currentPath = typeof current?.path === 'string' ? current.path : '';
+      const isAuto = state?.selected === null || state?.selected === undefined;
+      const savedPath = typeof state?.selected?.path === 'string' ? state.selected.path : '';
+      const savedDistro = state?.selected?.distro ?? '';
+      // A sub-line only earns its place when it is a version: the embedded
+      // entry's "version" is a one-line description, far too long to show.
+      const versionNote = (version) => (typeof version === 'string' && version.length > 0 && version.length <= 16
+        ? h('span', { style: styles.composerItemSub }, version)
+        : null);
+      const shells = (Array.isArray(state?.shells) ? state.shells : [])
+        .filter((shell) => shell.compatible === true && shell.hidden !== true);
+
+      return h('div', { ref: box, style: styles.composerWrap },
+        h('button', {
+          type: 'button',
+          style: { ...styles.composerButton, ...(open === true ? styles.composerButtonOpen : null) },
+          title: current === null ? t('composerTitle') : `${t('composerTitle')}：${current.label}`,
+          'aria-haspopup': 'listbox',
+          'aria-expanded': open === true,
+          disabled: busy,
+          onClick: () => setOpen((value) => !value),
+        },
+          h('span', { style: styles.composerGlyph }, '>_'),
+          h('span', { style: styles.composerLabel }, current === null ? t('composerNone') : shortShellLabel(current.label)),
+          h('span', { style: styles.composerCaret }, open === true ? '▴' : '▾')),
+        open === true
+          ? h('div', { style: styles.composerPanel, role: 'listbox', 'aria-label': t('composerTitle') },
+            h('div', { style: styles.composerHeader }, t('composerHeader')),
+            error !== null
+              ? h('p', { style: { ...styles.statusLine, ...styles.statusBad, margin: '2px 0 6px' }, role: 'alert' }, error)
+              : null,
+            h('button', {
+              type: 'button',
+              style: { ...styles.composerItem, ...(state?.selected === null || state?.selected === undefined ? styles.composerItemActive : null) },
+              disabled: busy,
+              onClick: () => choose(null),
+            },
+              h('span', { style: styles.composerCheck }, isAuto ? '✓' : ''),
+              h('span', { style: { flex: '1 1 auto' } }, t('composerFollowGlobal'))),
+            shells.map((shell) => {
+              const saved = savedPath.length > 0 && shell.path === savedPath
+                && (shell.distro ?? '') === savedDistro;
+              return h('button', {
+                key: optionValue(shell),
+                type: 'button',
+                style: { ...styles.composerItem, ...(saved ? styles.composerItemActive : null) },
+                disabled: busy,
+                title: shell.path,
+                onClick: () => choose(shell),
+              },
+                h('span', { style: styles.composerCheck }, saved ? '✓' : ''),
+                h('span', { style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                  shortShellLabel(shell.label)),
+                versionNote(shell.version));
+            }),
+            h('div', { style: styles.composerDivider }),
+            h('button', {
+              type: 'button',
+              style: styles.composerItem,
+              disabled: busy,
+              title: t('composerHideHint'),
+              onClick: hide,
+            },
+              h('span', { style: styles.composerCheck }, ''),
+              h('span', { style: { flex: '1 1 auto', color: 'var(--dsw-alias-label-secondary)' } }, t('composerHide'))))
+          : null);
     }
 
     // --- Background jobs panel (rendered inside dsh-better-sidebar) --------
@@ -2077,6 +2641,27 @@ window.__ModuleLoader__.load({
           locale: NS,
           inject: () => ({ t }),
         }, ShellSection));
+        // The shell a command runs in is a per-command choice, so it also gets a
+        // compact switch in the composer tool row (conversation.input.left) —
+        // next to the permission control, one click instead of a dialog path.
+        ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
+          name: 'conversation.input.left',
+          id: 'shell-switch-composer',
+          order: 30,
+          locale: NS,
+          inject: () => ({ t }),
+        }, ComposerShellPicker));
+        // The official Terminal/Shell settings page (ui-settings-shell) is an
+        // official plugins.item `shell` detail page. Add the shell selector
+        // there through the public detail-section slot instead of a second
+        // settings page only. It renders nothing for any other page.
+        ctx.slots.inject('plugins.detail.section', () => ctx.slots.register({
+          name: 'plugins.detail.section',
+          id: 'shell-switch-shell-page',
+          order: 60,
+          locale: NS,
+          inject: () => ({ t }),
+        }, ShellPluginsDetailSection));
         // Replace only the shell tool rows. Other tools keep the host's own
         // cards. Priority -1 intentionally shadows the shipped bash/pwsh view.
         for (const toolKey of ['bash', 'pwsh']) {

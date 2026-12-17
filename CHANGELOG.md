@@ -6,12 +6,55 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- DSH 0.3.x: publish the shell chosen in the selector to every shell tool
+  call through `ctx.shellEnv` as `DSH_SHELL_SWITCH_SHELL` and
+  `DSH_SHELL_SWITCH_SHELL_PATH`; hosts without the service keep working.
+- The official Shell settings page now appends the dsh-shell-switch selector
+  through the public `plugins.detail.section` slot.
+- A compact shell switch in the composer tool row
+  (`conversation.input.left`): the pill shows the shell commands actually run
+  in and picking another applies it to the next command, so switching no longer
+  costs a trip through Settings. It ticks the saved choice and offers
+  **Follow global setting** for the automatic pick. The menu opens
+  with a "Shell switch" caption, and its last row (**Hide from this box**) hides
+  the switch; Settings → Shell carries a
+  "Show the shell switch in the composer" checkbox (on by default) as the only
+  way back, served by `POST /api/dsh-shell-switch/ui`.
+- The Shell selector now notes that the official Terminal page's command
+  timeout and per-stream output cap belong to the official terminal executor
+  only, and that dsh-shell-switch's own timeoutMs / maxOutputBytes are a
+  separate setting.
+
 ### Changed
 
+- The Shell settings page is one page (no tabs) laid out like the host's own
+  settings: a muted group heading over a rounded card of label/description rows
+  with the control on the right, and switches instead of bare checkboxes. The
+  groups are Shell (dropdown, Save, Advanced, Add manually, Rescan), Behaviour
+  (sidebar-terminal following, the composer switch), Status details, Built-in
+  Niubash, and Notes and limits.
+- The status card lists only the shell in effect and its path; the saved choice
+  appears only when it differs from the effective one, so automatic mode is not
+  reported as a discrepancy. Sandbox mode, fallback config and notes were
+  dropped: they are session or internal state, not something to read here.
+- The **Advanced** form is a disclosure inside the Shell group, not a tab:
+  each shell keeps its own arguments, environment and PATH prefix, and the form
+  always edits whichever shell the dropdown shows (its title names that shell).
+- **Manual path** moved behind an **Add manually** button, and the input only
+  appears on demand; added paths stay listed there and can be removed again.
+- The bundled bash card sits at the bottom of the page: current version first,
+  then remove / check / update / roll back, with the target version on the
+  update and roll-back buttons instead of a separate version list, and the
+  "this is a bundled bash" sentence last.
 - Settings route host admission reads the optional connection service via
   `ctx.get('connection')` (adopted #3) instead of requiring `connection` in the
   `inject` list: the plugin keeps loading on a host without a connection
   service and falls back to the same-origin check.
+- The embedded Niubash baseline (`EMBEDDED_VERSION`) is now **1.5.7** (was
+  1.5.3): fresh installs and the first-download fallback use the latest
+  upstream release; existing installs keep the version they run.
 
 ## [0.4.10] — 2026-12-16
 

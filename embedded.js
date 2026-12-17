@@ -30,7 +30,7 @@ import path from 'node:path';
  * constant only seeds the very first download when the network needs a
  * pre-known asset name, and is the version shown if nothing is installed yet.
  */
-export const EMBEDDED_VERSION = '1.5.3';
+export const EMBEDDED_VERSION = '1.5.7';
 
 /** Default download host (the project's GitHub releases). */
 export const DEFAULT_BASE_URL = 'https://github.com/unixwin/niubash/releases/download';
