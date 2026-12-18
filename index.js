@@ -40,6 +40,7 @@ import {
 } from './argv.js';
 import { BackgroundSessions, DEFAULT_MAX_JOBS, DEFAULT_MAX_LOG_BYTES, DEFAULT_AUTO_CLEANUP_KEEP } from './background.js';
 import { buildBackgroundTools } from './background-tools.js';
+import { BackgroundJobBridge, DEFAULT_OFFICIAL_RETAIN, normalizeOfficialRetain } from './background-jobs.js';
 import { augmentAclFailure } from './acl-hint.js';
 import { installTerminalIntegration, terminalPathForShell } from './terminal.js';
 import {
@@ -142,6 +143,8 @@ const z = await schemastery();
 
 /** The background-session manager, created once per row apply and shared. */
 let backgroundSessions = null;
+/** The optional bridge to DSH's official job registry (`ctx.jobs`). */
+let backgroundJobBridge = null;
 // True while the optional terminal-controller decoration is installed.
 let terminalControllerIntegrated = false;
 /** Lazily-loaded DSH tool-definition helpers for the `bg_*` tools. */
@@ -159,7 +162,7 @@ function toolKit() {
  * the cells around each field, so plain values come back regardless of whether
  * the row config delivered a raw object or a schemastery cell.
  * @param {Record<string, unknown>} config - the row config.
- * @returns {{ enabled: boolean, maxLogBytes: number, maxJobs: number, autoCleanup: boolean, autoCleanupKeep: number }} resolved values.
+ * @returns {{ enabled: boolean, maxLogBytes: number, maxJobs: number, autoCleanup: boolean, autoCleanupKeep: number, officialRetain: number }} resolved values.
  */
 function backgroundConfig(config) {
   const raw = valueOf(config?.background, undefined);
@@ -173,6 +176,10 @@ function backgroundConfig(config) {
     // saved choice, auto-cleanup defaults on (50 newest stopped jobs, global).
     autoCleanup: saved.autoCleanup ?? (valueOf(inner.autoCleanup, true) !== false),
     autoCleanupKeep: saved.autoCleanupKeep ?? Number(valueOf(inner.autoCleanupKeep, DEFAULT_AUTO_CLEANUP_KEEP)),
+    // Per-conversation retention for the official session panel. The sidebar
+    // has its own auto-cleanup; this only bounds the official registry rows.
+    officialRetain: saved.officialRetain
+      ?? normalizeOfficialRetain(valueOf(inner.officialRetain, DEFAULT_OFFICIAL_RETAIN)),
   };
 }
 
@@ -196,9 +203,10 @@ export const Config = z.object({
    */
   promoteOnTimeout: z.boolean().default(true).volatile(),
   /**
-   * Persistent background sessions (a self-contained alternative to
-   * `@deepseek-ai/dsh-tool-jobs`): `bg_start`/`bg_output`/`bg_list`/`bg_kill`
+   * Persistent background sessions: `bg_start`/`bg_output`/`bg_list`/`bg_kill`
    * tools that run real detached processes surviving the call and a restart.
+   * When DSH's official job registry is present, these jobs are also registered
+   * there so the conversation panel and `job_*` tools show the same tasks.
    *
    * Plain (non-volatile) fields: schemastery rejects volatile inside a volatile
    * object, and these are static config, not per-read runtime values.
@@ -213,6 +221,8 @@ export const Config = z.object({
     autoCleanup: z.boolean().default(true),
     /** How many newest stopped jobs auto-cleanup keeps. */
     autoCleanupKeep: z.number().default(DEFAULT_AUTO_CLEANUP_KEEP),
+    /** Finished jobs kept per conversation in the official session panel (0 = none). */
+    officialRetain: z.number().default(DEFAULT_OFFICIAL_RETAIN),
   }).default({}),
   /**
    * Embedded Niubash: ship a self-contained bash so a machine without one
@@ -311,6 +321,7 @@ function readStore() {
   let composerPicker = true;
   let autoCleanup;
   let autoCleanupKeep;
+  let officialRetain;
   if (stamp !== 0) {
     try {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -340,11 +351,12 @@ function readStore() {
       if (parsed?.composerPicker === false) composerPicker = false;
       if (typeof parsed?.autoCleanup === 'boolean') autoCleanup = parsed.autoCleanup;
       if (Number.isFinite(parsed?.autoCleanupKeep)) autoCleanupKeep = Math.max(0, Math.floor(parsed.autoCleanupKeep));
+      if (Number.isFinite(parsed?.officialRetain)) officialRetain = normalizeOfficialRetain(parsed.officialRetain);
     } catch {
       // A corrupt file behaves like an empty one.
     }
   }
-  storeCache = { at: stamp, value: { shell, customPaths, shellConfigs, followTerminal, composerPicker, autoCleanup, autoCleanupKeep } };
+  storeCache = { at: stamp, value: { shell, customPaths, shellConfigs, followTerminal, composerPicker, autoCleanup, autoCleanupKeep, officialRetain } };
   return storeCache.value;
 }
 
@@ -376,6 +388,7 @@ function writeStore(patch) {
   payload.composerPicker = next.composerPicker !== false;
   if (typeof next.autoCleanup === 'boolean') payload.autoCleanup = next.autoCleanup;
   if (Number.isFinite(next.autoCleanupKeep)) payload.autoCleanupKeep = Math.max(0, Math.floor(next.autoCleanupKeep));
+  if (Number.isFinite(next.officialRetain)) payload.officialRetain = normalizeOfficialRetain(next.officialRetain);
   const file = selectionFile();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
@@ -2072,7 +2085,21 @@ async function shellSwitchExecutor() {
         return undefined;
       }
       debug('promoted', job.id, String(timeoutMs));
-      return promotedResult(job.id, timeoutMs, out, err);
+      // The promoted job is now a real background job too. Register it with
+      // the official registry when one is present; the model keeps seeing the
+      // registry id (the manager's id remains valid through an alias) so
+      // job_output and bg_output agree on the same handle.
+      let publicId = job.id;
+      const owner = String(this.ownerAgent?.id ?? '');
+      if (backgroundJobBridge !== null && owner.length > 0) {
+        try {
+          const registryId = backgroundJobBridge.registerExisting(job.id, { owner, kind: 'bash' });
+          if (registryId !== undefined) publicId = registryId;
+        } catch (error) {
+          debug('promote-registry-failed', String(error?.message ?? error));
+        }
+      }
+      return promotedResult(publicId, timeoutMs, out, err);
     }
   };
   return ShellSwitchExecutor;
@@ -2170,7 +2197,10 @@ async function statePayload(ctx, config, refresh, settle = false) {
       follow: readStore().followTerminal !== false,
       selectedPath: decision.shell === undefined ? null : terminalPathForShell(decision.shell),
     },
-    ui: { composerPicker: readStore().composerPicker !== false },
+    ui: {
+      composerPicker: readStore().composerPicker !== false,
+      officialRetain: backgroundConfig(config).officialRetain,
+    },
     sandbox: policy ?? null,
     settingsFile: selectionFile(),
     defaults: { shell: String(valueOf(config.shell, DEFAULT_SHELL) ?? DEFAULT_SHELL) },
@@ -2501,10 +2531,24 @@ function registerRoutes(ctx, config) {
           } catch {
             return json(res, 400, { ok: false, error: 'invalid JSON body' });
           }
-          if (typeof body?.composerPicker !== 'boolean') {
-            return json(res, 400, { ok: false, error: 'composerPicker must be a boolean' });
+          const patch = {};
+          if (Object.prototype.hasOwnProperty.call(body ?? {}, 'composerPicker')) {
+            if (typeof body.composerPicker !== 'boolean') {
+              return json(res, 400, { ok: false, error: 'composerPicker must be a boolean' });
+            }
+            patch.composerPicker = body.composerPicker;
           }
-          writeStore({ composerPicker: body.composerPicker });
+          if (Object.prototype.hasOwnProperty.call(body ?? {}, 'officialRetain')) {
+            if (typeof body.officialRetain !== 'number' || !Number.isFinite(body.officialRetain)) {
+              return json(res, 400, { ok: false, error: 'officialRetain must be a number' });
+            }
+            patch.officialRetain = normalizeOfficialRetain(body.officialRetain);
+          }
+          if (Object.keys(patch).length === 0) {
+            return json(res, 400, { ok: false, error: 'composerPicker or officialRetain is required' });
+          }
+          writeStore(patch);
+          if (patch.officialRetain !== undefined) backgroundJobBridge?.setRetain?.(patch.officialRetain);
           return json(res, 200, await statePayload(ctx, config, false));
         }
         if (backgroundSessions === null) {
@@ -2755,8 +2799,9 @@ function attachAgent(ctx, config, agent) {
         // need a deny filter, which cannot mask scope-local tools.
         const wantPwsh = wantPowerShellTool();
         // `run_in_background` is disabled: background work is provided by this
-        // plugin's own detached `bg_*` tools (see below), which neither need nor
-        // touch the DSH job registry. That keeps one coherent background story.
+        // plugin's detached `bg_*` tools (see below), which register with the
+        // DSH job registry when the host has one. The shipped shell tool's
+        // managed subprocesses must not add a second, non-detached job path.
         const tools = wantPwsh
           ? [[modules.toolPwsh, 'pwsh', undefined]]
           : [[modules.toolBash, 'bash', { enableRunInBackground: false }]];
@@ -2787,6 +2832,8 @@ function attachAgent(ctx, config, agent) {
             // exactly as the `bash` tool does, so a relative command behaves
             // the same in the foreground and the background.
             sessionCwd: (agent, signal) => inner.workingDirectory.ensure(agent, signal),
+            jobRegistry: () => backgroundJobBridge,
+            debug: (...parts) => debug('bg-tool', ...parts),
             defineTool: kit.defineTool,
             ToolArgsError: kit.ToolArgsError,
           });
@@ -2803,6 +2850,14 @@ function attachAgent(ctx, config, agent) {
         // itself is awaited by the fiber, so the filter runs just after this
         // apply returns.
         await Promise.all(mounted);
+        // Jobs that outlived a host restart (or a plugin reload) are re-filed
+        // under this conversation as soon as its Agent is back. A failure here
+        // must never keep the shell tools from mounting.
+        try {
+          backgroundJobBridge?.adoptOwner(agent);
+        } catch (error) {
+          debug('bg-adopt-failed', String(error?.stack ?? error));
+        }
       },
     });
     attached.set(agent, fiber);
@@ -2821,6 +2876,13 @@ function attachAgent(ctx, config, agent) {
 
 /** Drop one Agent's scope, executor, and tool. */
 function detachAgent(agent) {
+  // Tell the registry bridge the owner is going away. Its teardown hook will
+  // settle the registry record without killing the detached process.
+  try {
+    backgroundJobBridge?.ownerDetached(String(agent?.id ?? ''));
+  } catch {
+    // best effort; registry teardown still reaches the bridge's cancel().
+  }
   releasePwshPolicy(agent);
   liveAgents.delete(agent);
   const fiber = attached.get(agent);
@@ -2943,6 +3005,36 @@ export function apply(ctx, config) {
       backgroundSessions = null;
     };
   }, 'dsh-shell-switch: background sessions');
+  // DSH's official job registry is optional: on a host that has it (the Web
+  // app loads dsh-jobs-local), register every bg_start job there as well, so
+  // the conversation panel, job_output, job_kill, completion notices, and the
+  // stop button all work on the same task. On an older/minimal host the
+  // detached manager and its own tools keep working unchanged.
+  ctx.inject(['jobs'], (jobsCtx) => {
+    jobsCtx.effect(() => {
+      if (backgroundSessions === null) return () => {};
+      const jobs = jobsCtx.jobs ?? jobsCtx.get?.('jobs');
+      if (jobs === undefined || typeof jobs.start !== 'function') return () => {};
+      const bridge = new BackgroundJobBridge({
+        sessions: backgroundSessions,
+        jobs,
+        retain: backgroundConfig(config).officialRetain,
+        debug: (...parts) => debug('job-registry', ...parts),
+      });
+      backgroundJobBridge = bridge;
+      try {
+        for (const agent of ctx.get('agents')?.list?.() ?? []) bridge.adoptOwner(agent);
+        for (const agent of liveAgents) bridge.adoptOwner(agent);
+      } catch (error) {
+        debug('job-registry-adopt-failed', String(error?.stack ?? error));
+      }
+      debug('attached');
+      return () => {
+        if (backgroundJobBridge === bridge) backgroundJobBridge = null;
+        bridge.dispose();
+      };
+    }, 'dsh-shell-switch: official job registry');
+  });
   ctx.effect(() => {
     const agents = ctx.get('agents');
     for (const agent of agents?.list?.() ?? []) attachAgent(ctx, config, agent);

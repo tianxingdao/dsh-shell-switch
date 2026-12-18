@@ -9,12 +9,17 @@
  *  - `bg_list`   list jobs (this conversation or all);
  *  - `bg_kill`   terminate a job and its whole process tree.
  *
- * These deliberately do NOT depend on `@deepseek-ai/dsh-tool-jobs`. They are a
- * self-contained alternative: a job here is a real detached OS process whose
- * output lives in a log file, so it survives the tool call and the harness.
+ * A job here is a real detached OS process whose output lives in a log file,
+ * so it survives the tool call and the harness. When DSH's official job
+ * registry is present, the same job is also registered there (see
+ * `background-jobs.js`): the tool still owns the process, while the registry
+ * supplies the shared ids, output ring, conversation panel, and completion
+ * notices. Without a registry these tools remain a self-contained alternative.
  *
  * @module dsh-shell-switch/background-tools
  */
+
+import { formatJobLimitError, isJobLimitError, registryJobKind } from './background-jobs.js';
 
 /**
  * Build the four tools.
@@ -23,11 +28,15 @@
  * @param {(input: {cwd?: string, agent?: object}) => Promise<{argv: string[], cwd: string, shellLabel: string}>} deps.resolve - resolve the selected shell to an argv.
  * @param {(name: string) => object} deps.defineTool - the DSH `defineTool`.
  * @param {(violations: string[]) => Error} deps.ToolArgsError - the DSH args error constructor.
+ * @param {() => (import('./background-jobs.js').BackgroundJobBridge | null | undefined)} [deps.jobRegistry] - live bridge to ctx.jobs, when available.
+ * @param {(...parts: unknown[]) => void} [deps.debug] - optional logger.
  * @returns {object[]} the four tool definitions.
  */
 export function buildBackgroundTools(deps) {
   const { sessions, resolve, defineTool, ToolArgsError } = deps;
   const sessionCwd = typeof deps.sessionCwd === 'function' ? deps.sessionCwd : undefined;
+  const jobRegistry = typeof deps.jobRegistry === 'function' ? deps.jobRegistry : () => undefined;
+  const debug = typeof deps.debug === 'function' ? deps.debug : () => {};
 
   /** The owner session id of a call, when known. */
   const ownerOf = (exec) => (exec?.agent === undefined ? '' : String(exec.agent.id ?? ''));
@@ -103,7 +112,7 @@ export function buildBackgroundTools(deps) {
       // bash: [shell, '-c', command]; WSL: [bash.exe, '-d', distro, '-c', ...];
       // PowerShell: [powershell, '-Command', ...]. That is exactly the argv a
       // foreground call would run, so reuse it verbatim and detach instead.
-      const publicJob = sessions.start({
+      const startInput = {
         argv,
         command,
         cwd: resolved.cwd,
@@ -123,7 +132,26 @@ export function buildBackgroundTools(deps) {
         env: resolved.env,
         wslDistro: resolved.wslDistro,
         wslLauncher: resolved.wslLauncher,
-      });
+      };
+      let publicJob;
+      const bridge = jobRegistry();
+      const owner = ownerOf(exec);
+      if (bridge !== null && bridge !== undefined && owner.length > 0) {
+        try {
+          publicJob = bridge.start({
+            kind: registryJobKind(resolved.dialect),
+            owner,
+            input: startInput,
+          });
+        } catch (error) {
+          if (isJobLimitError(error)) return { ok: false, error: formatJobLimitError(error) };
+          // The registry is optional. A provider rejection other than its
+          // admission limit must not take the detached job away; fall through
+          // to the manager, which still owns it for the sidebar and bg_* tools.
+          debug('registry-start-failed', String(error?.stack ?? error));
+        }
+      }
+      if (publicJob === undefined) publicJob = sessions.start(startInput);
       return {
         ok: true,
         jobId: publicJob.id,

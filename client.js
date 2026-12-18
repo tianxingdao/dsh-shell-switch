@@ -3,12 +3,20 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react');
     const ReactDOM = require('react-dom');
+    // Only needed for the official-panel fullscreen log; an older host without
+    // the client entry keeps the plugin and its sidebar working unchanged.
+    let ReactDOMClient = null;
+    try { ReactDOMClient = require('react-dom/client'); } catch { /* optional */ }
     const h = React.createElement;
     const NS = 'settings.shell-switch';
+    /** The id of the sidebar tab that shows this plugin's background jobs. */
+    const JOBS_TAB_ID = 'dsh-shell-switch:jobs';
 
     // Optional integration presence is reactive: better-sidebar may load after
     // this settings page is already mounted.
     let betterSidebarPresent = false;
+    /** The optional dsh-better-sidebar service once it is mounted. */
+    let betterSidebarService = null;
     const presenceListeners = new Set();
     let terminalService;
     const setBetterSidebarPresent = (value) => {
@@ -222,6 +230,8 @@ window.__ModuleLoader__.load({
       // Background jobs tab (better-sidebar).
       bgNav: 'Background jobs',
       bgDescription: 'Detached background processes started with bg_start — they keep running after the tool call and the harness restart.',
+      bgDetail: 'Details',
+      bgOpenSidebar: 'Open background jobs in the sidebar',
       bgThis: 'This conversation',
       bgAll: 'All conversations',
       bgRefresh: 'Refresh',
@@ -266,6 +276,10 @@ window.__ModuleLoader__.load({
       bgAutoKeep: 'Keep latest',
       bgAutoKeepUnit: 'jobs',
       bgAutoHint: 'Across ALL conversations combined, keep only the newest N ended jobs; older ones and their logs are deleted automatically. Running jobs are never touched',
+      bgOfficialRetain: 'Official panel finished jobs',
+      bgOfficialRetainHint: 'Per conversation, the official session panel keeps only the newest N finished jobs registered by this plugin. Older finished records are removed from the official registry; the sidebar history is unaffected. Jobs with no log and quick one-shot successes are not kept. 0 keeps no finished jobs. Running jobs are never touched.',
+      bgOfficialRetainUnit: 'jobs',
+      bgOfficialRetainSaved: 'Official panel retention updated.',
       bgFollowOn: 'Following',
       bgFollowOff: 'Follow',
       bgFollowHint: 'Auto-scroll to the newest output',
@@ -402,6 +416,8 @@ window.__ModuleLoader__.load({
       // 后台任务 tab（better-sidebar）。
       bgNav: '后台任务',
       bgDescription: '由 bg_start 启动的分离后台进程，工具调用结束后仍继续运行（重启 harness 也不受影响）。',
+      bgDetail: '详情',
+      bgOpenSidebar: '在侧栏查看后台任务',
       bgThis: '本会话',
       bgAll: '全部会话',
       bgRefresh: '刷新',
@@ -446,6 +462,10 @@ window.__ModuleLoader__.load({
       bgAutoKeep: '保留最近',
       bgAutoKeepUnit: '条',
       bgAutoHint: '对所有会话合计只保留最新 N 个已结束任务；更早的任务及其日志自动删除，运行中的任务不受影响',
+      bgOfficialRetain: '官方面板保留已结束任务',
+      bgOfficialRetainHint: '每个会话的官方会话面板只保留最近 N 条本插件登记的已结束任务；更早的记录会从官方登记中移除，侧栏历史不受影响。无日志和快速结束的一次性命令不保留；运行中的任务不受影响。0 表示不保留已结束任务。',
+      bgOfficialRetainUnit: '条',
+      bgOfficialRetainSaved: '官方面板保留数量已保存。',
       bgFollowOn: '跟随最新',
       bgFollowOff: '跟随',
       bgFollowHint: '自动滚动到最新输出',
@@ -581,6 +601,11 @@ window.__ModuleLoader__.load({
       },
       pillPrimary: { background: 'var(--dsw-alias-brand-primary)', color: '#fff' },
       pillQuiet: { background: 'transparent', color: 'var(--dsw-alias-label-secondary)' },
+      retainInput: {
+        width: '72px', boxSizing: 'border-box', padding: '6px 8px', borderRadius: '8px',
+        border: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-layer-1)',
+        color: 'var(--dsw-alias-label-primary)', fontSize: '13px', textAlign: 'right',
+      },
       switch: { position: 'relative', display: 'inline-flex', width: '36px', height: '20px', flex: '0 0 auto', cursor: 'pointer' },
       switchInput: { position: 'absolute', inset: 0, width: '100%', height: '100%', margin: 0, opacity: 0, cursor: 'pointer' },
       switchTrack: { position: 'absolute', inset: 0, borderRadius: '999px', background: 'rgba(127, 127, 127, 0.24)', transition: 'background .15s' },
@@ -770,6 +795,9 @@ window.__ModuleLoader__.load({
       const [embProgress, setEmbProgress] = React.useState(null);
       const [manualPath, setManualPath] = React.useState('');
       const [manualAddOpen, setManualAddOpen] = React.useState(false);
+      // Text while editing: an empty field must stay empty instead of jumping
+      // to 0 on every keystroke; the value is saved when the field loses focus.
+      const [officialRetainDraft, setOfficialRetainDraft] = React.useState('20');
       const betterSidebar = useBetterSidebarPresent();
       // Follow-up reads while the host is still probing (see `load`).
       const retryTimer = React.useRef(null);
@@ -964,6 +992,14 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => { load(false); }, [load]);
 
+      // Keep the field in sync with a host reply (first load, another tab,
+      // or the save that just completed). An unchanged value leaves an edit
+      // in progress alone.
+      React.useEffect(() => {
+        const saved = state?.ui?.officialRetain;
+        if (Number.isFinite(saved)) setOfficialRetainDraft(String(saved));
+      }, [state?.ui?.officialRetain]);
+
       // Stop the follow-up loop when the page goes away (and restart it on a
       // remount, which a StrictMode double-mount does).
       React.useEffect(() => {
@@ -1119,6 +1155,35 @@ window.__ModuleLoader__.load({
           setMessage(t('composerPickerSaved'));
         } catch (failure) {
           setError(`${t('terminalFollowFailed')}：${failure.message}`);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      // Retention for the official conversation panel. This is separate from
+      // the sidebar's auto-cleanup: it only caps the registry rows, and the
+      // bridge also drops finished jobs that the sidebar hides as noise.
+      const saveOfficialRetain = async () => {
+        const saved = Number.isFinite(state?.ui?.officialRetain) ? state.ui.officialRetain : 20;
+        const parsed = Number.parseInt(String(officialRetainDraft).trim(), 10);
+        const value = Number.isFinite(parsed) ? Math.max(0, Math.min(999, parsed)) : saved;
+        setOfficialRetainDraft(String(value));
+        if (value === saved) return;
+        setBusy(true);
+        setError(null);
+        setMessage(null);
+        try {
+          const next = await request('/ui', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ officialRetain: value }),
+          });
+          setState(next);
+          publishState(next);
+          setMessage(t('bgOfficialRetainSaved'));
+        } catch (failure) {
+          setError(`${t('saveFailed')}：${failure.message}`);
+          setOfficialRetainDraft(String(saved));
         } finally {
           setBusy(false);
         }
@@ -1447,6 +1512,23 @@ window.__ModuleLoader__.load({
       }
       behaviorRows.push(row('composer', t('composerPickerToggle'), null,
         toggleSwitch(state.ui?.composerPicker !== false, toggleComposerPicker, busy), behaviorRows.length === 0));
+      behaviorRows.push(row('official-retain', t('bgOfficialRetain'), t('bgOfficialRetainHint'),
+        h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+          h('input', {
+            type: 'number',
+            min: 0,
+            max: 999,
+            step: 1,
+            value: officialRetainDraft,
+            disabled: busy,
+            style: styles.retainInput,
+            'aria-label': t('bgOfficialRetain'),
+            title: t('bgOfficialRetainHint'),
+            onChange: (event) => setOfficialRetainDraft(event.target.value),
+            onBlur: () => { void saveOfficialRetain(); },
+            onKeyDown: (event) => { if (event.key === 'Enter') event.currentTarget.blur(); },
+          }),
+          h('span', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } }, t('bgOfficialRetainUnit')))));
 
       const behaviorSection = h('div', { style: styles.stack },
         h('h3', { style: styles.groupTitle }, t('groupBehavior')),
@@ -2099,7 +2181,8 @@ window.__ModuleLoader__.load({
       const loading = props.loading === true;
       const [follow, setFollow] = React.useState(true);
       const [search, setSearch] = React.useState('');
-      const [full, setFull] = React.useState(false);
+      const forceFull = props.forceFull === true;
+      const [full, setFull] = React.useState(forceFull);
       const [copied, setCopied] = React.useState(false);
       const [copiedCommand, setCopiedCommand] = React.useState(false);
       const boxRef = React.useRef(null);
@@ -2350,31 +2433,333 @@ window.__ModuleLoader__.load({
           h('span', { style: jobStyles.termTitle }, title ?? '')),
         h('div', { ref: bodyRef, style: { ...jobStyles.termBody, ...bodyStyle }, onScroll }, commandRow, renderLines()));
 
+      const closeFull = () => {
+        if (typeof props.onExitFull === 'function') props.onExitFull();
+        else setFull(false);
+      };
+      const modal = full
+        ? ReactDOM.createPortal(
+          h('div', { style: jobStyles.modalMask, onClick: (e) => { if (e.target === e.currentTarget) closeFull(); } },
+            h('div', { style: jobStyles.modalBox },
+              h('div', { style: jobStyles.modalHead },
+                h('strong', { style: { flex: '1 1 auto', fontSize: '13px' } }, props.job?.label ?? 'log'),
+                h('button', { type: 'button', style: jobStyles.modalClose, title: t('bgExitFull'), 'aria-label': t('bgExitFull'), onClick: closeFull }, '✕')),
+              h('div', { style: jobStyles.modalBody },
+                h('div', { className: 'dsh-sw-full-meta', style: jobStyles.fullMeta },
+                  props.job?.shellLabel ? h('span', { style: jobStyles.fullMetaItem }, `${t('bgTerminalMeta')}：${props.job.shellLabel}`) : null,
+                  props.job?.cwd ? h('span', { style: jobStyles.fullMetaItem }, `${t('bgExecPath')}：${props.job.cwd}`) : null),
+                toolbar(true),
+                terminal(
+                  modalBoxRef,
+                  { flex: '1 1 auto', minHeight: 0, overflow: 'auto' },
+                  props.job?.label ?? '',
+                  { flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' },
+                )))),
+          document.body,
+        )
+        : null;
+
+      if (forceFull) return modal;
       return h('div', null,
         h('div', { style: { display: 'flex', flexDirection: 'column' } },
           toolbar(false),
           terminal(boxRef, { maxHeight: '260px', overflow: 'auto' }, props.job?.label ?? '')),
-        full
-          ? ReactDOM.createPortal(
-            h('div', { style: jobStyles.modalMask, onClick: (e) => { if (e.target === e.currentTarget) setFull(false); } },
-              h('div', { style: jobStyles.modalBox },
-                h('div', { style: jobStyles.modalHead },
-                  h('strong', { style: { flex: '1 1 auto', fontSize: '13px' } }, props.job?.label ?? 'log'),
-                  h('button', { type: 'button', style: jobStyles.modalClose, title: t('bgExitFull'), 'aria-label': t('bgExitFull'), onClick: () => setFull(false) }, '✕')),
-                h('div', { style: jobStyles.modalBody },
-                  h('div', { className: 'dsh-sw-full-meta', style: jobStyles.fullMeta },
-                    props.job?.shellLabel ? h('span', { style: jobStyles.fullMetaItem }, `${t('bgTerminalMeta')}：${props.job.shellLabel}`) : null,
-                    props.job?.cwd ? h('span', { style: jobStyles.fullMetaItem }, `${t('bgExecPath')}：${props.job.cwd}`) : null),
-                  toolbar(true),
-                  terminal(
-                    modalBoxRef,
-                    { flex: '1 1 auto', minHeight: 0, overflow: 'auto' },
-                    props.job?.label ?? '',
-                    { flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' },
-                  )))),
-            document.body,
-          )
-          : null);
+        modal);
+    }
+
+    /**
+     * Fullscreen log opened from a row in the official session panel's
+     * background-jobs section. Reuses the sidebar's LogView and streams the
+     * same per-job log endpoint, so both surfaces show the same terminal.
+     */
+    function OfficialJobLogOverlay(props) {
+      const { job, t, onClose } = props;
+      const [text, setText] = React.useState('');
+      const [loading, setLoading] = React.useState(true);
+      // Effects can mount twice (strict-mode / fast-refresh). Keep the offset
+      // and the single in-flight read across that re-mount so the same bytes
+      // are never appended twice.
+      const offsetRef = React.useRef(0);
+      const inFlight = React.useRef(false);
+      React.useEffect(() => {
+        let cancelled = false;
+        let timer = null;
+        const tick = async () => {
+          if (inFlight.current) return;
+          inFlight.current = true;
+          try {
+            const read = await request(`/jobs/${encodeURIComponent(job.id)}/log?offset=${offsetRef.current}`);
+            if (cancelled) return;
+            if (typeof read.text === 'string' && read.text.length > 0) {
+              setText((previous) => previous + read.text);
+            }
+            setLoading(false);
+            if (Number.isFinite(read.offset)) offsetRef.current = read.offset;
+          } catch {
+            if (!cancelled) setLoading(false);
+          } finally {
+            inFlight.current = false;
+          }
+        };
+        void tick();
+        timer = setInterval(() => { void tick(); }, 1500);
+        return () => {
+          cancelled = true;
+          if (timer !== null) clearInterval(timer);
+        };
+      }, [job.id]);
+      React.useEffect(() => {
+        const onKey = (event) => {
+          if (event.key !== 'Escape') return;
+          event.preventDefault();
+          event.stopPropagation();
+          onClose();
+        };
+        document.addEventListener('keydown', onKey, true);
+        return () => document.removeEventListener('keydown', onKey, true);
+      }, [onClose]);
+      return h(LogView, { job, t, text, loading, forceFull: true, onExitFull: onClose });
+    }
+
+    /**
+     * Enhance the official session panel's background-jobs section:
+     *  - its automatic fold starts expanded, so jobs are visible without a click;
+     *  - clicking one of this plugin's rows opens the sidebar's fullscreen log
+     *    instead of the small inline drawer.
+     *
+     * Only ids known to this plugin's `/jobs` list are intercepted; official
+     * native jobs keep their built-in behavior. The enhancement relies on the
+     * official panel's data attributes. If a future DSH release changes that
+     * markup, it simply stops matching and the official UI remains intact.
+     */
+    function installOfficialPanelEnhancement(t) {
+      if (typeof document === 'undefined' || document.body === null) return () => {};
+      const canOpenLog = ReactDOMClient !== null && typeof ReactDOMClient.createRoot === 'function';
+      const managed = new Map();
+      let refreshTimer = null;
+      let poll = null;
+      let observer = null;
+      let overlay = null;
+      let style = null;
+      let sectionPresent = false;
+      let userCollapsed = false;
+      const autoFolds = new WeakSet();
+      const DETAIL_ATTR = 'data-dsh-sw-detail';
+
+      const closeOverlay = () => {
+        if (overlay === null) return;
+        const current = overlay;
+        overlay = null;
+        try { current.root.unmount(); } catch { /* already gone */ }
+        current.container.remove();
+      };
+      const openOverlay = (job) => {
+        if (!canOpenLog) return;
+        closeOverlay();
+        const container = document.createElement('div');
+        container.setAttribute('data-dsh-sw-official-log', '');
+        document.body.appendChild(container);
+        const root = ReactDOMClient.createRoot(container);
+        overlay = { container, root };
+        root.render(h(OfficialJobLogOverlay, { job, t, onClose: closeOverlay }));
+      };
+      const refresh = async () => {
+        try {
+          const data = await request('/jobs?all=1');
+          const next = new Map();
+          for (const job of Array.isArray(data?.jobs) ? data.jobs : []) {
+            if (typeof job?.id === 'string' && job.id.length > 0) next.set(job.id, job);
+          }
+          managed.clear();
+          for (const [id, job] of next) managed.set(id, job);
+          const section = document.querySelector('[data-session-panel-activities="background-jobs"]');
+          if (section !== null) markRows(section);
+        } catch {
+          // The official panel keeps its own job data; this enhancement just
+          // waits for the next successful read.
+        }
+      };
+      const scheduleRefresh = () => {
+        if (refreshTimer !== null) return;
+        refreshTimer = setTimeout(() => {
+          refreshTimer = null;
+          void refresh();
+        }, 300);
+      };
+      /**
+       * Mark this plugin's rows so the stylesheet can drop the now-redundant
+       * chevron (a row press opens the fullscreen log instead). Native job
+       * rows, which still expand inline, are left untouched.
+       */
+      const markRows = (section) => {
+        for (const row of section.querySelectorAll('[data-activity-row]')) {
+          const id = row.getAttribute('data-activity-row');
+          if (id !== null && managed.has(id)) row.setAttribute('data-dsh-sw-job-row', '');
+          else row.removeAttribute('data-dsh-sw-job-row');
+        }
+      };
+      /** The conversation a background-jobs section belongs to. */
+      const sessionIdOf = (section) => {
+        const panel = section.closest('[data-session-panel]');
+        const id = panel?.id ?? '';
+        const prefix = 'dsh-session-panel-';
+        return id.startsWith(prefix) ? id.slice(prefix.length) : '';
+      };
+      /** Whether this sidebar tab can actually be opened right now. */
+      const canOpenSidebar = () => {
+        const service = betterSidebarService;
+        if (service === null || typeof service.openTab !== 'function') return false;
+        return typeof service.isTabEnabled !== 'function' || service.isTabEnabled(JOBS_TAB_ID) === true;
+      };
+      /**
+       * Put a small "Details" control at the right edge of the 后台任务 title
+       * row, just before the section drag handle. It opens the better-sidebar
+       * jobs tab for this very conversation; it is only present while that
+       * optional plugin and its jobs tab are usable.
+       */
+      const syncDetail = (section) => {
+        // `data-session-panel-activities` sits on the activity list inside the
+        // section body; the title lives on the containing panel section.
+        const owner = section.closest('[data-session-panel-section]') ?? section;
+        const button = owner.querySelector(`[${DETAIL_ATTR}]`);
+        const heading = owner.querySelector('h2');
+        if (!canOpenSidebar() || heading === null || sessionIdOf(section) === '') {
+          if (button !== null) button.remove();
+          return;
+        }
+        if (button === null) {
+          const control = document.createElement('button');
+          control.type = 'button';
+          control.setAttribute(DETAIL_ATTR, '');
+          control.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (!canOpenSidebar()) return;
+            const sessionId = sessionIdOf(section);
+            const service = betterSidebarService;
+            if (sessionId === '' || service === null) return;
+            // An already-open tab may be left on "All conversations": reset it
+            // before focusing it. A fresh tab already defaults to this session.
+            window.dispatchEvent(new CustomEvent('dsh-shell-switch:show-session-jobs', { detail: { sessionId } }));
+            try {
+              service.openTab({ type: JOBS_TAB_ID, target: 'right' }, { sessionId });
+            } catch (error) {
+              try { console.error('[dsh-shell-switch] open jobs sidebar failed:', error); } catch { /* ignore */ }
+            }
+            // The session panel is an overlay on the conversation; the sidebar
+            // now owns the view, so close the panel instead of leaving both.
+            const toggle = document.getElementById(`dsh-session-panel-toggle-${sessionId}`);
+            if (toggle instanceof HTMLElement && toggle.getAttribute('aria-expanded') === 'true') toggle.click();
+          });
+          heading.after(control);
+        }
+        const visible = owner.querySelector(`[${DETAIL_ATTR}]`);
+        if (visible === null) return;
+        if (heading.nextElementSibling !== visible) heading.after(visible);
+        const label = t('bgOpenSidebar');
+        if (visible.textContent !== t('bgDetail')) visible.textContent = t('bgDetail');
+        if (visible.title !== label) visible.title = label;
+        if (visible.getAttribute('aria-label') !== label) visible.setAttribute('aria-label', label);
+      };
+      const sync = () => {
+        const section = document.querySelector('[data-session-panel-activities="background-jobs"]');
+        if (section === null) {
+          if (sectionPresent) {
+            sectionPresent = false;
+            userCollapsed = false;
+          }
+          return;
+        }
+        if (!sectionPresent) {
+          sectionPresent = true;
+          userCollapsed = false;
+          scheduleRefresh();
+        }
+        markRows(section);
+        syncDetail(section);
+        if (userCollapsed) return;
+        const fold = section.querySelector('[data-activity-fold]');
+        if (fold !== null && fold.getAttribute('aria-expanded') === 'false' && !autoFolds.has(fold)) {
+          autoFolds.add(fold);
+          fold.click();
+        }
+      };
+      const onClick = (event) => {
+        const target = event.target instanceof Element ? event.target : null;
+        if (target === null) return;
+        const fold = target.closest('[data-session-panel-activities="background-jobs"] [data-activity-fold]');
+        if (fold !== null) {
+          // Remember a human collapse for this panel opening; auto-expansion
+          // must not fight a deliberate click.
+          if (event.isTrusted) userCollapsed = fold.getAttribute('aria-expanded') === 'true';
+          return;
+        }
+        if (!canOpenLog || target.closest('[data-stop-state], [data-activity-actions]') !== null) return;
+        const row = target.closest('[data-session-panel-activities="background-jobs"] [data-activity-row]');
+        if (row === null) return;
+        const id = row.getAttribute('data-activity-row');
+        const job = id === null ? undefined : managed.get(id);
+        if (job === undefined) return;
+        // Keep the official row from opening its small inline drawer.
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        openOverlay(job);
+      };
+      const relevant = (mutations) => {
+        for (const mutation of mutations) {
+          const target = mutation.target instanceof Element
+            ? mutation.target
+            : (mutation.target.parentElement ?? null);
+          if (target !== null && target.closest(
+            '[data-session-panel-section="background-jobs"], [data-session-panel-activities="background-jobs"]',
+          ) !== null) return true;
+          for (const node of [...mutation.addedNodes, ...mutation.removedNodes]) {
+            if (!(node instanceof Element)) continue;
+            if (node.matches('[data-session-panel-activities="background-jobs"]')
+              || node.querySelector('[data-session-panel-activities="background-jobs"]') !== null) return true;
+          }
+        }
+        return false;
+      };
+      document.addEventListener('click', onClick, true);
+      // The sidebar may mount after this panel; re-run the heading control
+      // check whenever its presence changes.
+      presenceListeners.add(sync);
+      style = document.createElement('style');
+      style.setAttribute('data-dsh-sw-official-panel', '');
+      style.textContent = '[data-session-panel-activities="background-jobs"] '
+        + '[data-activity-row][data-dsh-sw-job-row] > [data-activity-action="expand"] { display: none !important; }'
+        + '[' + DETAIL_ATTR + '] { position: absolute; right: 28px; top: 50%; z-index: 2; display: inline-flex; flex: none;'
+        + ' align-items: center; height: 20px; transform: translateY(-50%); padding: 0 4px; border: 0;'
+        + ' border-radius: var(--dsw-radius-xs, 4px); background: transparent;'
+        + ' color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 11px; line-height: 20px; cursor: pointer; }'
+        + '[' + DETAIL_ATTR + ']:hover { color: var(--dsw-alias-label-primary);'
+        + ' background: color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent); }'
+        + '[' + DETAIL_ATTR + ']:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid'
+        + ' var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 1px; }';
+      document.head.appendChild(style);
+      observer = new MutationObserver((mutations) => {
+        if (!relevant(mutations)) return;
+        sync();
+        scheduleRefresh();
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+      sync();
+      void refresh();
+      poll = setInterval(() => {
+        if (document.querySelector('[data-session-panel-activities="background-jobs"]') !== null) void refresh();
+      }, 5000);
+
+      return () => {
+        document.removeEventListener('click', onClick, true);
+        presenceListeners.delete(sync);
+        if (observer !== null) observer.disconnect();
+        if (refreshTimer !== null) clearTimeout(refreshTimer);
+        if (poll !== null) clearInterval(poll);
+        if (style !== null) style.remove();
+        closeOverlay();
+      };
     }
 
     /**
@@ -2442,6 +2827,19 @@ window.__ModuleLoader__.load({
         try { window.localStorage.setItem('dsh-shell-switch:hideQuick', next ? '1' : '0'); } catch { /* private mode */ }
         return next;
       });
+      // The official session panel's "Details" button opens this sidebar tab;
+      // when the tab already exists and was left on "All conversations", bring
+      // it back to this conversation's list.
+      React.useEffect(() => {
+        const onShow = (event) => {
+          const target = event?.detail?.sessionId;
+          if (typeof target !== 'string' || target !== sessionId) return;
+          setView('session');
+          setJobFilter('all');
+        };
+        window.addEventListener('dsh-shell-switch:show-session-jobs', onShow);
+        return () => window.removeEventListener('dsh-shell-switch:show-session-jobs', onShow);
+      }, [sessionId]);
       /** Split a job list into what the panel shows and what it hides. */
       const splitQuick = (jobs) => {
         if (!Array.isArray(jobs)) return { visible: [], hidden: 0, quickCount: 0 };
@@ -2895,6 +3293,11 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         const t = ctx.locale.bind(NS);
         ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'dsh-shell-switch: locale');
+        // The official session panel already renders background jobs. Add two
+        // local affordances to its section: start unfolded, and open this
+        // plugin's rows in the sidebar's fullscreen log instead of the inline
+        // drawer. Guarded so an older/incompatible panel markup is untouched.
+        ctx.effect(() => installOfficialPanelEnhancement(t), 'dsh-shell-switch: official panel enhancements');
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
           id: 'shell-switch',
@@ -2949,7 +3352,7 @@ window.__ModuleLoader__.load({
             const service = serviceCtx.betterSidebar ?? (typeof serviceCtx.get === 'function' ? serviceCtx.get('betterSidebar') : undefined);
             if (service === undefined || typeof service.registerTab !== 'function') return () => {};
             const dispose = service.registerTab({
-              id: 'dsh-shell-switch:jobs',
+              id: JOBS_TAB_ID,
               title: () => t('bgNav'),
               description: () => t('bgDescription'),
               icon: () => h('span', { style: { fontSize: '15px' } }, '▤'),
@@ -2957,7 +3360,12 @@ window.__ModuleLoader__.load({
               single: true,
               component: (props) => h(JobsPanel, { ...props, t }),
             });
+            betterSidebarService = service;
+            // The presence effect above may have fired before this service
+            // reference was stored; notify again now that opening a tab works.
+            setBetterSidebarPresent(true);
             return () => {
+              if (betterSidebarService === service) betterSidebarService = null;
               if (typeof dispose === 'function') dispose();
             };
           }, 'dsh-shell-switch: better-sidebar jobs tab');

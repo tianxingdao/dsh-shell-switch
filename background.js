@@ -4,9 +4,9 @@
  * DSH's own `ctx.subprocess` is a *managed* process group: the service tears a
  * spawned process down when its own fiber disposes, and a tool call waits on
  * the handle rather than outliving it. That is exactly why DSH ships a separate
- * job registry — but this plugin deliberately does NOT depend on
- * `@deepseek-ai/dsh-tool-jobs`. Instead it owns a small detached-process manager
- * of its own:
+ * job registry. This manager owns the detached process itself; when the host
+ * provides `ctx.jobs`, `background-jobs.js` additionally registers each job
+ * there so the official panel and job tools stay in sync. The manager:
  *
  *  - `spawn(..., { detached: true })` + `unref()` so the child survives the tool
  *    call (and the harness) that started it;
@@ -333,6 +333,19 @@ export class BackgroundSessions {
     this.jobs = new Map();
     /** @type {Map<string, ReturnType<typeof setInterval>>} adopted jobId → log mirror timer */
     this.mirrors = new Map();
+    /**
+     * Registry id → manager id for jobs whose two ids differ. New jobs use the
+     * registry-issued id as their own; only a re-registered job (an orphan
+     * after a restart, or a promoted job) needs an alias.
+     * @type {Map<string, string>}
+     */
+    this.aliases = new Map();
+    /**
+     * Manager id → registry id, so every public view (panel, bg_list, API)
+     * shows the same id as the official job registry.
+     * @type {Map<string, string>}
+     */
+    this.externalIds = new Map();
     /** @type {Map<string, object>} adopted jobId → the live execution handle */
     this.handles = new Map();
     /** @type {Map<string, () => void>} adopted jobId → mirror pass, for a read that cannot wait for the interval */
@@ -493,6 +506,7 @@ export class BackgroundSessions {
         // already gone
       }
       this.jobs.delete(victim.id);
+      this.forgetAliases(victim.id);
     }
   }
 
@@ -515,6 +529,7 @@ export class BackgroundSessions {
         // already gone
       }
       this.jobs.delete(victim.id);
+      this.forgetAliases(victim.id);
       removed += 1;
     }
     if (removed > 0) this.save();
@@ -538,6 +553,7 @@ export class BackgroundSessions {
         // already gone
       }
       this.jobs.delete(id);
+      this.forgetAliases(id);
       removed += 1;
     }
     if (removed > 0) this.save();
@@ -568,11 +584,20 @@ export class BackgroundSessions {
    * @param {string} [input.sessionId] - the owning conversation id.
    * @param {string} [input.sessionCwd] - the owning conversation's cwd.
    * @param {Record<string, string>} [input.env] - extra environment variables for the child.
+   * @param {string} [input.id] - registry-issued id to use as the job id, when one exists.
    * @returns {object} the public job snapshot.
    */
   start(input) {
     this.ensureDir();
-    const id = mintId();
+    const requestedId = typeof input.id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(input.id)
+      ? input.id
+      : undefined;
+    let id = requestedId;
+    if (id === undefined || this.jobs.has(id)) {
+      do {
+        id = mintId();
+      } while (this.jobs.has(id));
+    }
     const logPath = path.join(jobsDir(), `${id}.log`);
     // Decide how the child's stdout/stderr reach the log file.
     //
@@ -960,7 +985,7 @@ export class BackgroundSessions {
       ? Math.max(0, Date.now() - (record.startedAt ?? Date.now()))
       : Math.max(0, record.endedAt - (record.startedAt ?? record.endedAt));
     const view = {
-      id: record.id,
+      id: this.externalIds.get(record.id) ?? record.id,
       kind: record.kind,
       label: record.label,
       command: record.command,
@@ -1006,11 +1031,50 @@ export class BackgroundSessions {
 
   /** One job's public snapshot, or undefined. */
   get(id) {
-    const record = this.jobs.get(id);
+    const resolved = this.resolveId(id);
+    const record = this.jobs.get(resolved);
     if (record !== undefined) return this.public(record);
     // A silent job retired on settlement is still answerable for a short while,
     // so `bg_output` on the id it handed out says "finished", not "no such job".
-    return this.retired.get(id);
+    return this.retired.get(resolved);
+  }
+
+  /**
+   * Remember that a registry id and a manager id name the same job. Used for
+   * jobs that cannot take the registry id as their own (a re-registered orphan,
+   * or a promoted job), so both tool families keep working with either id.
+   * @param {string} registryId - id issued by ctx.jobs.
+   * @param {string} jobId - id of the manager record.
+   * @returns {string} the manager id the alias resolves to.
+   */
+  bindAlias(registryId, jobId) {
+    const target = this.resolveId(jobId);
+    if (typeof registryId !== 'string' || registryId.length === 0) return target;
+    if (registryId === target) {
+      this.aliases.delete(registryId);
+      this.externalIds.delete(target);
+    } else {
+      this.aliases.set(registryId, target);
+      this.externalIds.set(target, registryId);
+    }
+    return target;
+  }
+
+  /**
+   * Resolve a public job id (manager or registry) to the stored record id.
+   * @param {string} id - any id handed to a tool, the panel, or the API.
+   * @returns {string} the manager record id.
+   */
+  resolveId(id) {
+    return this.aliases.get(id) ?? id;
+  }
+
+  /** Drop every alias pointing at a removed manager record. */
+  forgetAliases(jobId) {
+    for (const [alias, target] of this.aliases) {
+      if (target === jobId) this.aliases.delete(alias);
+    }
+    this.externalIds.delete(jobId);
   }
 
   /**
@@ -1060,9 +1124,10 @@ export class BackgroundSessions {
    * @returns {{ok: boolean, error?: string, status?: string, text?: string, offset?: number, size?: number, eof?: boolean}} read result.
    */
   read(id, offset, limit) {
-    const record = this.jobs.get(id);
+    const resolved = this.resolveId(id);
+    const record = this.jobs.get(resolved);
     if (record === undefined) {
-      const silent = this.retired.get(id);
+      const silent = this.retired.get(resolved);
       if (silent === undefined) return { ok: false, error: `no such job: ${id}` };
       // The job stopped without a single log byte. There is nothing left to
       // read, and it is certainly at EOF.
@@ -1070,7 +1135,7 @@ export class BackgroundSessions {
     }
     // Promoted jobs are mirrored on an interval; flush before reading so a read
     // reflects everything the process has produced by now.
-    this.flushes.get(id)?.();
+    this.flushes.get(resolved)?.();
     const read = readLogAt(record.logPath, offset, limit);
     const running = record.status === 'running' || record.status === 'stopping' || record.status === 'orphan';
     return {
@@ -1093,9 +1158,10 @@ export class BackgroundSessions {
    * @returns {{ok: boolean, error?: string, job?: object, alreadyFinished?: boolean}} kill result.
    */
   kill(id, reason, source) {
-    const live = this.jobs.get(id);
+    const resolved = this.resolveId(id);
+    const live = this.jobs.get(resolved);
     if (live === undefined) {
-      const silent = this.retired.get(id);
+      const silent = this.retired.get(resolved);
       if (silent !== undefined) return { ok: true, alreadyFinished: true, job: silent };
       return { ok: false, error: `no such job: ${id}` };
     }
@@ -1107,7 +1173,7 @@ export class BackgroundSessions {
     record.killReason = reason ?? '';
     record.killSource = source === 'call' ? 'call' : 'manual';
     this.save();
-    const handle = this.handles.get(id);
+    const handle = this.handles.get(resolved);
     if (handle !== undefined) {
       // A promoted job is a live execution handle, not a detached process:
       // the service terminates the whole managed range, which is exactly what
@@ -1132,22 +1198,26 @@ export class BackgroundSessions {
       this.debug(`kill ${id} failed: ${String(error)}`);
     }
     // The exit handler flips the status; if it already fired, reflect it now.
-    const after = this.jobs.get(id);
+    const after = this.jobs.get(resolved);
     if (after !== undefined && after.status === 'stopping' && !pidAlive(after.pid)) {
       after.status = 'killed';
       after.endedAt = after.endedAt ?? Date.now();
       if (!this.retireSilent(after)) after.bytes = this.logSize(after);
       this.save();
     }
-    const current = this.jobs.get(id);
-    return { ok: true, job: current !== undefined ? this.public(current) : this.retired.get(id) };
+    const current = this.jobs.get(resolved);
+    return { ok: true, job: current !== undefined ? this.public(current) : this.retired.get(resolved) };
   }
 
   /** Remove a settled job entirely (log file too). */
   remove(id) {
-    const record = this.jobs.get(id);
+    const resolved = this.resolveId(id);
+    const record = this.jobs.get(resolved);
     if (record === undefined) {
-      if (this.retired.delete(id)) return { ok: true };
+      if (this.retired.delete(resolved)) {
+        this.forgetAliases(resolved);
+        return { ok: true };
+      }
       return { ok: false, error: `no such job: ${id}` };
     }
     if (record.status === 'running' || record.status === 'stopping' || record.status === 'orphan') {
@@ -1158,7 +1228,8 @@ export class BackgroundSessions {
     } catch {
       // ignore
     }
-    this.jobs.delete(id);
+    this.jobs.delete(resolved);
+    this.forgetAliases(resolved);
     this.save();
     return { ok: true };
   }
@@ -1176,6 +1247,8 @@ export class BackgroundSessions {
     // terminates its own on host exit; this only drops our references.
     this.handles.clear();
     this.retired.clear();
+    this.aliases.clear();
+    this.externalIds.clear();
   }
 }
 

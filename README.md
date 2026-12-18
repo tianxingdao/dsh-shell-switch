@@ -61,7 +61,7 @@ Windows 上的 DSH 默认有两条 shell 路径：
 
 - **`bash` 工具**：复用官方 `@deepseek-ai/dsh-tool-bash` 与 `@deepseek-ai/dsh-bash-sandbox`，只把执行文件换成你选的 shell。因此超时、输出 spill、沙箱升级、`[exit code: N]` 标记等行为与官方一致。
 - **超时转后台**：跑到 `timeoutMs` 的前台命令不会被杀，而是交给后台管理器继续跑（工具返回 `jobId`，可用 `bg_output` / `bg_kill` 接管）。
-- **持久后台会话**：自带 `bg_start` / `bg_output` / `bg_list` / `bg_kill` 四个工具，启动**真正 detach 的常驻进程**（工具调用结束、harness 重启后仍在跑），可增量读日志、按整棵进程树停止。**不依赖** `@deepseek-ai/dsh-tool-jobs`。装了 `dsh-better-sidebar` 时还会注册一个「后台任务」侧栏页（本会话 / 全部、树形分组、流式日志、一键停止）。
+- **持久后台会话**：自带 `bg_start` / `bg_output` / `bg_list` / `bg_kill` 四个工具，启动**真正 detach 的常驻进程**（工具调用结束、harness 重启后仍在跑），可增量读日志、按整棵进程树停止。宿主提供官方 `ctx.jobs`（`dsh-jobs-local`）时，同一任务还会自动登记进去：`bg_start` 返回官方任务 id，会话面板、`job_output` / `job_kill`、完成通知和停止按钮都看得到它；没有官方 registry 也能独立工作。装了 `dsh-better-sidebar` 时还会注册一个「后台任务」侧栏页（本会话 / 全部、树形分组、流式日志、一键停止）。
 - **设置 → Shell 选择器**：下拉框列出本机所有 shell（含版本、路径），支持保存、恢复默认、重新扫描；也可手动输入 shell 路径，校验后加入独立分组。保存后**下一条命令即生效**，无需重启。
 - **侧边终端联动**：终端下拉使用同一份检测到的 shell 列表，包括各个 WSL 发行版。安装了 `dsh-better-sidebar` 时，设置页会显示「跟随这里的 Shell 选择」勾选框（默认开启）；新建终端默认使用当前选择，终端下拉里手动指定的 shell 仍优先。已有终端保持运行，不受影响。
 - **内置 Niubash（自带 bash）**：插件可内置一份 [Niubash](https://github.com/unixwin/niubash)（MIT，Rust 重写的原生 bash 5.3）。**Windows 默认开启、开箱即用**（系统本身没有 bash）；**Linux/macOS 默认不启用**（系统已有 bash，作为可选项）。首次按当前平台从官方 release 下载解压到 `%DSH_HOME%/embedded-niubash`，命令经官方 `--ec`（编码命令）通道执行，天然免引号穿透。详见下文。
@@ -261,7 +261,7 @@ bash: {
 
 ### 后台任务（持久后台会话）
 
-插件自带一套**持久后台会话**，让「用完即走」的工具调用也能跑常驻进程（开发服务器、监听器、守护进程）。它**不依赖** `@deepseek-ai/dsh-tool-jobs`，而是自己起真正 detach 的进程：
+插件自带一套**持久后台会话**，让「用完即走」的工具调用也能跑常驻进程（开发服务器、监听器、守护进程）。它自己起真正 detach 的进程，**不要求**宿主安装官方 job registry；宿主提供 `ctx.jobs` 时，还会把每个任务登记过去，让官方会话面板、`job_*` 工具和完成通知看到同一任务：
 
 | 工具 | 作用 |
 |---|---|
@@ -274,10 +274,11 @@ bash: {
 
 - **真正的后台常驻**：进程以 `detached` 方式启动并 `unref()`，输出重定向到 `%DSH_HOME%\shell-switch-jobs\<id>.log`。工具调用结束、甚至 harness 重启后，它仍在运行；重启后仍活着的任务标为 `orphan`，仍可 `bg_kill` 清理。
 - **任务名称语言**：`bg_start` 的 `label` 会按用户当前对话的语言来起名（中文对话里是中文，如「预览服务器 8097」），不再固定用英文；没传 `label` 时仍回退成命令原文。
+- **官方 job registry 联动**：有 `ctx.jobs` 时，`bg_start` 用官方 id（`bash-…` / `pwsh-…`）启动，并登记输出源、可变输出环和终止钩子。同一个 id 既能用于 `job_output` / `job_kill`，也能用于 `bg_output` / `bg_kill`；会话面板、官方停止按钮和模型完成通知会自动接入，侧栏仍保留跨会话历史视图。宿主重启后仍活着的任务会在原会话重新打开时自动重新登记（旧 `bg-*` id 通过别名继续有效）。会话/owner 销毁时只结清官方登记，**不杀后台进程**；每个 owner 的官方并发上限（默认 10）会把 `bg_start` 变成可读错误，而不是静默失败或留下未登记的进程。官方面板每个会话默认只保留最近 20 条已结束任务（Shell 设置页可改，0 表示不保留）；无日志和快速结束的一次性命令不保留，其他来源的官方后台任务不计数也不移除；正常退出显示完成勾，非零退出仍显示失败。官方面板的后台任务分组默认展开；点击本插件登记的任务行会打开与侧栏一致的全屏日志（支持搜索、跟随、复制、下载，Esc 或 ✕ 关闭），而不是只展开行内小日志；这些行右侧多余的展开箭头已隐藏。装了 `dsh-better-sidebar` 时，分组标题行右侧还有 **详情** 按钮（拖动手柄左侧），直接打开侧栏的「后台任务」标签并定位到当前会话列表（已打开的标签会切回「本会话」），同时收起会话面板。
 - **不受沙箱约束**：`bg_start` 启动的是脱离进程，**不受**会话文件沙箱限制（后台常驻与只读沙箱语义冲突）。它已脱离受管的 `ctx.subprocess`，以其用户权限运行——工具描述里也明确标注了这一点。
-- **`run_in_background` 已关闭**：`bash` 工具不再暴露 `run_in_background` 参数，后台工作统一走 `bg_*`，避免两套并存、也避免与官方 jobs 组件冲突。
+- **`run_in_background` 已关闭**：`bash` 工具不再暴露 `run_in_background` 参数，后台工作统一走 `bg_*`，并在这条路径上接入官方 job registry，避免同一任务出现两条后台路径。
 - **超时转后台（promotion）**：前台命令跑到 `timeoutMs`（默认 2 分钟）时不再被杀掉，而是把这个**还活着的进程交给本插件自己的后台管理器**，工具立刻返回
-  `[still running after 120000ms; moved to background job bg-xxxx]`，之后用 `bg_output bg-xxxx` 继续读、`bg_kill bg-xxxx` 收掉，侧栏面板里也会出现这一条（标「超时接管」）。
+  `[still running after 120000ms; moved to background job <id>]`，之后用 `bg_output <id>` 继续读、`bg_kill <id>` 收掉；连接了官方 registry 时，它也会出现在会话面板里（标「超时接管」）。
   典型场景：`npm install` / `docker build` / `mvn package` 只差几十秒，以前到点被 SIGTERM→SIGKILL，现在继续跑完。
   两点要知道：① 被接管的进程属于 DSH 受管的 `ctx.subprocess`，**宿主重启时会随之结束**（想要跨重启存活，用 `bg_start` 起）；② 关掉 `background.enabled` 或设 `promoteOnTimeout: false` 就回到「到点即杀」的旧行为。
 - **日志轮转**：每个任务日志上限 `maxLogBytes`（默认 8 MB），超出从头部丢弃；保留任务数上限 `maxJobs`（默认 50），先淘汰最旧的已结束任务。
@@ -321,6 +322,7 @@ Agent 创建
 .
 ├─ index.js              Host 半：shell 检测、执行器、按 Agent 挂载、pwsh 屏蔽、设置/任务 API
 ├─ background.js         持久后台会话管理器（detached 进程、日志落盘、索引、orphan 扫描）
+├─ background-jobs.js    官方 ctx.jobs 桥接（统一 id、输出源、owner 生命周期与重启重登记）
 ├─ background-tools.js   bg_start / bg_output / bg_list / bg_kill 工具定义
 ├─ embedded.js           内置 Niubash：下载/解压/多版本、检查更新、升级、回退、断点续传
 ├─ terminal.js           可选终端控制器集成：检测列表进入终端下拉 + 跟随当前选择

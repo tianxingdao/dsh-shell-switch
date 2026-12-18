@@ -26,6 +26,30 @@ All notable changes to this project are documented here. The format follows
   timeout and per-stream output cap belong to the official terminal executor
   only, and that dsh-shell-switch's own timeoutMs / maxOutputBytes are a
   separate setting.
+- Background jobs now register with the official DSH job registry when the
+  host provides `ctx.jobs`. `bg_start` uses the registry-issued id, so the
+  conversation panel, `job_output` / `job_kill`, completion notices, and the
+  stop button all see the same job as `bg_output` / `bg_kill` and the sidebar.
+  Jobs that survive a host restart are re-registered when their conversation
+  opens; owner teardown settles only the registry record and leaves the
+  detached process running. The registry's per-owner limit now surfaces as a
+  readable `bg_start` error. Without the registry the detached tools keep
+  working unchanged.
+- The official conversation panel keeps only the newest N finished jobs per
+  conversation (default 20, configurable on the Shell settings page; 0 keeps none).
+  Finished jobs with no log and quick successful one-shots are not recorded there,
+  and records from other producers are left alone. A normally completed job shows
+  the completed check mark; a nonzero exit remains failed.
+- The background-jobs section of the official conversation panel now starts
+  unfolded, and clicking one of this plugin's rows opens the sidebar's fullscreen
+  log (follow, search, copy command/log, download; Esc or ✕ to close) instead of
+  the small inline drawer. The redundant row-end chevron is hidden for those rows;
+  official native job rows keep their built-in expand.
+- When `dsh-better-sidebar` is installed, the official background-jobs heading
+  carries a **详情 / Details** control at the right edge of the heading row (beside
+  the drag handle); it opens the sidebar's Background jobs tab for the same
+  conversation, switches an already-open tab back to "this
+  conversation", and closes the session panel so the sidebar is unobstructed.
 
 ### Changed
 
