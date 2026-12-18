@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.5.0] — 2026-12-18
 
 ### Added
 
@@ -122,6 +122,12 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 
 - Closing Settings while the built-in Niubash download is running no longer loses it: the progress stays on the host, and reopening Settings shows the same download/extract progress (or the result, if it finished meanwhile) instead of going blank.
+- Changing a Shell settings preference (download source, sidebar-terminal following,
+  composer switch, official-panel retention, default sidebar filter) now returns the
+  saved state immediately instead of waiting for a shell rescan; the confirmation is
+  shown under that row and clears itself. Checking for updates shows a visible
+  "checking" line, and an up-to-date or freshly updated built-in Niubash is marked
+  `(最新)` next to the current version instead of showing a separate result line.
 - Background jobs that stop without producing a single log byte are no
   longer recorded: the record is removed from the job index and the panel
   (and `bg_list`), its empty log file is deleted, and zero-log records left
