@@ -53,12 +53,24 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- While an embedded Niubash install, update or rollback is in progress, the action row
+  shows only the button for that running operation; the other actions are hidden.
+- The Shell settings page adds a **Default sidebar job filter** dropdown (All / Running /
+  Failed, default All) that selects the filter the sidebar's background-jobs tab opens
+  with; the in-tab filter buttons still override it for the current view.
+- The Shell settings page puts the sandbox/pwsh caveats and the official-panel
+  retention rules into `!` hover/focus bubbles next to the Shell selector and the
+  official panel retention label; the sidebar-follow row names `(dsh-better-sidebar)`
+  and remains hidden without that plugin.
+- Sidebar background-job rows now show the actual command under the label (one line,
+  ellipsis, full text on hover) and no longer show the internal job id; pid, status
+  and elapsed time remain.
 - The Shell settings page is one page (no tabs) laid out like the host's own
   settings: a muted group heading over a rounded card of label/description rows
   with the control on the right, and switches instead of bare checkboxes. The
   groups are Shell (dropdown, Save, Advanced, Add manually, Rescan), Behaviour
   (sidebar-terminal following, the composer switch), Status details, Built-in
-  Niubash, and Notes and limits.
+  Niubash, and Plugin info.
 - The status card lists only the shell in effect and its path; the saved choice
   appears only when it differs from the effective one, so automatic mode is not
   reported as a discrepancy. Sandbox mode, fallback config and notes were
@@ -106,6 +118,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Closing Settings while the built-in Niubash download is running no longer loses it: the progress stays on the host, and reopening Settings shows the same download/extract progress (or the result, if it finished meanwhile) instead of going blank.
 - Background jobs that stop without producing a single log byte are no
   longer recorded: the record is removed from the job index and the panel
   (and `bg_list`), its empty log file is deleted, and zero-log records left

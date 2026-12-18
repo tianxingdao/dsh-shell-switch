@@ -11,6 +11,9 @@ window.__ModuleLoader__.load({
     const NS = 'settings.shell-switch';
     /** The id of the sidebar tab that shows this plugin's background jobs. */
     const JOBS_TAB_ID = 'dsh-shell-switch:jobs';
+    /** The status filters the sidebar's jobs tab can open with. */
+    const BG_DEFAULT_FILTERS = new Set(['all', 'running', 'failed']);
+    const normalizeJobFilter = (value) => (BG_DEFAULT_FILTERS.has(value) ? value : 'all');
 
     // Optional integration presence is reactive: better-sidebar may load after
     // this settings page is already mounted.
@@ -128,7 +131,8 @@ window.__ModuleLoader__.load({
       shellPageTitle: 'Shell selector (dsh-shell-switch)',
       shellPageHint: 'dsh-shell-switch supplies the bash tool on this host: choose the local shell it runs below.',
       limitsNote: 'and the Command timeout / Per-stream output cap on the Plugins → Terminal page belong to the official terminal executor only — this plugin has its own timeoutMs / maxOutputBytes.',
-      notesTitle: 'Notes and limits',
+      notesTitle: 'Plugin info',
+      infoMore: 'More information',
       caveatJoin: ' ',
       detailsTitle: 'Status details',
       groupShell: 'Shell',
@@ -176,7 +180,7 @@ window.__ModuleLoader__.load({
       reset: 'Use default',
       saved: 'Saved. The next bash command uses this shell.',
       resetDone: 'Reset to the deployment default.',
-      terminalFollow: 'New sidebar terminals follow this shell selection',
+      terminalFollow: 'New sidebar terminals follow this shell selection (dsh-better-sidebar)',
       terminalFollowSaved: 'Terminal following preference saved.',
       terminalFollowFailed: 'Could not save the terminal preference',
       manualAdd: 'Add manually',
@@ -280,6 +284,7 @@ window.__ModuleLoader__.load({
       bgOfficialRetainHint: 'Per conversation, the official session panel keeps only the newest N finished jobs registered by this plugin. Older finished records are removed from the official registry; the sidebar history is unaffected. Jobs with no log and quick one-shot successes are not kept. 0 keeps no finished jobs. Running jobs are never touched.',
       bgOfficialRetainUnit: 'jobs',
       bgOfficialRetainSaved: 'Official panel retention updated.',
+      bgDefaultFilter: 'Default sidebar job filter',
       bgFollowOn: 'Following',
       bgFollowOff: 'Follow',
       bgFollowHint: 'Auto-scroll to the newest output',
@@ -313,7 +318,8 @@ window.__ModuleLoader__.load({
       shellPageTitle: 'Shell 选择器（dsh-shell-switch）',
       shellPageHint: '本机实际的 bash 工具由 dsh-shell-switch 提供：在下面选择它运行的本地 shell。',
       limitsNote: '而插件 → 终端 页的「命令超时」「单流输出上限」只作用于官方终端执行器，本插件另有自己的 timeoutMs / maxOutputBytes。',
-      notesTitle: '提示与限制',
+      notesTitle: '插件信息',
+      infoMore: '更多说明',
       // Chinese clauses already end in punctuation; a space would show as a gap.
       caveatJoin: '',
       detailsTitle: '状态详情',
@@ -362,7 +368,7 @@ window.__ModuleLoader__.load({
       reset: '恢复默认',
       saved: '已保存，下一条 bash 命令将使用该 shell。',
       resetDone: '已恢复为部署默认值。',
-      terminalFollow: '新建侧边终端跟随这里的 Shell 选择',
+      terminalFollow: '新建侧边终端跟随这里的 Shell 选择(dsh-better-sidebar)',
       terminalFollowSaved: '终端跟随设置已保存。',
       terminalFollowFailed: '终端跟随设置保存失败',
       manualAdd: '手动添加',
@@ -466,6 +472,7 @@ window.__ModuleLoader__.load({
       bgOfficialRetainHint: '每个会话的官方会话面板只保留最近 N 条本插件登记的已结束任务；更早的记录会从官方登记中移除，侧栏历史不受影响。无日志和快速结束的一次性命令不保留；运行中的任务不受影响。0 表示不保留已结束任务。',
       bgOfficialRetainUnit: '条',
       bgOfficialRetainSaved: '官方面板保留数量已保存。',
+      bgDefaultFilter: '后台任务侧栏默认查看',
       bgFollowOn: '跟随最新',
       bgFollowOff: '跟随',
       bgFollowHint: '自动滚动到最新输出',
@@ -593,6 +600,24 @@ window.__ModuleLoader__.load({
       srowTitle: { fontSize: '13px', lineHeight: 1.5, color: 'var(--dsw-alias-label-primary)' },
       srowDesc: { fontSize: '12px', lineHeight: 1.5, color: 'var(--dsw-alias-label-secondary)' },
       srowControl: { display: 'flex', alignItems: 'center', gap: '8px', flex: '0 0 auto' },
+      formLabelRow: { display: 'inline-flex', alignItems: 'center', gap: '5px' },
+      tipIcon: {
+        display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+        width: '15px', height: '15px', borderRadius: '50%',
+        border: '1px solid var(--dsw-alias-border-l2)',
+        color: 'var(--dsw-alias-label-secondary)',
+        fontSize: '10px', fontWeight: 700, lineHeight: 1,
+        cursor: 'help', userSelect: 'none', flex: '0 0 auto',
+      },
+      tipBubble: {
+        position: 'fixed', zIndex: 2147483000, padding: '9px 11px',
+        borderRadius: '9px', border: '1px solid var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-bg-layer-2)',
+        color: 'var(--dsw-alias-label-primary)',
+        boxShadow: '0 8px 28px rgba(0, 0, 0, 0.18)',
+        fontSize: '12px', lineHeight: 1.65, whiteSpace: 'normal',
+        pointerEvents: 'none',
+      },
       pill: {
         display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '6px 12px',
         borderRadius: '8px', border: 'none', background: 'rgba(127, 127, 127, 0.14)',
@@ -605,6 +630,11 @@ window.__ModuleLoader__.load({
         width: '72px', boxSizing: 'border-box', padding: '6px 8px', borderRadius: '8px',
         border: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-layer-1)',
         color: 'var(--dsw-alias-label-primary)', fontSize: '13px', textAlign: 'right',
+      },
+      filterSelect: {
+        minWidth: '104px', boxSizing: 'border-box', padding: '6px 8px', borderRadius: '8px',
+        border: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-layer-1)',
+        color: 'var(--dsw-alias-label-primary)', fontSize: '13px',
       },
       switch: { position: 'relative', display: 'inline-flex', width: '36px', height: '20px', flex: '0 0 auto', cursor: 'pointer' },
       switchInput: { position: 'absolute', inset: 0, width: '100%', height: '100%', margin: 0, opacity: 0, cursor: 'pointer' },
@@ -769,6 +799,55 @@ window.__ModuleLoader__.load({
         h('span', { style: styles.valueCell }, props.value ?? '—'));
     }
 
+    /** A circled exclamation mark whose hint shows in a hover/focus bubble. */
+    function InfoTip(props) {
+      const { text, label } = props;
+      const [open, setOpen] = React.useState(false);
+      const [pos, setPos] = React.useState(null);
+      React.useEffect(() => {
+        if (!open) return undefined;
+        const hide = () => setOpen(false);
+        window.addEventListener('resize', hide);
+        // Capture catches the settings panel's own scroller as well.
+        window.addEventListener('scroll', hide, true);
+        return () => {
+          window.removeEventListener('resize', hide);
+          window.removeEventListener('scroll', hide, true);
+        };
+      }, [open]);
+      const show = (event) => {
+        if (typeof window === 'undefined') return;
+        const rect = event.currentTarget.getBoundingClientRect();
+        const width = Math.min(380, Math.max(220, window.innerWidth - 24));
+        const left = Math.max(12, Math.min(rect.left + rect.width / 2 - width / 2, window.innerWidth - width - 12));
+        // Prefer below; near the bottom of the window, grow upward instead.
+        setPos(window.innerHeight - rect.bottom > 190
+          ? { left, width, top: rect.bottom + 8 }
+          : { left, width, bottom: window.innerHeight - rect.top + 8 });
+        setOpen(true);
+      };
+      const hide = () => setOpen(false);
+      const bubble = open && pos !== null
+        ? ReactDOM.createPortal(h('div', {
+          role: 'tooltip',
+          'data-dsh-switch-info-tip': '',
+          style: { ...styles.tipBubble, ...pos },
+        }, text), document.body)
+        : null;
+      return h(React.Fragment, null,
+        h('span', {
+          role: 'img',
+          tabIndex: 0,
+          'aria-label': `${label}: ${text}`,
+          style: styles.tipIcon,
+          onMouseEnter: show,
+          onMouseLeave: hide,
+          onFocus: show,
+          onBlur: hide,
+        }, '!'),
+        bubble);
+    }
+
     /** The Shell selector page registered into the Settings panel. */
     function ShellSection(props) {
       const t = typeof props.t === 'function' ? props.t : (key) => key;
@@ -793,6 +872,9 @@ window.__ModuleLoader__.load({
       const [embCheck, setEmbCheck] = React.useState(null);
       const [embOp, setEmbOp] = React.useState(null);
       const [embProgress, setEmbProgress] = React.useState(null);
+      // The polling timer of a running install/update, so closing the
+      // Settings page stops it and a remount can start a fresh one.
+      const embPollRef = React.useRef(null);
       const [manualPath, setManualPath] = React.useState('');
       const [manualAddOpen, setManualAddOpen] = React.useState(false);
       // Text while editing: an empty field must stay empty instead of jumping
@@ -835,14 +917,56 @@ window.__ModuleLoader__.load({
       };
  
       /** Poll the host progress endpoint while a long embedded op runs; returns a stop function. */
-      const pollEmbProgress = (op) => {
+      const pollEmbProgress = (op, onFinish) => {
+        let finished = false;
         const timer = setInterval(async () => {
+          if (finished) return;
           try {
             const res = await request('/embedded/progress');
-            if (res.progress !== null && res.progress?.op === op) setEmbProgress(res.progress);
+            const job = res?.job;
+            if (job && job.op === op) {
+              if (job.progress) setEmbProgress(job.progress);
+              if (job.running === false) {
+                finished = true;
+                clearInterval(timer);
+                if (typeof onFinish === 'function') onFinish(job.result ?? null);
+              }
+            }
           } catch { /* best-effort: the install itself keeps going */ }
         }, 500);
-        return () => clearInterval(timer);
+        return () => { finished = true; clearInterval(timer); };
+      };
+
+      /** Start an embedded progress poll and remember it for unmount cleanup. */
+      const startEmbPoll = (op, onFinish) => {
+        embPollRef.current?.();
+        let stop = null;
+        stop = pollEmbProgress(op, (result) => {
+          if (embPollRef.current === stop) embPollRef.current = null;
+          if (typeof onFinish === 'function') onFinish(result);
+        });
+        embPollRef.current = stop;
+        return stop;
+      };
+
+      /** Apply an install/update outcome to the page (message, update check, state). */
+      const showEmbOutcome = async (op, result) => {
+        if (op === 'install') {
+          setEmbMsg(result?.ok === true
+            ? `${t('embInstalled')}${result.path ? `：${result.path}` : ''}`
+            : `${t('embFailed')}：${result?.error ?? ''}`);
+          await load(true);
+          return;
+        }
+        if (op === 'update') {
+          if (result?.ok === true) {
+            setEmbMsg(`${t('embUpdated')}：v${result.version}${result.previous ? `（${t('embCurrent')} ${result.previous}）` : ''}`);
+            setEmbCheck({ status: 'up-to-date', current: result.version, latest: result.version });
+            await load(true);
+          } else {
+            setEmbMsg(`${t('embFailed')}：${result?.error ?? ''}`);
+          }
+        }
       };
  
       /** Install or remove the embedded Niubash, then refresh the shell list. */
@@ -851,7 +975,7 @@ window.__ModuleLoader__.load({
         setError(null);
         setEmbMsg(null);
         // Only the install (download+extract) is long enough to be worth polling.
-        const stopPoll = action === 'install' ? pollEmbProgress('install') : null;
+        const stopPoll = action === 'install' ? startEmbPoll('install') : null;
         try {
           const res = await request(`/embedded/${action}`, {
             method: 'POST',
@@ -859,15 +983,15 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({}),
           });
           if (action === 'install') {
-            setEmbMsg(res.ok ? `${t('embInstalled')}${res.path ? `：${res.path}` : ''}` : `${t('embFailed')}：${res.error ?? ''}`);
+            await showEmbOutcome('install', res);
           } else {
             setEmbMsg(t('embRemoved'));
+            await load(true);
           }
-          await load(true);
         } catch (failure) {
           setEmbMsg(`${t('embFailed')}：${failure.message}`);
         } finally {
-          if (stopPoll !== null) { stopPoll(); setEmbProgress(null); }
+          if (stopPoll !== null) { stopPoll(); if (embPollRef.current === stopPoll) embPollRef.current = null; setEmbProgress(null); }
           setEmbBusy(false);
         }
       };
@@ -894,24 +1018,19 @@ window.__ModuleLoader__.load({
       const updateEmb = async () => {
         setEmbOp('update');
         setEmbMsg(null);
-        const stopPoll = pollEmbProgress('update');
+        const stopPoll = startEmbPoll('update');
         try {
           const res = await request('/embedded/update', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({}),
           });
-          if (res.ok) {
-            setEmbMsg(`${t('embUpdated')}：v${res.version}${res.previous ? `（${t('embCurrent')} ${res.previous}）` : ''}`);
-            setEmbCheck({ status: 'up-to-date', current: res.version, latest: res.version });
-            await load(true);
-          } else {
-            setEmbMsg(`${t('embFailed')}：${res.error ?? ''}`);
-          }
+          await showEmbOutcome('update', res);
         } catch (failure) {
           setEmbMsg(`${t('embFailed')}：${failure.message}`);
         } finally {
           stopPoll();
+          if (embPollRef.current === stopPoll) embPollRef.current = null;
           setEmbProgress(null);
           setEmbOp(null);
         }
@@ -992,6 +1111,40 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => { load(false); }, [load]);
 
+      // Settings can be closed while an install/update is still running on the
+      // host. On mount, pick the running job up again (or show the outcome of
+      // one that finished a moment ago) so closing the page hides nothing.
+      React.useEffect(() => {
+        let cancelled = false;
+        void (async () => {
+          try {
+            const res = await request('/embedded/progress');
+            const job = res?.job;
+            if (cancelled || job === null || job === undefined) return;
+            if (job.running === true && (job.op === 'update' || job.op === 'install')) {
+              if (job.op === 'install') setEmbBusy(true);
+              else setEmbOp('update');
+              setEmbProgress(job.progress ?? { op: job.op, phase: 'download-start' });
+              startEmbPoll(job.op, async (result) => {
+                if (cancelled) return;
+                await showEmbOutcome(job.op, result);
+                if (cancelled) return;
+                setEmbProgress(null);
+                setEmbBusy(false);
+                setEmbOp(null);
+              });
+            } else if (typeof job.finishedAt === 'number' && Date.now() - job.finishedAt < 300000) {
+              await showEmbOutcome(job.op, job.result);
+            }
+          } catch { /* the page still works without restoring an old job */ }
+        })();
+        return () => {
+          cancelled = true;
+          embPollRef.current?.();
+          embPollRef.current = null;
+        };
+      }, []);
+
       // Keep the field in sync with a host reply (first load, another tab,
       // or the save that just completed). An unchanged value leaves an edit
       // in progress alone.
@@ -1008,6 +1161,8 @@ window.__ModuleLoader__.load({
           mounted.current = false;
           if (retryTimer.current !== null) clearTimeout(retryTimer.current);
           retryTimer.current = null;
+          embPollRef.current?.();
+          embPollRef.current = null;
         };
       }, []);
 
@@ -1184,6 +1339,29 @@ window.__ModuleLoader__.load({
         } catch (failure) {
           setError(`${t('saveFailed')}：${failure.message}`);
           setOfficialRetainDraft(String(saved));
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      // The sidebar jobs tab opens with this filter; the manual filter buttons
+      // inside the tab still override it for the current view.
+      const saveBgDefaultFilter = async (value) => {
+        const nextValue = normalizeJobFilter(value);
+        if (nextValue === normalizeJobFilter(state?.ui?.bgDefaultFilter)) return;
+        setBusy(true);
+        setError(null);
+        setMessage(null);
+        try {
+          const next = await request('/ui', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ bgDefaultFilter: nextValue }),
+          });
+          setState(next);
+          publishState(next);
+        } catch (failure) {
+          setError(`${t('saveFailed')}：${failure.message}`);
         } finally {
           setBusy(false);
         }
@@ -1410,6 +1588,14 @@ window.__ModuleLoader__.load({
             `${error !== null ? '!' : '✓'} ${error !== null ? error : message}`)
           : null);
 
+      // Behaviour caveats: kept next to the control they qualify (the Shell
+      // selector) rather than as a wall of text at the bottom of the page.
+      const caveats = [
+        t('sandboxHint'),
+        state.pwsh?.hidden === true ? t('pwshHiddenNote') : null,
+        t('limitsNote'),
+      ].filter(Boolean).join(t('caveatJoin'));
+
       const shellSection = h('div', { style: styles.stack },
         h('h3', { style: styles.groupTitle }, t('groupShell')),
         // One block, not one row per action: choosing a shell, saving it and
@@ -1417,7 +1603,9 @@ window.__ModuleLoader__.load({
         // five rows put Save a row away from the dropdown it saves and made a
         // single decision look like five unrelated settings.
         card(h('div', { style: styles.formBlock },
-          h('label', { style: styles.formLabel, htmlFor: 'shell-switch-select' }, t('shell')),
+          h('div', { style: styles.formLabelRow },
+            h('label', { style: styles.formLabel, htmlFor: 'shell-switch-select' }, t('shell')),
+            h(InfoTip, { text: caveats, label: t('infoMore') })),
           h('select', {
             id: 'shell-switch-select',
             style: styles.selectFull,
@@ -1512,7 +1700,11 @@ window.__ModuleLoader__.load({
       }
       behaviorRows.push(row('composer', t('composerPickerToggle'), null,
         toggleSwitch(state.ui?.composerPicker !== false, toggleComposerPicker, busy), behaviorRows.length === 0));
-      behaviorRows.push(row('official-retain', t('bgOfficialRetain'), t('bgOfficialRetainHint'),
+      behaviorRows.push(row('official-retain',
+        h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
+          t('bgOfficialRetain'),
+          h(InfoTip, { text: t('bgOfficialRetainHint'), label: t('infoMore') })),
+        null,
         h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
           h('input', {
             type: 'number',
@@ -1523,12 +1715,24 @@ window.__ModuleLoader__.load({
             disabled: busy,
             style: styles.retainInput,
             'aria-label': t('bgOfficialRetain'),
-            title: t('bgOfficialRetainHint'),
             onChange: (event) => setOfficialRetainDraft(event.target.value),
             onBlur: () => { void saveOfficialRetain(); },
             onKeyDown: (event) => { if (event.key === 'Enter') event.currentTarget.blur(); },
           }),
           h('span', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } }, t('bgOfficialRetainUnit')))));
+      if (betterSidebar) {
+        behaviorRows.push(row('bg-default-filter', t('bgDefaultFilter'), null,
+          h('select', {
+            style: styles.filterSelect,
+            value: normalizeJobFilter(state.ui?.bgDefaultFilter),
+            disabled: busy,
+            'aria-label': t('bgDefaultFilter'),
+            onChange: (event) => { void saveBgDefaultFilter(event.target.value); },
+          },
+            [['all', 'bgFilterAll'], ['running', 'bgFilterRunning'], ['failed', 'bgFilterFailed']].map(
+              ([value, key]) => h('option', { key: value, value }, t(key)),
+            ))));
+      }
 
       const behaviorSection = h('div', { style: styles.stack },
         h('h3', { style: styles.groupTitle }, t('groupBehavior')),
@@ -1555,6 +1759,82 @@ window.__ModuleLoader__.load({
           }))))
         : null;
 
+      // While an install, update or rollback runs, the row keeps only the
+      // button for that operation; the other actions would be misleading
+      // (or fail with "another operation is already running").
+      const embUpdateButton = (running) => h('button', {
+        key: 'update',
+        type: 'button',
+        style: { ...styles.pill, ...styles.pillPrimary },
+        disabled: running,
+        onClick: updateEmb,
+      }, running ? t('embUpdating') : `${t('embUpdate')} → v${embCheck.latest}`);
+      const embRollbackButton = (running) => h('button', {
+        key: 'rollback',
+        type: 'button',
+        style: styles.pill,
+        disabled: running || embOp !== null,
+        onClick: rollbackEmb,
+      }, running
+        ? t('embRollingBack')
+        : embRollbackTarget === null ? t('embRollback') : `${t('embRollback')} → v${embRollbackTarget}`);
+      const embButtons = [];
+      if (embBusy || embOp !== null) {
+        if (embOp === 'update') {
+          embButtons.push(embUpdateButton(true));
+        } else if (embOp === 'rollback') {
+          embButtons.push(embRollbackButton(true));
+        } else if (embInfo.installed === true) {
+          embButtons.push(h('button', {
+            key: 'remove',
+            type: 'button',
+            style: styles.pill,
+            disabled: true,
+            onClick: () => embeddedAction('remove'),
+          }, t('embWorking')));
+        } else {
+          embButtons.push(h('button', {
+            key: 'install',
+            type: 'button',
+            style: { ...styles.pill, ...styles.pillPrimary },
+            disabled: true,
+            onClick: () => embeddedAction('install'),
+          }, t('embWorking')));
+        }
+      } else {
+        embButtons.push(embInfo.installed === true
+          ? h('button', {
+            key: 'remove',
+            type: 'button',
+            style: styles.pill,
+            onClick: () => embeddedAction('remove'),
+          }, t('embRemove'))
+          : h('button', {
+            key: 'install',
+            type: 'button',
+            style: { ...styles.pill, ...styles.pillPrimary },
+            onClick: () => embeddedAction('install'),
+          }, t('embInstall')));
+        // Update controls only make sense once installed.
+        if (embInfo.installed === true) {
+          embButtons.push(h('button', {
+            key: 'check',
+            type: 'button',
+            style: styles.pill,
+            disabled: embCheck === 'busy',
+            onClick: checkEmbUpdate,
+          }, embCheck === 'busy' ? t('embChecking') : t('embCheck')));
+          // Update when a newer version is known; roll back when an older
+          // one is retained. The button names its target version.
+          if (embCheck !== null && embCheck !== 'busy' && embCheck.status === 'update-available') {
+            embButtons.push(embUpdateButton(false));
+          }
+          if (Array.isArray(embInfo.versions) && embInfo.versions.length > 1) {
+            embButtons.push(embRollbackButton(false));
+          }
+        }
+      }
+
       // Built-in Niubash: part of choosing a shell, so it stays on this page.
       const embeddedSection = embInfo !== null && embInfo.supported === true
         ? h('div', { style: styles.stack },
@@ -1564,55 +1844,7 @@ window.__ModuleLoader__.load({
               embInfo.installed === true ? null : t('embStateMissing'),
               h('span', { style: { ...styles.srowTitle, color: 'var(--dsw-alias-label-secondary)' } }, `v${embInfo.version}`),
               true),
-            row('emb-actions', t('embActions'), null, [
-              embInfo.installed === true
-                ? h('button', {
-                  key: 'remove',
-                  type: 'button',
-                  style: styles.pill,
-                  disabled: embBusy,
-                  onClick: () => embeddedAction('remove'),
-                }, embBusy ? t('embWorking') : t('embRemove'))
-                : h('button', {
-                  key: 'install',
-                  type: 'button',
-                  style: { ...styles.pill, ...styles.pillPrimary },
-                  disabled: embBusy,
-                  onClick: () => embeddedAction('install'),
-                }, embBusy ? t('embWorking') : t('embInstall')),
-              // Update controls only make sense once installed.
-              embInfo.installed === true
-                ? h('button', {
-                  key: 'check',
-                  type: 'button',
-                  style: styles.pill,
-                  disabled: embCheck === 'busy' || embOp !== null,
-                  onClick: checkEmbUpdate,
-                }, embCheck === 'busy' ? t('embChecking') : t('embCheck'))
-                : null,
-              // Update when a newer version is known; roll back when an older
-              // one is retained. The button names its target version.
-              embInfo.installed === true && embCheck !== null && embCheck !== 'busy' && embCheck.status === 'update-available'
-                ? h('button', {
-                  key: 'update',
-                  type: 'button',
-                  style: { ...styles.pill, ...styles.pillPrimary },
-                  disabled: embOp !== null,
-                  onClick: updateEmb,
-                }, embOp === 'update' ? t('embUpdating') : `${t('embUpdate')} → v${embCheck.latest}`)
-                : null,
-              embInfo.installed === true && Array.isArray(embInfo.versions) && embInfo.versions.length > 1
-                ? h('button', {
-                  key: 'rollback',
-                  type: 'button',
-                  style: styles.pill,
-                  disabled: embOp !== null,
-                  onClick: rollbackEmb,
-                }, embOp === 'rollback'
-                  ? t('embRollingBack')
-                  : embRollbackTarget === null ? t('embRollback') : `${t('embRollback')} → v${embRollbackTarget}`)
-                : null,
-            ]),
+            row('emb-actions', t('embActions'), null, embButtons),
             // Only the inconclusive outcomes get a line: an available update is
             // already spelled out on the button that performs it.
             embCheck !== null && embCheck !== 'busy' && embCheck.status !== 'update-available'
@@ -1637,13 +1869,7 @@ window.__ModuleLoader__.load({
       // for the behaviour caveats (the pwsh clause is dropped where the tool is
       // not hidden, so the sentence never claims something untrue) and one row
       // for the settings file, which is a fact to look up rather than a caveat.
-      const caveats = [
-        t('sandboxHint'),
-        state.pwsh?.hidden === true ? t('pwshHiddenNote') : null,
-        t('limitsNote'),
-      ].filter(Boolean).join(t('caveatJoin'));
       const noteLines = [
-        caveats,
         `${t('settingsFile')}：${state.settingsFile}`,
       ].filter(Boolean);
       const notesSection = h('div', { style: styles.stack },
@@ -2045,6 +2271,7 @@ window.__ModuleLoader__.load({
       dot: (tone) => ({ width: '8px', height: '8px', borderRadius: '50%', flex: '0 0 auto', marginTop: '6px', background: tone }),
       jobMain: { flex: '1 1 220px', minWidth: 0, display: 'grid', gap: '2px' },
       label: { fontSize: '13px', lineHeight: '1.5', color: 'var(--dsw-alias-label-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      command: { fontSize: '11.5px', lineHeight: '1.5', color: 'var(--dsw-alias-label-secondary)', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
       meta: { fontSize: '11.5px', lineHeight: '1.5', color: 'var(--dsw-alias-label-secondary)', display: 'inline-flex', alignItems: 'center', flexWrap: 'wrap', columnGap: '8px', rowGap: '2px', minWidth: 0 },
       metaParts: { color: 'var(--dsw-alias-label-tertiary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 },
       metaStatus: { fontWeight: 600, whiteSpace: 'nowrap' },
@@ -2800,7 +3027,32 @@ window.__ModuleLoader__.load({
         }
       };
       const [view, setView] = React.useState('session'); // 'session' | 'all'
-      const [jobFilter, setJobFilter] = React.useState('all'); // 'all' | 'running' | 'failed'
+      // The configured default is the opening filter; the shell settings page
+      // owns it. Read the cached state for an immediate first paint, then
+      // refresh from the host and follow every publish (including a save made
+      // in the settings page while this tab is already open).
+      const [shellUi, setShellUi] = React.useState(readStateCache);
+      useStateSubscription(setShellUi);
+      const defaultJobFilter = normalizeJobFilter(shellUi?.ui?.bgDefaultFilter);
+      const [jobFilter, setJobFilter] = React.useState(
+        () => normalizeJobFilter(readStateCache()?.ui?.bgDefaultFilter),
+      ); // 'all' | 'running' | 'failed'
+      const filterTouched = React.useRef(false);
+      const appliedDefaultJobFilter = React.useRef(defaultJobFilter);
+      React.useEffect(() => {
+        if (appliedDefaultJobFilter.current === defaultJobFilter) return;
+        appliedDefaultJobFilter.current = defaultJobFilter;
+        if (!filterTouched.current) setJobFilter(defaultJobFilter);
+      }, [defaultJobFilter]);
+      React.useEffect(() => {
+        let active = true;
+        // No settings page visit yet means no cached payload; ask the host once.
+        // Publishing the reply seeds every other view too.
+        void request('/state').then((next) => {
+          if (active) publishState(next);
+        }).catch(() => {});
+        return () => { active = false; };
+      }, []);
       const [data, setData] = React.useState(null); // { active, groups, total } or { jobs }
       const [error, setError] = React.useState(null);
       const [expanded, setExpanded] = React.useState(() => new Set());
@@ -2835,11 +3087,14 @@ window.__ModuleLoader__.load({
           const target = event?.detail?.sessionId;
           if (typeof target !== 'string' || target !== sessionId) return;
           setView('session');
-          setJobFilter('all');
+          // The Details shortcut is an explicit "open the sidebar list", so it
+          // uses the configured default filter for this conversation.
+          filterTouched.current = false;
+          setJobFilter(defaultJobFilter);
         };
         window.addEventListener('dsh-shell-switch:show-session-jobs', onShow);
         return () => window.removeEventListener('dsh-shell-switch:show-session-jobs', onShow);
-      }, [sessionId]);
+      }, [sessionId, defaultJobFilter]);
       /** Split a job list into what the panel shows and what it hides. */
       const splitQuick = (jobs) => {
         if (!Array.isArray(jobs)) return { visible: [], hidden: 0, quickCount: 0 };
@@ -3051,12 +3306,12 @@ window.__ModuleLoader__.load({
         const options = opts ?? {};
         const isOpen = openLog === job.id;
         const live = job.status === 'running' || job.status === 'stopping' || job.status === 'orphan';
-        const shortId = String(job.id ?? '').replace(/^bg-/, '');
         const neutralParts = [];
-        if (shortId) neutralParts.push(`#${shortId}`);
         if (job.pid) neutralParts.push(`pid ${job.pid}`);
         if (job.promoted) neutralParts.push(t('bgPromoted'));
         const neutral = neutralParts.join(' · ');
+        const commandText = typeof job.command === 'string' ? job.command.trim() : '';
+        const showCommand = commandText.length > 0 && commandText !== String(job.label ?? '').trim();
         const status = statusLabel(job);
         const duration = elapsed(job.startedAt, job.endedAt);
         const tone = statusTone(job);
@@ -3066,6 +3321,7 @@ window.__ModuleLoader__.load({
             h('span', { style: jobStyles.dot(tone), title: status }),
             h('div', { style: jobStyles.jobMain },
               h('span', { style: jobStyles.label, title: job.command ?? job.label }, job.label),
+              showCommand ? h('span', { style: jobStyles.command, title: commandText }, commandText) : null,
               h('span', { style: jobStyles.meta, title: meta },
                 neutral ? h('span', { style: jobStyles.metaParts }, neutral) : null,
                 h('span', { style: { ...jobStyles.metaStatus, color: tone } }, status),
@@ -3257,7 +3513,10 @@ window.__ModuleLoader__.load({
                 key, type: 'button',
                 style: jobStyles.segBtn(jobFilter === key),
                 'aria-pressed': jobFilter === key,
-                onClick: () => setJobFilter(key),
+                onClick: () => {
+                  filterTouched.current = true;
+                  setJobFilter(key);
+                },
               }, t(label)))),
           view === 'all' && collapsibleKeys.length > 0
             ? h('button', { type: 'button', className: 'dsh-sw-act', style: jobStyles.toolBtn, onClick: toggleAllGroups }, anyCollapsed ? t('bgExpandAll') : t('bgCollapseAll'))

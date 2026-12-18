@@ -295,6 +295,17 @@ function selectionFile() {
   return path.join(home, SETTINGS_FILE);
 }
 
+/** The status filters the sidebar's background-jobs tab can open with. */
+const BG_DEFAULT_FILTERS = new Set(['all', 'running', 'failed']);
+/**
+ * Clamp a stored default-filter preference.
+ * @param {unknown} value - the stored value.
+ * @returns {'all' | 'running' | 'failed'} a valid filter (default all).
+ */
+function normalizeBgDefaultFilter(value) {
+  return BG_DEFAULT_FILTERS.has(value) ? value : 'all';
+}
+
 let storeCache = { at: -1, value: null };
 
 /**
@@ -322,6 +333,7 @@ function readStore() {
   let autoCleanup;
   let autoCleanupKeep;
   let officialRetain;
+  let bgDefaultFilter = 'all';
   if (stamp !== 0) {
     try {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -352,11 +364,12 @@ function readStore() {
       if (typeof parsed?.autoCleanup === 'boolean') autoCleanup = parsed.autoCleanup;
       if (Number.isFinite(parsed?.autoCleanupKeep)) autoCleanupKeep = Math.max(0, Math.floor(parsed.autoCleanupKeep));
       if (Number.isFinite(parsed?.officialRetain)) officialRetain = normalizeOfficialRetain(parsed.officialRetain);
+      if (BG_DEFAULT_FILTERS.has(parsed?.bgDefaultFilter)) bgDefaultFilter = parsed.bgDefaultFilter;
     } catch {
       // A corrupt file behaves like an empty one.
     }
   }
-  storeCache = { at: stamp, value: { shell, customPaths, shellConfigs, followTerminal, composerPicker, autoCleanup, autoCleanupKeep, officialRetain } };
+  storeCache = { at: stamp, value: { shell, customPaths, shellConfigs, followTerminal, composerPicker, autoCleanup, autoCleanupKeep, officialRetain, bgDefaultFilter } };
   return storeCache.value;
 }
 
@@ -389,6 +402,7 @@ function writeStore(patch) {
   if (typeof next.autoCleanup === 'boolean') payload.autoCleanup = next.autoCleanup;
   if (Number.isFinite(next.autoCleanupKeep)) payload.autoCleanupKeep = Math.max(0, Math.floor(next.autoCleanupKeep));
   if (Number.isFinite(next.officialRetain)) payload.officialRetain = normalizeOfficialRetain(next.officialRetain);
+  payload.bgDefaultFilter = normalizeBgDefaultFilter(next.bgDefaultFilter);
   const file = selectionFile();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
@@ -999,6 +1013,38 @@ let embeddedUpdateState = { status: 'unknown', at: 0 };
 // The Settings page polls GET /embedded/progress while a long install is
 // in flight, because the POST itself only answers once it is finished.
 let embeddedProgress = null;
+// The latest embedded install/update, kept after it settles so a Settings
+// page reopened mid-operation can pick the progress (or the outcome) up again.
+// `job` is null until the first operation in this host process.
+let embeddedJob = null;
+
+/** Start tracking an embedded install/update; null means one is already running. */
+function beginEmbeddedJob(op) {
+  if (embeddedJob !== null && embeddedJob.running) return null;
+  embeddedJob = {
+    op,
+    startedAt: Date.now(),
+    finishedAt: null,
+    running: true,
+    progress: null,
+    result: null,
+  };
+  embeddedProgress = null;
+  return embeddedJob;
+}
+
+/** Record a progress event on the host and on the running job. */
+function noteEmbeddedProgress(event) {
+  embeddedProgress = { ...event, at: Date.now() };
+  if (embeddedJob !== null && embeddedJob.running) embeddedJob.progress = embeddedProgress;
+}
+
+/** Mark a tracked job settled, keeping its result for a client that reopens. */
+function finishEmbeddedJob(job, result) {
+  job.running = false;
+  job.finishedAt = Date.now();
+  job.result = result;
+}
 
 /**
  * The embedded Niubash as a picker entry, or undefined when disabled / the
@@ -2200,6 +2246,7 @@ async function statePayload(ctx, config, refresh, settle = false) {
     ui: {
       composerPicker: readStore().composerPicker !== false,
       officialRetain: backgroundConfig(config).officialRetain,
+      bgDefaultFilter: normalizeBgDefaultFilter(readStore().bgDefaultFilter),
     },
     sandbox: policy ?? null,
     settingsFile: selectionFile(),
@@ -2322,25 +2369,32 @@ function registerRoutes(ctx, config) {
         }
         if (req.method === 'GET' && tail === '/embedded/progress') {
           // Live progress of an in-flight install/update (or the tail of the
-          // last one until the page navigates away). Read-only, so it stays
-          // behind the same-origin check above like every other route.
-          return json(res, 200, { ok: true, progress: embeddedProgress });
+          // last one until the page navigates away). `job` carries the running
+          // flag and the final result so a reopened Settings page resumes the
+          // same operation instead of losing it. Read-only, so it stays behind
+          // the same-origin check above like every other route.
+          return json(res, 200, { ok: true, progress: embeddedProgress, job: embeddedJob });
         }
         if (req.method === 'POST' && tail === '/embedded/install') {
           if (!String(req.headers['content-type'] ?? '').toLowerCase().includes('application/json')) {
             return json(res, 415, { ok: false, error: 'content-type must be application/json' });
           }
-          const result = await installEmbedded({
-            baseUrl: embeddedOptions.baseUrl || undefined,
-            debug: (...p) => debug('embedded', ...p),
-            onEvent: (event) => {
+          const job = beginEmbeddedJob('install');
+          if (job === null) return json(res, 409, { ok: false, error: 'another embedded operation is already running' });
+          let result;
+          try {
+            result = await installEmbedded({
+              baseUrl: embeddedOptions.baseUrl || undefined,
+              debug: (...p) => debug('embedded', ...p),
               // Forward progress to the polling endpoint. An HTTP reply is
               // single-shot, so intermediate JSON written to the same res 
               // would corrupt the final result; a poll keeps the channel clean.
-              embeddedProgress = { ...event, at: Date.now() };
-            },
-          });
-          if (result.ok) { discovery = { at: 0, shells: [] }; embeddedUpdateState = { status: 'unknown', at: Date.now() }; }
+              onEvent: noteEmbeddedProgress,
+            });
+            if (result.ok) { discovery = { at: 0, shells: [] }; embeddedUpdateState = { status: 'unknown', at: Date.now() }; }
+          } finally {
+            finishEmbeddedJob(job, result ?? { ok: false, error: 'install aborted' });
+          }
           return json(res, result.ok ? 200 : 500, result);
         }
         if (req.method === 'POST' && tail === '/embedded/check') {
@@ -2353,37 +2407,51 @@ function registerRoutes(ctx, config) {
           if (!String(req.headers['content-type'] ?? '').toLowerCase().includes('application/json')) {
             return json(res, 415, { ok: false, error: 'content-type must be application/json' });
           }
-          let body = {};
-          try { body = await readJson(req); } catch { body = {}; }
-          // Resolve the target tag: explicit body.tag, else re-check for latest.
-          let target = typeof body?.tag === 'string' ? body.tag : undefined;
-          if (target === undefined) {
-            const checked = await checkUpdate({ apiBase: embeddedOptions.releasesApi || undefined });
-            if (checked.status !== 'update-available' || typeof checked.latest !== 'string') {
-              return json(res, 400, { ok: false, error: checked.status === 'up-to-date' ? 'already up to date' : (checked.error ?? 'no newer version found') });
-            }
-            target = checked.latest;
+          if (embeddedJob !== null && embeddedJob.running) {
+            return json(res, 409, { ok: false, error: 'another embedded operation is already running' });
           }
-          const result = await updateEmbedded(target, {
-            baseUrl: embeddedOptions.baseUrl || undefined,
-            keep: 1,
-            debug: (...p) => debug('embedded', ...p),
-            onEvent: (event) => {
+          // Track the job before the target lookup, so a Settings page reopened
+          // during the lookup already sees this operation as running.
+          const job = beginEmbeddedJob('update');
+          if (job === null) return json(res, 409, { ok: false, error: 'another embedded operation is already running' });
+          let result;
+          try {
+            let body = {};
+            try { body = await readJson(req); } catch { body = {}; }
+            // Resolve the target tag: explicit body.tag, else re-check for latest.
+            let target = typeof body?.tag === 'string' ? body.tag : undefined;
+            if (target === undefined) {
+              const checked = await checkUpdate({ apiBase: embeddedOptions.releasesApi || undefined });
+              if (checked.status !== 'update-available' || typeof checked.latest !== 'string') {
+                result = { ok: false, error: checked.status === 'up-to-date' ? 'already up to date' : (checked.error ?? 'no newer version found') };
+                return json(res, 400, result);
+              }
+              target = checked.latest;
+            }
+            result = await updateEmbedded(target, {
+              baseUrl: embeddedOptions.baseUrl || undefined,
+              keep: 1,
+              debug: (...p) => debug('embedded', ...p),
               // Forward progress to the polling endpoint. An HTTP reply is
               // single-shot, so intermediate JSON written to the same res 
               // would corrupt the final result; a poll keeps the channel clean.
-              embeddedProgress = { ...event, at: Date.now() };
-            },
-          });
-          if (result.ok) {
-            discovery = { at: 0, shells: [] };
-            embeddedUpdateState = { status: 'up-to-date', current: result.version, latest: result.version, at: Date.now() };
+              onEvent: noteEmbeddedProgress,
+            });
+            if (result.ok) {
+              discovery = { at: 0, shells: [] };
+              embeddedUpdateState = { status: 'up-to-date', current: result.version, latest: result.version, at: Date.now() };
+            }
+            return json(res, result.ok ? 200 : 500, result);
+          } finally {
+            finishEmbeddedJob(job, result ?? { ok: false, error: 'update aborted' });
           }
-          return json(res, result.ok ? 200 : 500, result);
         }
         if (req.method === 'POST' && tail === '/embedded/rollback') {
           if (!String(req.headers['content-type'] ?? '').toLowerCase().includes('application/json')) {
             return json(res, 415, { ok: false, error: 'content-type must be application/json' });
+          }
+          if (embeddedJob !== null && embeddedJob.running) {
+            return json(res, 409, { ok: false, error: 'another embedded operation is already running' });
           }
           let body = {};
           try { body = await readJson(req); } catch { body = {}; }
@@ -2392,6 +2460,9 @@ function registerRoutes(ctx, config) {
           return json(res, result.ok ? 200 : 400, result);
         }
         if (req.method === 'POST' && tail === '/embedded/remove') {
+          if (embeddedJob !== null && embeddedJob.running) {
+            return json(res, 409, { ok: false, error: 'another embedded operation is already running' });
+          }
           const result = removeEmbedded();
           discovery = { at: 0, shells: [] };
           embeddedUpdateState = { status: 'unknown', at: Date.now() };
@@ -2544,8 +2615,14 @@ function registerRoutes(ctx, config) {
             }
             patch.officialRetain = normalizeOfficialRetain(body.officialRetain);
           }
+          if (Object.prototype.hasOwnProperty.call(body ?? {}, 'bgDefaultFilter')) {
+            if (!BG_DEFAULT_FILTERS.has(body.bgDefaultFilter)) {
+              return json(res, 400, { ok: false, error: 'bgDefaultFilter must be all, running or failed' });
+            }
+            patch.bgDefaultFilter = body.bgDefaultFilter;
+          }
           if (Object.keys(patch).length === 0) {
-            return json(res, 400, { ok: false, error: 'composerPicker or officialRetain is required' });
+            return json(res, 400, { ok: false, error: 'composerPicker, officialRetain or bgDefaultFilter is required' });
           }
           writeStore(patch);
           if (patch.officialRetain !== undefined) backgroundJobBridge?.setRetain?.(patch.officialRetain);
@@ -2958,12 +3035,21 @@ export function apply(ctx, config) {
     const anyInstalled = embeddedInstalled();
     if (embeddedOptions.enabled && embeddedOptions.autoInstall && !anyInstalled && embeddedAssetFor() !== undefined) {
       const timer = setTimeout(() => {
-        void installEmbedded({ baseUrl: embeddedOptions.baseUrl || undefined, debug: (...p) => debug('embedded', ...p) })
+        const job = beginEmbeddedJob('install');
+        if (job === null) return;
+        let result;
+        void installEmbedded({
+          baseUrl: embeddedOptions.baseUrl || undefined,
+          debug: (...p) => debug('embedded', ...p),
+          onEvent: noteEmbeddedProgress,
+        })
           .then((r) => {
+            result = r;
             if (r.ok) { discovery = { at: 0, shells: [] }; debug('embedded-installed', r.path ?? ''); }
             else if (!r.skipped) debug('embedded-install-failed', r.error ?? '');
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(() => finishEmbeddedJob(job, result ?? { ok: false, error: 'install aborted' }));
       }, 2500);
       timer.unref?.();
     }
