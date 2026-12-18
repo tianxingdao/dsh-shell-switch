@@ -233,7 +233,7 @@ window.__ModuleLoader__.load({
       embVersion: 'Version',
       // Background jobs tab (better-sidebar).
       bgNav: 'Background jobs',
-      bgDescription: 'Detached background processes started with bg_start — they keep running after the tool call and the harness restart.',
+      bgDescription: 'Persistent background processes started by the shell',
       bgDetail: 'Details',
       bgOpenSidebar: 'Open background jobs in the sidebar',
       bgThis: 'This conversation',
@@ -421,7 +421,7 @@ window.__ModuleLoader__.load({
       embVersion: '版本',
       // 后台任务 tab（better-sidebar）。
       bgNav: '后台任务',
-      bgDescription: '由 bg_start 启动的分离后台进程，工具调用结束后仍继续运行（重启 harness 也不受影响）。',
+      bgDescription: '由 shell 启动的持久化后台进程',
       bgDetail: '详情',
       bgOpenSidebar: '在侧栏查看后台任务',
       bgThis: '本会话',

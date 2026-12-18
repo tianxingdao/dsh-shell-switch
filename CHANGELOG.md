@@ -53,6 +53,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The plugin no longer caps the DSH version: `engines.dsh` and the DSH peer dependency
+  ranges now set only a minimum version.
 - While an embedded Niubash install, update or rollback is in progress, the action row
   shows only the button for that running operation; the other actions are hidden.
 - The Shell settings page adds a **Default sidebar job filter** dropdown (All / Running /

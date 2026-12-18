@@ -14,7 +14,7 @@
   },
   "engines": {
     "node": ">=20",
-    "dsh": ">=0.2.1-rc.2 <0.4.0"
+    "dsh": ">=0.2.1-rc.2"
   },
   "keywords": [
     "dsh",
@@ -68,10 +68,10 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-bash-sandbox": "^0.2.1-rc.2 || ^0.3.0-rc.1",
-    "@deepseek-ai/dsh-client-locale": "^0.2.1-rc.2 || ^0.3.0-rc.1",
-    "@deepseek-ai/dsh-client-ui-settings": "^0.2.1-rc.2 || ^0.3.0-rc.1",
-    "@deepseek-ai/dsh-tool-bash": "^0.2.1-rc.2 || ^0.3.0-rc.1",
+    "@deepseek-ai/dsh-bash-sandbox": ">=0.2.1-rc.2",
+    "@deepseek-ai/dsh-client-locale": ">=0.2.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-settings": ">=0.2.1-rc.2",
+    "@deepseek-ai/dsh-tool-bash": ">=0.2.1-rc.2",
     "@deepseek-ai/schemastery": "^3.18.0"
   },
   "peerDependenciesMeta": {
