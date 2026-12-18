@@ -1,0 +1,34 @@
+name: Close inactive issues
+
+on:
+  schedule:
+    # Daily at 02:17 UTC (10:17 Beijing time).
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  pull-requests: write
+  contents: read
+
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/stale@v10
+        with:
+          # Mark an issue stale after 7 days without activity.
+          days-before-issue-stale: 7
+          # Close it if another 7 days pass without a reply.
+          days-before-issue-close: 7
+          stale-issue-label: stale
+          stale-issue-message: |
+            这个 issue 已有一段时间没有新的回复或更新。如果接下来 7 天内没有进一步讨论，它将被自动关闭。
+          close-issue-message: |
+            由于长时间没有进一步回复，这个 issue 已自动关闭。如果问题仍然存在，欢迎重新打开或新开一个 issue。
+          remove-stale-when-updated: true
+          exempt-issue-labels: pinned,security
+          # Leave pull requests alone.
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
+          operations-per-run: 100
