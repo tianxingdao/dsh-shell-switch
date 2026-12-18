@@ -1,7 +1,7 @@
 {
   "name": "dsh-shell-switch",
   "version": "0.5.0",
-  "description": "Choose which local shell runs DSH bash commands (Niubash, Git Bash, MSYS2, WSL), with a bundled Niubash bash for Windows, online update, and detached background jobs with a sidebar panel.",
+  "description": "Choose which local shell (Niubash, Git Bash, MSYS2, pwsh, PowerShell, WSL, etc.) runs bash commands, with a bundled online-updatable Niubash and persistent background jobs shown in the official conversation panel or the optional dsh-better-sidebar sidebar.",
   "license": "MIT",
   "author": "tianxingdao",
   "repository": {
