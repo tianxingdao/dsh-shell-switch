@@ -76,6 +76,7 @@ On Windows, DSH has no bash by default, so the plugin ships [Niubash](https://gi
 
 - Enabled by default on Windows and installed automatically to `%DSH_HOME%\embedded-niubash\` on first use. Until you save a choice, it is the default shell.
 - The **Built-in Niubash** card in Settings can install, check for updates, upgrade, roll back one version, or remove it.
+- **Download source** can be set to **GitHub (official)** or **China mirror (gh-proxy.com)**; installs, update checks and downloads all use the chosen source immediately. The China mirror reaches GitHub through a third-party proxy; a custom `embedded.baseUrl` / `embedded.releasesApi` in the plugin config takes precedence.
 - An upgrade verifies the download and runs a self-check; on failure the old version stays usable. A newer installed version is never downgraded.
 - A startup update check only notifies you; it never downloads or switches versions automatically.
 - Disabled by default on Linux/macOS (which normally have bash); enable it with `embedded.enabled: true` if wanted.
@@ -144,8 +145,8 @@ Adjust the `shell-switch` entry in the profile's plugin configuration:
 | `background.autoCleanupKeep` | `50` | Number of finished jobs kept by auto-cleanup |
 | `embedded.enabled` | `true` on Windows, `false` elsewhere | Offer the built-in Niubash |
 | `embedded.autoInstall` | `true` | Download the built-in bash on first start if missing |
-| `embedded.baseUrl` | Niubash official Release downloads | Download source for the built-in bash; can be a mirror |
-| `embedded.releasesApi` | Niubash official Release API | API source for update checks |
+| `embedded.baseUrl` | Niubash official Release downloads | Custom download URL; takes precedence over the Settings download source |
+| `embedded.releasesApi` | Niubash official Release API | Custom update-check URL; takes precedence over the Settings download source |
 | `embedded.checkOnStartup` | `true` | Check once on startup (notify only, no download) |
 
 Selection priority: the choice saved in Settings → `shellPath` → `shell` → auto detection. The Settings choice is stored in `%DSH_HOME%\shell-switch.json`.

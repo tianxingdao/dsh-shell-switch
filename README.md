@@ -76,6 +76,7 @@ Windows 上 DSH 默认没有 bash，插件自带一份 [Niubash](https://github.
 
 - Windows 默认启用，首次使用时自动下载并安装到 `%DSH_HOME%\embedded-niubash\`；还没保存过任何选择时，默认使用它。
 - 在设置页的「内置 Niubash」卡片里可以安装、检查更新、升级、回退到上一版或移除。
+- 下载源可选 **GitHub 官方** 或 **国内加速（gh-proxy.com）**，安装、更新检查和下载都会走所选的源，切换后立即生效。国内加速通过第三方代理访问 GitHub；插件配置里填写了 `embedded.baseUrl` / `embedded.releasesApi` 时以配置为准。
 - 升级会校验下载内容并做安装自检，失败时旧版本继续可用；不会把已安装的新版本降级。
 - 启动时可以自动检查更新，但只做提示，不会自动下载或切换版本。
 - Linux / macOS 默认不启用（系统一般已有 bash），需要时可以在配置里设置 `embedded.enabled: true`。
@@ -144,8 +145,8 @@ Windows 上 DSH 默认没有 bash，插件自带一份 [Niubash](https://github.
 | `background.autoCleanupKeep` | `50` | 自动清理时保留的已结束任务数量 |
 | `embedded.enabled` | Windows `true`，其他平台 `false` | 是否提供内置 Niubash |
 | `embedded.autoInstall` | `true` | 首次启动且未安装时自动下载内置 bash |
-| `embedded.baseUrl` | Niubash 官方 Release 下载地址 | 内置 bash 下载源，可换成镜像 |
-| `embedded.releasesApi` | Niubash 官方 Release API | 检查更新使用的 API 源 |
+| `embedded.baseUrl` | Niubash 官方 Release 下载地址 | 自定义下载地址；填写后优先于设置页的下载源 |
+| `embedded.releasesApi` | Niubash 官方 Release API | 自定义更新检查地址；填写后优先于设置页的下载源 |
 | `embedded.checkOnStartup` | `true` | 启动时检查一次更新（只提示，不下载） |
 
 选择优先级：设置页保存的选择 → `shellPath` → `shell` → 自动检测。设置页保存的内容位于 `%DSH_HOME%\shell-switch.json`。

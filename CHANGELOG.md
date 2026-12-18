@@ -8,6 +8,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Built-in Niubash downloads now have a selectable source: GitHub (default) or the China mirror `gh-proxy.com`. The choice is stored in `shell-switch.json` and applies to install, update checks, archive downloads and checksum fetches; explicit `embedded.baseUrl` / `embedded.releasesApi` config still overrides it.
 - DSH 0.3.x: publish the shell chosen in the selector to every shell tool
   call through `ctx.shellEnv` as `DSH_SHELL_SWITCH_SHELL` and
   `DSH_SHELL_SWITCH_SHELL_PATH`; hosts without the service keep working.
@@ -90,7 +91,7 @@ All notable changes to this project are documented here. The format follows
   `ctx.get('connection')` (adopted #3) instead of requiring `connection` in the
   `inject` list: the plugin keeps loading on a host without a connection
   service and falls back to the same-origin check.
-- The embedded Niubash baseline (`EMBEDDED_VERSION`) is now **1.5.7** (was
+- The embedded Niubash baseline (`EMBEDDED_VERSION`) is now **1.5.8** (was
   1.5.3): fresh installs and the first-download fallback use the latest
   upstream release; existing installs keep the version they run.
 - The background-jobs panel now follows the host settings design. Its toolbar holds

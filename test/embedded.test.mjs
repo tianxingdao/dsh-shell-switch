@@ -20,7 +20,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { embeddedExePath, embeddedInstalled, extractTarGz, healthCheck, tarPlan, verifyArchiveChecksum } from '../embedded.js';
+import { DEFAULT_BASE_URL, DEFAULT_RELEASES_API, embeddedExePath, embeddedInstalled, embeddedSourceEndpoints, extractTarGz, healthCheck, normalizeEmbeddedSource, tarPlan, verifyArchiveChecksum } from '../embedded.js';
 
 const win32 = process.platform === 'win32';
 /** The warm-up test needs a real package, not just the platform. */
@@ -32,6 +32,25 @@ function sandboxRefusal(error) {
   const text = typeof error === 'string' ? error : String(error?.message ?? '');
   return /EPERM|EACCES/.test(text);
 }
+
+test('embedded downloads follow the selected source', () => {
+  assert.equal(normalizeEmbeddedSource('ghproxy'), 'ghproxy');
+  assert.equal(normalizeEmbeddedSource('unknown'), 'github');
+  assert.deepEqual(embeddedSourceEndpoints('github'), {
+    source: 'github', baseUrl: DEFAULT_BASE_URL, releasesApi: DEFAULT_RELEASES_API, custom: false,
+  });
+  const mirror = embeddedSourceEndpoints('ghproxy');
+  assert.equal(mirror.baseUrl, `https://gh-proxy.com/${DEFAULT_BASE_URL}`);
+  assert.equal(mirror.releasesApi, `https://gh-proxy.com/${DEFAULT_RELEASES_API}`);
+  assert.equal(mirror.custom, false);
+  const custom = embeddedSourceEndpoints('ghproxy', {
+    baseUrl: 'https://mirror.example/releases/', releasesApi: 'https://mirror.example/api',
+  });
+  assert.equal(custom.baseUrl, 'https://mirror.example/releases');
+  assert.equal(custom.releasesApi, 'https://mirror.example/api');
+  assert.equal(custom.custom, true);
+});
+
 const ARCHIVE = 'C:\\Users\\u\\.dsh\\embedded-niubash\\niubash-v1.5.1-win-x64.tar.gz';
 const VDIR = 'C:\\Users\\u\\.dsh\\embedded-niubash\\v1.5.1';
 

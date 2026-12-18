@@ -57,6 +57,9 @@ import {
   updateEmbedded,
   rollbackEmbedded,
   compareVersions,
+  EMBEDDED_SOURCES,
+  embeddedSourceEndpoints,
+  normalizeEmbeddedSource,
 } from './embedded.js';
 
 const API = '/api/dsh-shell-switch';
@@ -334,6 +337,7 @@ function readStore() {
   let autoCleanupKeep;
   let officialRetain;
   let bgDefaultFilter = 'all';
+  let embeddedSource = 'github';
   if (stamp !== 0) {
     try {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -365,11 +369,12 @@ function readStore() {
       if (Number.isFinite(parsed?.autoCleanupKeep)) autoCleanupKeep = Math.max(0, Math.floor(parsed.autoCleanupKeep));
       if (Number.isFinite(parsed?.officialRetain)) officialRetain = normalizeOfficialRetain(parsed.officialRetain);
       if (BG_DEFAULT_FILTERS.has(parsed?.bgDefaultFilter)) bgDefaultFilter = parsed.bgDefaultFilter;
+      if (EMBEDDED_SOURCES.includes(parsed?.embeddedSource)) embeddedSource = parsed.embeddedSource;
     } catch {
       // A corrupt file behaves like an empty one.
     }
   }
-  storeCache = { at: stamp, value: { shell, customPaths, shellConfigs, followTerminal, composerPicker, autoCleanup, autoCleanupKeep, officialRetain, bgDefaultFilter } };
+  storeCache = { at: stamp, value: { shell, customPaths, shellConfigs, followTerminal, composerPicker, autoCleanup, autoCleanupKeep, officialRetain, bgDefaultFilter, embeddedSource } };
   return storeCache.value;
 }
 
@@ -403,6 +408,7 @@ function writeStore(patch) {
   if (Number.isFinite(next.autoCleanupKeep)) payload.autoCleanupKeep = Math.max(0, Math.floor(next.autoCleanupKeep));
   if (Number.isFinite(next.officialRetain)) payload.officialRetain = normalizeOfficialRetain(next.officialRetain);
   payload.bgDefaultFilter = normalizeBgDefaultFilter(next.bgDefaultFilter);
+  payload.embeddedSource = normalizeEmbeddedSource(next.embeddedSource);
   const file = selectionFile();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
@@ -1006,6 +1012,14 @@ let lastDiscoveredShells = [];
 
 /** Live embedded-Niubash options, set by `apply` from the row config. */
 let embeddedOptions = { enabled: isWin, autoInstall: true, baseUrl: '', releasesApi: '' };
+
+/** Resolve the active embedded source and its endpoints (config overrides win). */
+function embeddedEndpoints() {
+  return embeddedSourceEndpoints(readStore().embeddedSource, {
+    baseUrl: embeddedOptions.baseUrl,
+    releasesApi: embeddedOptions.releasesApi,
+  });
+}
 
 /** Last embedded update-check result, so the panel can show it without a call. */
 let embeddedUpdateState = { status: 'unknown', at: 0 };
@@ -2207,9 +2221,14 @@ async function readJson(req, limit = 16 * 1024) {
  * @param {boolean} settle - wait for the scans (explicit rescan only).
  * @returns {Promise<object>} the payload.
  */
-async function statePayload(ctx, config, refresh, settle = false) {
+async function statePayload(ctx, config, refresh, settle = false, cachedShells = false) {
   if (settle) refresh = true; // `discoverShells(true)` re-runs and awaits both scans.
-  const shells = withVersions(await discoverShells(refresh));
+  // Preference-only updates do not change the shell list. Reuse the last scan
+  // instead of awaiting a possibly stale WSL/registry refresh inside the save
+  // request; the next full /state read still refreshes it lazily.
+  const shells = withVersions(cachedShells
+    ? (discovery.shells.length > 0 ? discovery.shells : lastDiscoveredShells)
+    : await discoverShells(refresh));
   const selected = readSelection();
   const decision = resolveShell(config, shells);
   let policy;
@@ -2247,6 +2266,7 @@ async function statePayload(ctx, config, refresh, settle = false) {
       composerPicker: readStore().composerPicker !== false,
       officialRetain: backgroundConfig(config).officialRetain,
       bgDefaultFilter: normalizeBgDefaultFilter(readStore().bgDefaultFilter),
+      embeddedSource: normalizeEmbeddedSource(readStore().embeddedSource),
     },
     sandbox: policy ?? null,
     settingsFile: selectionFile(),
@@ -2382,9 +2402,10 @@ function registerRoutes(ctx, config) {
           const job = beginEmbeddedJob('install');
           if (job === null) return json(res, 409, { ok: false, error: 'another embedded operation is already running' });
           let result;
+          const endpoints = embeddedEndpoints();
           try {
             result = await installEmbedded({
-              baseUrl: embeddedOptions.baseUrl || undefined,
+              baseUrl: endpoints.baseUrl,
               debug: (...p) => debug('embedded', ...p),
               // Forward progress to the polling endpoint. An HTTP reply is
               // single-shot, so intermediate JSON written to the same res 
@@ -2399,7 +2420,11 @@ function registerRoutes(ctx, config) {
         }
         if (req.method === 'POST' && tail === '/embedded/check') {
           // Live check against GitHub Releases; read-only (never downloads).
-          const result = await checkUpdate({ apiBase: embeddedOptions.releasesApi || undefined });
+          const endpoints = embeddedEndpoints();
+          const result = await checkUpdate({
+            apiBase: endpoints.releasesApi,
+            timeoutMs: endpoints.source === 'ghproxy' || endpoints.custom ? 20000 : undefined,
+          });
           embeddedUpdateState = { ...result, at: Date.now() };
           return json(res, 200, { ok: result.status !== 'unknown', ...embeddedUpdateState });
         }
@@ -2415,13 +2440,17 @@ function registerRoutes(ctx, config) {
           const job = beginEmbeddedJob('update');
           if (job === null) return json(res, 409, { ok: false, error: 'another embedded operation is already running' });
           let result;
+          const endpoints = embeddedEndpoints();
           try {
             let body = {};
             try { body = await readJson(req); } catch { body = {}; }
             // Resolve the target tag: explicit body.tag, else re-check for latest.
             let target = typeof body?.tag === 'string' ? body.tag : undefined;
             if (target === undefined) {
-              const checked = await checkUpdate({ apiBase: embeddedOptions.releasesApi || undefined });
+              const checked = await checkUpdate({
+                apiBase: endpoints.releasesApi,
+                timeoutMs: endpoints.source === 'ghproxy' || endpoints.custom ? 20000 : undefined,
+              });
               if (checked.status !== 'update-available' || typeof checked.latest !== 'string') {
                 result = { ok: false, error: checked.status === 'up-to-date' ? 'already up to date' : (checked.error ?? 'no newer version found') };
                 return json(res, 400, result);
@@ -2429,7 +2458,7 @@ function registerRoutes(ctx, config) {
               target = checked.latest;
             }
             result = await updateEmbedded(target, {
-              baseUrl: embeddedOptions.baseUrl || undefined,
+              baseUrl: endpoints.baseUrl,
               keep: 1,
               debug: (...p) => debug('embedded', ...p),
               // Forward progress to the polling endpoint. An HTTP reply is
@@ -2590,7 +2619,7 @@ function registerRoutes(ctx, config) {
             return json(res, 400, { ok: false, error: 'follow must be a boolean' });
           }
           writeStore({ followTerminal: body.follow });
-          return json(res, 200, await statePayload(ctx, config, false));
+          return json(res, 200, await statePayload(ctx, config, false, false, true));
         }
         if (req.method === 'POST' && tail === '/ui') {
           if (!String(req.headers['content-type'] ?? '').toLowerCase().includes('application/json')) {
@@ -2621,12 +2650,19 @@ function registerRoutes(ctx, config) {
             }
             patch.bgDefaultFilter = body.bgDefaultFilter;
           }
+          if (Object.prototype.hasOwnProperty.call(body ?? {}, 'embeddedSource')) {
+            if (!EMBEDDED_SOURCES.includes(body.embeddedSource)) {
+              return json(res, 400, { ok: false, error: 'embeddedSource must be github or ghproxy' });
+            }
+            patch.embeddedSource = body.embeddedSource;
+          }
           if (Object.keys(patch).length === 0) {
-            return json(res, 400, { ok: false, error: 'composerPicker, officialRetain or bgDefaultFilter is required' });
+            return json(res, 400, { ok: false, error: 'composerPicker, officialRetain, bgDefaultFilter or embeddedSource is required' });
           }
           writeStore(patch);
           if (patch.officialRetain !== undefined) backgroundJobBridge?.setRetain?.(patch.officialRetain);
-          return json(res, 200, await statePayload(ctx, config, false));
+          if (patch.embeddedSource !== undefined) embeddedUpdateState = { status: 'unknown', at: Date.now() };
+          return json(res, 200, await statePayload(ctx, config, false, false, true));
         }
         if (backgroundSessions === null) {
           return json(res, 404, { ok: false, error: 'background sessions are disabled' });
@@ -3038,8 +3074,9 @@ export function apply(ctx, config) {
         const job = beginEmbeddedJob('install');
         if (job === null) return;
         let result;
+        const endpoints = embeddedEndpoints();
         void installEmbedded({
-          baseUrl: embeddedOptions.baseUrl || undefined,
+          baseUrl: endpoints.baseUrl,
           debug: (...p) => debug('embedded', ...p),
           onEvent: noteEmbeddedProgress,
         })
@@ -3059,7 +3096,11 @@ export function apply(ctx, config) {
     // fresh install is checked once, and is deliberately delayed + non-blocking.
     if (embeddedOptions.enabled && embeddedOptions.checkOnStartup && embeddedAssetFor() !== undefined) {
       const checkTimer = setTimeout(() => {
-        void checkUpdate({ apiBase: embeddedOptions.releasesApi || undefined })
+        const endpoints = embeddedEndpoints();
+        void checkUpdate({
+          apiBase: endpoints.releasesApi,
+          timeoutMs: endpoints.source === 'ghproxy' || endpoints.custom ? 20000 : undefined,
+        })
           .then((r) => {
             embeddedUpdateState = { ...r, at: Date.now() };
             debug('embedded-check', r.status, r.current ?? '', r.latest ?? '');

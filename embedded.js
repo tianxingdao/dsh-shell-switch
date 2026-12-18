@@ -30,10 +30,55 @@ import path from 'node:path';
  * constant only seeds the very first download when the network needs a
  * pre-known asset name, and is the version shown if nothing is installed yet.
  */
-export const EMBEDDED_VERSION = '1.5.7';
+export const EMBEDDED_VERSION = '1.5.8';
 
 /** Default download host (the project's GitHub releases). */
 export const DEFAULT_BASE_URL = 'https://github.com/unixwin/niubash/releases/download';
+
+/**
+ * Optional China-facing GitHub release mirror. It proxies both the release
+ * download URLs and the GitHub Releases API; operators can override either
+ * endpoint through the `embedded` plugin config.
+ */
+export const GH_PROXY_PREFIX = 'https://gh-proxy.com/';
+
+/** The selectable built-in download sources. */
+export const EMBEDDED_SOURCES = Object.freeze(['github', 'ghproxy']);
+
+/** Default built-in download source. */
+export const DEFAULT_EMBEDDED_SOURCE = 'github';
+
+/**
+ * Normalize a stored download-source preference.
+ * @param {unknown} value - the stored source id.
+ * @returns {'github' | 'ghproxy'} a valid source id (default github).
+ */
+export function normalizeEmbeddedSource(value) {
+  return EMBEDDED_SOURCES.includes(value) ? value : DEFAULT_EMBEDDED_SOURCE;
+}
+
+/**
+ * Resolve the release download and update-check endpoints for one source.
+ * Explicit plugin-config overrides (`embedded.baseUrl` / `releasesApi`) win
+ * over the source defaults so existing mirrors can keep their custom URLs.
+ * @param {unknown} source - the selected source id.
+ * @param {{ baseUrl?: string, releasesApi?: string }} [overrides] - config overrides.
+ * @returns {{ source: 'github' | 'ghproxy', baseUrl: string, releasesApi: string, custom: boolean }} endpoints without trailing slashes.
+ */
+export function embeddedSourceEndpoints(source, overrides = {}) {
+  const resolved = normalizeEmbeddedSource(source);
+  const mirror = resolved === 'ghproxy';
+  const customBase = typeof overrides.baseUrl === 'string' ? overrides.baseUrl.trim() : '';
+  const customApi = typeof overrides.releasesApi === 'string' ? overrides.releasesApi.trim() : '';
+  const base = mirror ? `${GH_PROXY_PREFIX}${DEFAULT_BASE_URL}` : DEFAULT_BASE_URL;
+  const api = mirror ? `${GH_PROXY_PREFIX}${DEFAULT_RELEASES_API}` : DEFAULT_RELEASES_API;
+  return {
+    source: resolved,
+    baseUrl: (customBase || base).replace(/\/+$/, ''),
+    releasesApi: (customApi || api).replace(/\/+$/, ''),
+    custom: customBase.length > 0 || customApi.length > 0,
+  };
+}
 
 /** GitHub API for the latest release (used by the update check). */
 export const DEFAULT_RELEASES_API = 'https://api.github.com/repos/unixwin/niubash/releases';

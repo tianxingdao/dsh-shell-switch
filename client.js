@@ -14,6 +14,9 @@ window.__ModuleLoader__.load({
     /** The status filters the sidebar's jobs tab can open with. */
     const BG_DEFAULT_FILTERS = new Set(['all', 'running', 'failed']);
     const normalizeJobFilter = (value) => (BG_DEFAULT_FILTERS.has(value) ? value : 'all');
+    /** Built-in Niubash download sources. */
+    const EMBEDDED_SOURCES = new Set(['github', 'ghproxy']);
+    const normalizeEmbeddedSource = (value) => (EMBEDDED_SOURCES.has(value) ? value : 'github');
 
     // Optional integration presence is reactive: better-sidebar may load after
     // this settings page is already mounted.
@@ -183,6 +186,7 @@ window.__ModuleLoader__.load({
       terminalFollow: 'New sidebar terminals follow this shell selection (dsh-better-sidebar)',
       terminalFollowSaved: 'Terminal following preference saved.',
       terminalFollowFailed: 'Could not save the terminal preference',
+      bgDefaultFilterSaved: 'Default sidebar job filter saved.',
       manualAdd: 'Add manually',
       manualCancel: 'Cancel',
       manualPlaceholder: 'e.g. D:\\tools\\git\\bin\\bash.exe',
@@ -202,6 +206,11 @@ window.__ModuleLoader__.load({
       pwshHiddenNote: 'on Windows the shipped pwsh tool stays hidden from every Agent while this plugin is active (disable or remove it to bring it back),',
       embGroup: 'Built-in bash (bundled)',
       embTitle: 'Built-in Niubash',
+      embSource: 'Download source',
+      embSourceGithub: 'GitHub (official)',
+      embSourceGhproxy: 'China mirror (gh-proxy.com)',
+      embSourceHint: 'The China mirror fetches update checks, the release archive and its checksum file through the third-party gh-proxy.com service. A custom embedded.baseUrl or embedded.releasesApi in the plugin config takes precedence.',
+      embSourceSaved: 'Download source updated',
       embStateInstalled: 'Installed',
       embCurrentVersion: 'Current version',
       embStateMissing: 'Not installed',
@@ -220,7 +229,9 @@ window.__ModuleLoader__.load({
       embNotInstalled: 'not installed',
       embCheck: 'Check for updates',
       embChecking: 'Checking…',
+      embCheckingNotice: 'Checking for updates…',
       embUpToDate: 'Up to date',
+      embLatestSuffix: ' (latest)',
       embUpdate: 'Update',
       embUpdating: 'Updating…',
       embRollback: 'Roll back',
@@ -371,6 +382,7 @@ window.__ModuleLoader__.load({
       terminalFollow: '新建侧边终端跟随这里的 Shell 选择(dsh-better-sidebar)',
       terminalFollowSaved: '终端跟随设置已保存。',
       terminalFollowFailed: '终端跟随设置保存失败',
+      bgDefaultFilterSaved: '后台任务侧栏默认筛选已保存。',
       manualAdd: '手动添加',
       manualCancel: '取消',
       manualPlaceholder: '例如 D:\\tools\\git\\bin\\bash.exe',
@@ -390,6 +402,11 @@ window.__ModuleLoader__.load({
       pwshHiddenNote: '在 Windows 上本插件启用期间官方 pwsh 工具对所有 Agent 隐藏（停用或卸载即恢复），',
       embGroup: '内置 bash（插件自带）',
       embTitle: '内置 Niubash',
+      embSource: '下载源',
+      embSourceGithub: 'GitHub 官方',
+      embSourceGhproxy: '国内加速（gh-proxy.com）',
+      embSourceHint: '国内加速会通过第三方服务 gh-proxy.com 访问 GitHub（更新检查、安装包和校验文件都会走这个源）；插件配置里的 embedded.baseUrl / embedded.releasesApi 如已填写则优先。',
+      embSourceSaved: '下载源已切换',
       embStateInstalled: '已安装',
       embCurrentVersion: '当前版本',
       embStateMissing: '未安装',
@@ -408,7 +425,9 @@ window.__ModuleLoader__.load({
       embNotInstalled: '未安装',
       embCheck: '检查更新',
       embChecking: '检查中…',
+      embCheckingNotice: '正在检查更新…',
       embUpToDate: '已是最新',
+      embLatestSuffix: '(最新)',
       embUpdate: '更新',
       embUpdating: '更新中…',
       embRollback: '回退',
@@ -869,6 +888,22 @@ window.__ModuleLoader__.load({
       const [error, setError] = React.useState(null);
       const [embBusy, setEmbBusy] = React.useState(false);
       const [embMsg, setEmbMsg] = React.useState(null);
+      // Confirmation/error for the embedded download source, shown inside the
+      // Built-in Niubash card and cleared on its own.
+      const [embSourceMsg, setEmbSourceMsg] = React.useState(null);
+      React.useEffect(() => {
+        if (embSourceMsg === null) return undefined;
+        const timer = setTimeout(() => setEmbSourceMsg((current) => (current === embSourceMsg ? null : current)), 2800);
+        return () => clearTimeout(timer);
+      }, [embSourceMsg]);
+      // Per-row feedback for the Behaviour switches/inputs: it belongs under
+      // the control that changed, not on the Shell form's status line.
+      const [behaviorMsg, setBehaviorMsg] = React.useState(null);
+      React.useEffect(() => {
+        if (behaviorMsg === null) return undefined;
+        const timer = setTimeout(() => setBehaviorMsg((current) => (current === behaviorMsg ? null : current)), 2600);
+        return () => clearTimeout(timer);
+      }, [behaviorMsg]);
       const [embCheck, setEmbCheck] = React.useState(null);
       const [embOp, setEmbOp] = React.useState(null);
       const [embProgress, setEmbProgress] = React.useState(null);
@@ -960,7 +995,8 @@ window.__ModuleLoader__.load({
         }
         if (op === 'update') {
           if (result?.ok === true) {
-            setEmbMsg(`${t('embUpdated')}：v${result.version}${result.previous ? `（${t('embCurrent')} ${result.previous}）` : ''}`);
+            // The version row marks the new version as (latest); no separate
+            // success line is needed.
             setEmbCheck({ status: 'up-to-date', current: result.version, latest: result.version });
             await load(true);
           } else {
@@ -1276,6 +1312,7 @@ window.__ModuleLoader__.load({
         setBusy(true);
         setError(null);
         setMessage(null);
+        setBehaviorMsg(null);
         try {
           const next = await request('/terminal/follow', {
             method: 'POST',
@@ -1284,9 +1321,9 @@ window.__ModuleLoader__.load({
           });
           setState(next);
           syncTerminalPreference(next);
-          setMessage(t('terminalFollowSaved'));
+          setBehaviorMsg({ id: 'follow', text: t('terminalFollowSaved'), bad: false });
         } catch (failure) {
-          setError(`${t('terminalFollowFailed')}：${failure.message}`);
+          setBehaviorMsg({ id: 'follow', text: `${t('terminalFollowFailed')}：${failure.message}`, bad: true });
         } finally {
           setBusy(false);
         }
@@ -1298,6 +1335,7 @@ window.__ModuleLoader__.load({
         setBusy(true);
         setError(null);
         setMessage(null);
+        setBehaviorMsg(null);
         try {
           const next = await request('/ui', {
             method: 'POST',
@@ -1307,9 +1345,9 @@ window.__ModuleLoader__.load({
           // Publish, not just setState: the composer switch itself has to hear
           // about it, and while hidden it renders nothing that could reload.
           publishState(next);
-          setMessage(t('composerPickerSaved'));
+          setBehaviorMsg({ id: 'composer', text: t('composerPickerSaved'), bad: false });
         } catch (failure) {
-          setError(`${t('terminalFollowFailed')}：${failure.message}`);
+          setBehaviorMsg({ id: 'composer', text: `${t('saveFailed')}：${failure.message}`, bad: true });
         } finally {
           setBusy(false);
         }
@@ -1327,6 +1365,7 @@ window.__ModuleLoader__.load({
         setBusy(true);
         setError(null);
         setMessage(null);
+        setBehaviorMsg(null);
         try {
           const next = await request('/ui', {
             method: 'POST',
@@ -1335,9 +1374,9 @@ window.__ModuleLoader__.load({
           });
           setState(next);
           publishState(next);
-          setMessage(t('bgOfficialRetainSaved'));
+          setBehaviorMsg({ id: 'official-retain', text: t('bgOfficialRetainSaved'), bad: false });
         } catch (failure) {
-          setError(`${t('saveFailed')}：${failure.message}`);
+          setBehaviorMsg({ id: 'official-retain', text: `${t('saveFailed')}：${failure.message}`, bad: true });
           setOfficialRetainDraft(String(saved));
         } finally {
           setBusy(false);
@@ -1352,6 +1391,7 @@ window.__ModuleLoader__.load({
         setBusy(true);
         setError(null);
         setMessage(null);
+        setBehaviorMsg(null);
         try {
           const next = await request('/ui', {
             method: 'POST',
@@ -1360,8 +1400,36 @@ window.__ModuleLoader__.load({
           });
           setState(next);
           publishState(next);
+          setBehaviorMsg({ id: 'bg-default-filter', text: t('bgDefaultFilterSaved'), bad: false });
         } catch (failure) {
-          setError(`${t('saveFailed')}：${failure.message}`);
+          setBehaviorMsg({ id: 'bg-default-filter', text: `${t('saveFailed')}：${failure.message}`, bad: true });
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      // Built-in Niubash download source. Stored like the other UI preferences
+      // so changing it takes effect on the next install/update check without a
+      // restart. The host resets its last-check result; drop the local result
+      // too so an error from the previous source is not shown as current.
+      const saveEmbeddedSource = async (value) => {
+        const nextValue = normalizeEmbeddedSource(value);
+        if (nextValue === normalizeEmbeddedSource(state?.ui?.embeddedSource)) return;
+        setBusy(true);
+        setError(null);
+        setMessage(null);
+        try {
+          const next = await request('/ui', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ embeddedSource: nextValue }),
+          });
+          setState(next);
+          publishState(next);
+          setEmbCheck(null);
+          setEmbSourceMsg({ text: t('embSourceSaved'), bad: false });
+        } catch (failure) {
+          setEmbSourceMsg({ text: `${t('saveFailed')}：${failure.message}`, bad: true });
         } finally {
           setBusy(false);
         }
@@ -1475,6 +1543,7 @@ window.__ModuleLoader__.load({
         ? state.selected.path
         : null;
       const embInfo = state.embedded ?? null;
+      const embeddedSource = normalizeEmbeddedSource(state?.ui?.embeddedSource);
 
       // One page, in the order the questions come: which shell, what that
       // choice resolves to, how it is tuned, what else follows it, and finally
@@ -1692,14 +1761,23 @@ window.__ModuleLoader__.load({
           : null);
 
       const behaviorRows = [];
+      const behaviorNote = (id) => behaviorMsg !== null && behaviorMsg.id === id
+        ? h('div', {
+          key: `behavior-msg-${id}`,
+          role: behaviorMsg.bad ? 'alert' : 'status',
+          style: { ...styles.noteRow, ...styles.srowBorder, ...(behaviorMsg.bad ? styles.statusBad : styles.statusOk) },
+        }, behaviorMsg.text)
+        : null;
       // Following the selection in new terminals is the default, so the label
       // alone carries it.
       if (betterSidebar) {
         behaviorRows.push(row('follow', t('terminalFollow'), null,
           toggleSwitch(state.terminal?.follow !== false, toggleTerminalFollow, busy), true));
+        behaviorRows.push(behaviorNote('follow'));
       }
       behaviorRows.push(row('composer', t('composerPickerToggle'), null,
         toggleSwitch(state.ui?.composerPicker !== false, toggleComposerPicker, busy), behaviorRows.length === 0));
+      behaviorRows.push(behaviorNote('composer'));
       behaviorRows.push(row('official-retain',
         h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
           t('bgOfficialRetain'),
@@ -1720,6 +1798,7 @@ window.__ModuleLoader__.load({
             onKeyDown: (event) => { if (event.key === 'Enter') event.currentTarget.blur(); },
           }),
           h('span', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } }, t('bgOfficialRetainUnit')))));
+      behaviorRows.push(behaviorNote('official-retain'));
       if (betterSidebar) {
         behaviorRows.push(row('bg-default-filter', t('bgDefaultFilter'), null,
           h('select', {
@@ -1732,6 +1811,7 @@ window.__ModuleLoader__.load({
             [['all', 'bgFilterAll'], ['running', 'bgFilterRunning'], ['failed', 'bgFilterFailed']].map(
               ([value, key]) => h('option', { key: value, value }, t(key)),
             ))));
+        behaviorRows.push(behaviorNote('bg-default-filter'));
       }
 
       const behaviorSection = h('div', { style: styles.stack },
@@ -1842,16 +1922,38 @@ window.__ModuleLoader__.load({
           card([
             row('emb-version', t('embCurrentVersion'),
               embInfo.installed === true ? null : t('embStateMissing'),
-              h('span', { style: { ...styles.srowTitle, color: 'var(--dsw-alias-label-secondary)' } }, `v${embInfo.version}`),
+              h('span', { style: { ...styles.srowTitle, color: 'var(--dsw-alias-label-secondary)' } },
+                `v${embInfo.version}${embCheck !== null && embCheck !== 'busy' && embCheck.status === 'up-to-date' ? t('embLatestSuffix') : ''}`),
               true),
+            row('emb-source',
+              h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
+                t('embSource'),
+                h(InfoTip, { text: t('embSourceHint'), label: t('infoMore') })),
+              null,
+              h('select', {
+                style: { ...styles.filterSelect, minWidth: '168px' },
+                value: embeddedSource,
+                disabled: busy || embBusy || embOp !== null,
+                'aria-label': t('embSource'),
+                onChange: (event) => { void saveEmbeddedSource(event.target.value); },
+              },
+                [['github', 'embSourceGithub'], ['ghproxy', 'embSourceGhproxy']].map(
+                  ([value, key]) => h('option', { key: value, value }, t(key))))),
+            embSourceMsg !== null
+              ? h('div', {
+                key: 'emb-source-msg',
+                style: { ...styles.noteRow, ...styles.srowBorder, ...(embSourceMsg.bad ? styles.statusBad : styles.statusOk) },
+              }, embSourceMsg.text)
+              : null,
             row('emb-actions', t('embActions'), null, embButtons),
-            // Only the inconclusive outcomes get a line: an available update is
-            // already spelled out on the button that performs it.
-            embCheck !== null && embCheck !== 'busy' && embCheck.status !== 'update-available'
+            embCheck === 'busy'
+              ? h('div', { key: 'emb-checking', role: 'status', style: { ...styles.noteRow, ...styles.srowBorder } }, t('embCheckingNotice'))
+              : null,
+            // A known update is spelled out on the update button, and up-to-date
+            // is marked on the version row; only a failed check gets a line.
+            embCheck !== null && embCheck !== 'busy' && embCheck.status !== 'update-available' && embCheck.status !== 'up-to-date'
               ? h('div', { key: 'emb-check', style: { ...styles.noteRow, ...styles.srowBorder } },
-                embCheck.status === 'up-to-date'
-                  ? `${t('embUpToDate')} · ${t('embCurrent')} v${embCheck.current ?? embInfo.version}`
-                  : `${t('embUnknown')}${embCheck.error ? `：${embCheck.error}` : ''}`)
+                `${t('embUnknown')}${embCheck.error ? `：${embCheck.error}` : ''}`)
               : null,
             // Live progress while the host is downloading/extracting.
             embProgress !== null && (embBusy === true || embOp === 'update')
@@ -3524,20 +3626,21 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: 'dsh-sw-act', style: jobStyles.toolBtn, title: t('bgCleanupHint'), onClick: () => cleanupStopped(view === 'session' ? sessionId : undefined) }, t('bgCleanupStopped')),
           h('button', { type: 'button', className: 'dsh-sw-act', style: jobStyles.toolBtn, onClick: () => load() }, t('bgRefresh'))),
         h('div', { style: jobStyles.options },
-          jobToggle(autoCleanup.enabled === true, (checked) => updateAutoCleanup({ enabled: checked }), t('bgAutoCleanup'), t('bgAutoHint')),
-          autoCleanup.enabled
-            ? h('span', { style: jobStyles.optLabel, title: t('bgAutoHint') },
-              h('span', null, t('bgAutoKeep')),
-              h('input', {
-                type: 'number', min: 0, max: 999, value: autoCleanup.keep,
-                style: jobStyles.optNum,
-                onChange: (e) => {
-                  const n = Number.parseInt(e.target.value, 10);
-                  if (Number.isFinite(n)) updateAutoCleanup({ keep: Math.max(0, n) });
-                },
-              }),
-              h('span', null, t('bgAutoKeepUnit')))
-            : null,
+          h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '2px' } },
+            jobToggle(autoCleanup.enabled === true, (checked) => updateAutoCleanup({ enabled: checked }), t('bgAutoCleanup'), t('bgAutoHint')),
+            autoCleanup.enabled
+              ? h('span', { style: { ...jobStyles.optLabel, cursor: 'default' }, title: t('bgAutoHint') },
+                h('span', null, `(${t('bgAutoKeep')}`),
+                h('input', {
+                  type: 'number', min: 0, max: 999, value: autoCleanup.keep,
+                  style: jobStyles.optNum,
+                  onChange: (e) => {
+                    const n = Number.parseInt(e.target.value, 10);
+                    if (Number.isFinite(n)) updateAutoCleanup({ keep: Math.max(0, n) });
+                  },
+                }),
+                h('span', null, `${t('bgAutoKeepUnit')})`))
+              : null),
           jobToggle(
             hideQuick,
             toggleHideQuick,
