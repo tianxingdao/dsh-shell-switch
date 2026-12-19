@@ -1918,11 +1918,25 @@ window.__ModuleLoader__.load({
           style: { ...styles.noteRow, ...styles.srowBorder, ...(behaviorMsg.bad ? styles.statusBad : styles.statusOk) },
         }, behaviorMsg.text)
         : null;
+      if (betterSidebar) {
+        behaviorRows.push(row('bg-default-filter', t('bgDefaultFilter'), null,
+          h('select', {
+            style: styles.filterSelect,
+            value: normalizeJobFilter(state.ui?.bgDefaultFilter),
+            disabled: busy,
+            'aria-label': t('bgDefaultFilter'),
+            onChange: (event) => { void saveBgDefaultFilter(event.target.value); },
+          },
+            [['all', 'bgFilterAll'], ['running', 'bgFilterRunning'], ['failed', 'bgFilterFailed']].map(
+              ([value, key]) => h('option', { key: value, value }, t(key)),
+            )), true));
+        behaviorRows.push(behaviorNote('bg-default-filter'));
+      }
       // Following the selection in new terminals is the default, so the label
       // alone carries it.
       if (betterSidebar) {
         behaviorRows.push(row('follow', t('terminalFollow'), null,
-          toggleSwitch(state.terminal?.follow !== false, toggleTerminalFollow, busy), true));
+          toggleSwitch(state.terminal?.follow !== false, toggleTerminalFollow, busy), behaviorRows.length === 0));
         behaviorRows.push(behaviorNote('follow'));
       }
       behaviorRows.push(row('composer', t('composerPickerToggle'), null,
@@ -1978,21 +1992,6 @@ window.__ModuleLoader__.load({
           toggleSwitch(false, (checked) => { if (checked) void saveEmbeddedCardHidden(false); }, busy)));
         behaviorRows.push(behaviorNote('embedded-card'));
       }
-      if (betterSidebar) {
-        behaviorRows.push(row('bg-default-filter', t('bgDefaultFilter'), null,
-          h('select', {
-            style: styles.filterSelect,
-            value: normalizeJobFilter(state.ui?.bgDefaultFilter),
-            disabled: busy,
-            'aria-label': t('bgDefaultFilter'),
-            onChange: (event) => { void saveBgDefaultFilter(event.target.value); },
-          },
-            [['all', 'bgFilterAll'], ['running', 'bgFilterRunning'], ['failed', 'bgFilterFailed']].map(
-              ([value, key]) => h('option', { key: value, value }, t(key)),
-            ))));
-        behaviorRows.push(behaviorNote('bg-default-filter'));
-      }
-
       const behaviorSection = h('div', { style: styles.stack },
         h('h3', { style: styles.groupTitle }, t('groupBehavior')),
         card(behaviorRows));
@@ -2184,9 +2183,9 @@ window.__ModuleLoader__.load({
       return h('div', { style: styles.page },
         props.compact === true ? null : h('h2', { style: styles.title }, t('title')),
         shellSection,
-        behaviorSection,
         statusSection,
         embeddedSection,
+        behaviorSection,
         notesSection,
         state.warning ? h('p', { style: { ...styles.statusLine, ...styles.statusBad }, role: 'alert' }, state.warning) : null);
     }
