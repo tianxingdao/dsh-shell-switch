@@ -303,9 +303,13 @@ window.__ModuleLoader__.load({
       bgAutoKeepUnit: 'jobs',
       bgAutoHint: 'Across ALL conversations combined, keep only the newest N ended jobs; older ones and their logs are deleted automatically. Running jobs are never touched',
       bgOfficialRetain: 'Official panel finished jobs',
-      bgOfficialRetainHint: 'Per conversation, the official session panel keeps only the newest N finished jobs registered by this plugin. Older finished records are removed from the official registry; the sidebar history is unaffected. Jobs with no log and quick one-shot successes are not kept. 0 keeps no finished jobs. Running jobs are never touched.',
+      bgOfficialRetainHint: 'Per conversation, the official session panel keeps only the newest N finished jobs registered by this plugin. Older finished records are removed from the official registry; the sidebar history is unaffected. Jobs with no log and quick successful finishes are not kept. 0 keeps no finished jobs. Running jobs are never touched.',
       bgOfficialRetainUnit: 'jobs',
       bgOfficialRetainSaved: 'Official panel retention updated.',
+      bgQuickSeconds: 'Quick-finish command threshold',
+      bgQuickSecondsHint: 'A command that succeeds and finishes within this many seconds counts as quick; the sidebar can hide quick commands. 0 turns the quick classification off.',
+      bgQuickSecondsUnit: 's',
+      bgQuickSecondsSaved: 'Quick-finish threshold saved.',
       bgDefaultFilter: 'Default sidebar job filter (dsh-better-sidebar)',
       bgFollowOn: 'Following',
       bgFollowOff: 'Follow',
@@ -330,9 +334,9 @@ window.__ModuleLoader__.load({
       cardExit: 'exit',
       cardInspect: 'Inspect',
       cardNoOutput: '(no output)',
-      bgHideQuick: 'Hide quick one-shot jobs',
+      bgHideQuick: 'Hide quick-finishing jobs',
       bgQuickCount: ' ({n})',
-      bgQuickOnly: 'Only quick one-shot commands here. Long-running services (java, node, go, python, web) appear once they start.',
+      bgQuickOnly: 'Only quick-finishing jobs are shown here. Other jobs, such as long-running services (java, node, go, python, web), appear once they start.',
     };
 
     /** Simplified Chinese copy for the Shell selector page. */
@@ -510,9 +514,13 @@ window.__ModuleLoader__.load({
       bgAutoKeepUnit: '条',
       bgAutoHint: '对所有会话合计只保留最新 N 个已结束任务；更早的任务及其日志自动删除，运行中的任务不受影响',
       bgOfficialRetain: '官方面板保留已结束任务',
-      bgOfficialRetainHint: '每个会话的官方会话面板只保留最近 N 条本插件登记的已结束任务；更早的记录会从官方登记中移除，侧栏历史不受影响。无日志和快速结束的一次性命令不保留；运行中的任务不受影响。0 表示不保留已结束任务。',
+      bgOfficialRetainHint: '每个会话的官方会话面板只保留最近 N 条本插件登记的已结束任务；更早的记录会从官方登记中移除，侧栏历史不受影响。无日志和快速成功结束的命令不保留；运行中的任务不受影响。0 表示不保留已结束任务。',
       bgOfficialRetainUnit: '条',
       bgOfficialRetainSaved: '官方面板保留数量已保存。',
+      bgQuickSeconds: '快速结束的命令阈值',
+      bgQuickSecondsHint: '成功结束且运行时间不超过 N 秒的命令会被视为快速结束的命令，后台任务侧栏可将其隐藏。0 表示不按快速结束处理。',
+      bgQuickSecondsUnit: '秒',
+      bgQuickSecondsSaved: '快速结束的命令阈值已保存。',
       bgDefaultFilter: '后台任务侧栏默认查看(dsh-better-sidebar)',
       bgFollowOn: '跟随最新',
       bgFollowOff: '跟随',
@@ -537,9 +545,9 @@ window.__ModuleLoader__.load({
       cardExit: '退出码',
       cardInspect: '检查调用',
       cardNoOutput: '（无输出）',
-      bgHideQuick: '隐藏快速结束的一次性命令',
+      bgHideQuick: '隐藏快速结束的命令',
       bgQuickCount: '（{n}条）',
-      bgQuickOnly: '当前只有快速结束的一次性命令。java / node / go / python / web 这类长时服务启动后会出现在这里。',
+      bgQuickOnly: '当前只有快速结束的命令。java / node / go / python / web 这类长时服务启动后会出现在这里。',
     };
 
     /**
@@ -938,6 +946,7 @@ window.__ModuleLoader__.load({
       // Text while editing: an empty field must stay empty instead of jumping
       // to 0 on every keystroke; the value is saved when the field loses focus.
       const [officialRetainDraft, setOfficialRetainDraft] = React.useState('20');
+      const [quickSecondsDraft, setQuickSecondsDraft] = React.useState('15');
       const betterSidebar = useBetterSidebarPresent();
       // Follow-up reads while the host is still probing (see `load`).
       const retryTimer = React.useRef(null);
@@ -1242,6 +1251,10 @@ window.__ModuleLoader__.load({
         const saved = state?.ui?.officialRetain;
         if (Number.isFinite(saved)) setOfficialRetainDraft(String(saved));
       }, [state?.ui?.officialRetain]);
+      React.useEffect(() => {
+        const saved = state?.ui?.quickSuccessSeconds;
+        if (Number.isFinite(saved)) setQuickSecondsDraft(String(saved));
+      }, [state?.ui?.quickSuccessSeconds]);
 
       // Stop the follow-up loop when the page goes away (and restart it on a
       // remount, which a StrictMode double-mount does).
@@ -1432,6 +1445,35 @@ window.__ModuleLoader__.load({
         } catch (failure) {
           setBehaviorMsg({ id: 'official-retain', text: `${t('saveFailed')}：${failure.message}`, bad: true });
           setOfficialRetainDraft(String(saved));
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      // How long a successful command may run and still count as a "quick"
+      // command. 0 turns the classification off, so nothing is hidden.
+      const saveQuickSeconds = async () => {
+        const saved = Number.isFinite(state?.ui?.quickSuccessSeconds) ? state.ui.quickSuccessSeconds : 15;
+        const parsed = Number.parseInt(String(quickSecondsDraft).trim(), 10);
+        const value = Number.isFinite(parsed) ? Math.max(0, Math.min(3600, parsed)) : saved;
+        setQuickSecondsDraft(String(value));
+        if (value === saved) return;
+        setBusy(true);
+        setError(null);
+        setMessage(null);
+        setBehaviorMsg(null);
+        try {
+          const next = await request('/ui', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ quickSuccessSeconds: value }),
+          });
+          setState(next);
+          publishState(next);
+          setBehaviorMsg({ id: 'quick-seconds', text: t('bgQuickSecondsSaved'), bad: false });
+        } catch (failure) {
+          setBehaviorMsg({ id: 'quick-seconds', text: `${t('saveFailed')}：${failure.message}`, bad: true });
+          setQuickSecondsDraft(String(saved));
         } finally {
           setBusy(false);
         }
@@ -1887,6 +1929,27 @@ window.__ModuleLoader__.load({
           }),
           h('span', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } }, t('bgOfficialRetainUnit')))));
       behaviorRows.push(behaviorNote('official-retain'));
+      behaviorRows.push(row('quick-seconds',
+        h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
+          t('bgQuickSeconds'),
+          h(InfoTip, { text: t('bgQuickSecondsHint'), label: t('infoMore') })),
+        null,
+        h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+          h('input', {
+            type: 'number',
+            min: 0,
+            max: 3600,
+            step: 1,
+            value: quickSecondsDraft,
+            disabled: busy,
+            style: styles.retainInput,
+            'aria-label': t('bgQuickSeconds'),
+            onChange: (event) => setQuickSecondsDraft(event.target.value),
+            onBlur: () => { void saveQuickSeconds(); },
+            onKeyDown: (event) => { if (event.key === 'Enter') event.currentTarget.blur(); },
+          }),
+          h('span', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } }, t('bgQuickSecondsUnit')))));
+      behaviorRows.push(behaviorNote('quick-seconds'));
       // Only offered while the removed built-in section is hidden: turning it
       // on brings the Built-in Niubash card back; hiding it again is the
       // section's own Hide button.

@@ -183,6 +183,8 @@ function backgroundConfig(config) {
     // has its own auto-cleanup; this only bounds the official registry rows.
     officialRetain: saved.officialRetain
       ?? normalizeOfficialRetain(valueOf(inner.officialRetain, DEFAULT_OFFICIAL_RETAIN)),
+    quickSuccessSeconds: saved.quickSuccessSeconds
+      ?? normalizeQuickSuccessSeconds(valueOf(inner.quickSuccessSeconds, DEFAULT_QUICK_SUCCESS_SECONDS)),
   };
 }
 
@@ -226,6 +228,8 @@ export const Config = z.object({
     autoCleanupKeep: z.number().default(DEFAULT_AUTO_CLEANUP_KEEP),
     /** Finished jobs kept per conversation in the official session panel (0 = none). */
     officialRetain: z.number().default(DEFAULT_OFFICIAL_RETAIN),
+    /** Successful finishes within this many seconds count as quick (0 = off). */
+    quickSuccessSeconds: z.number().default(DEFAULT_QUICK_SUCCESS_SECONDS),
   }).default({}),
   /**
    * Embedded Niubash: ship a self-contained bash so a machine without one
@@ -300,6 +304,10 @@ function selectionFile() {
 
 /** The status filters the sidebar's background-jobs tab can open with. */
 const BG_DEFAULT_FILTERS = new Set(['all', 'running', 'failed']);
+/** Default window (seconds) for classifying a successful finish as "quick". */
+const DEFAULT_QUICK_SUCCESS_SECONDS = 15;
+/** Upper bound for the configurable quick-finish window. */
+const MAX_QUICK_SUCCESS_SECONDS = 3600;
 /**
  * Clamp a stored default-filter preference.
  * @param {unknown} value - the stored value.
@@ -307,6 +315,11 @@ const BG_DEFAULT_FILTERS = new Set(['all', 'running', 'failed']);
  */
 function normalizeBgDefaultFilter(value) {
   return BG_DEFAULT_FILTERS.has(value) ? value : 'all';
+}
+/** Accept only a whole number of seconds in [0, 3600]; 0 turns the rule off. */
+function normalizeQuickSuccessSeconds(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_QUICK_SUCCESS_SECONDS;
+  return Math.max(0, Math.min(MAX_QUICK_SUCCESS_SECONDS, Math.floor(value)));
 }
 
 let storeCache = { at: -1, value: null };
@@ -337,6 +350,7 @@ function readStore() {
   let autoCleanupKeep;
   let officialRetain;
   let bgDefaultFilter = 'all';
+  let quickSuccessSeconds;
   let embeddedSource = 'github';
   let embeddedCardHidden = false;
   if (stamp !== 0) {
@@ -370,13 +384,14 @@ function readStore() {
       if (Number.isFinite(parsed?.autoCleanupKeep)) autoCleanupKeep = Math.max(0, Math.floor(parsed.autoCleanupKeep));
       if (Number.isFinite(parsed?.officialRetain)) officialRetain = normalizeOfficialRetain(parsed.officialRetain);
       if (BG_DEFAULT_FILTERS.has(parsed?.bgDefaultFilter)) bgDefaultFilter = parsed.bgDefaultFilter;
+      if (Number.isFinite(parsed?.quickSuccessSeconds)) quickSuccessSeconds = normalizeQuickSuccessSeconds(parsed.quickSuccessSeconds);
       if (EMBEDDED_SOURCES.includes(parsed?.embeddedSource)) embeddedSource = parsed.embeddedSource;
       if (parsed?.embeddedCardHidden === true) embeddedCardHidden = true;
     } catch {
       // A corrupt file behaves like an empty one.
     }
   }
-  storeCache = { at: stamp, value: { shell, customPaths, shellConfigs, followTerminal, composerPicker, autoCleanup, autoCleanupKeep, officialRetain, bgDefaultFilter, embeddedSource, embeddedCardHidden } };
+  storeCache = { at: stamp, value: { shell, customPaths, shellConfigs, followTerminal, composerPicker, autoCleanup, autoCleanupKeep, officialRetain, bgDefaultFilter, quickSuccessSeconds, embeddedSource, embeddedCardHidden } };
   return storeCache.value;
 }
 
@@ -410,6 +425,7 @@ function writeStore(patch) {
   if (Number.isFinite(next.autoCleanupKeep)) payload.autoCleanupKeep = Math.max(0, Math.floor(next.autoCleanupKeep));
   if (Number.isFinite(next.officialRetain)) payload.officialRetain = normalizeOfficialRetain(next.officialRetain);
   payload.bgDefaultFilter = normalizeBgDefaultFilter(next.bgDefaultFilter);
+  if (Number.isFinite(next.quickSuccessSeconds)) payload.quickSuccessSeconds = normalizeQuickSuccessSeconds(next.quickSuccessSeconds);
   payload.embeddedSource = normalizeEmbeddedSource(next.embeddedSource);
   payload.embeddedCardHidden = next.embeddedCardHidden === true;
   const file = selectionFile();
@@ -2286,6 +2302,7 @@ async function statePayload(ctx, config, refresh, settle = false, cachedShells =
       composerPicker: readStore().composerPicker !== false,
       officialRetain: backgroundConfig(config).officialRetain,
       bgDefaultFilter: normalizeBgDefaultFilter(readStore().bgDefaultFilter),
+      quickSuccessSeconds: backgroundConfig(config).quickSuccessSeconds,
       embeddedSource: normalizeEmbeddedSource(readStore().embeddedSource),
       embeddedCardHidden: readStore().embeddedCardHidden === true,
     },
@@ -2697,6 +2714,12 @@ function registerRoutes(ctx, config) {
             }
             patch.bgDefaultFilter = body.bgDefaultFilter;
           }
+          if (Object.prototype.hasOwnProperty.call(body ?? {}, 'quickSuccessSeconds')) {
+            if (typeof body.quickSuccessSeconds !== 'number' || !Number.isFinite(body.quickSuccessSeconds)) {
+              return json(res, 400, { ok: false, error: 'quickSuccessSeconds must be a number' });
+            }
+            patch.quickSuccessSeconds = normalizeQuickSuccessSeconds(body.quickSuccessSeconds);
+          }
           if (Object.prototype.hasOwnProperty.call(body ?? {}, 'embeddedSource')) {
             if (!EMBEDDED_SOURCES.includes(body.embeddedSource)) {
               return json(res, 400, { ok: false, error: 'embeddedSource must be github or ghproxy' });
@@ -2710,10 +2733,13 @@ function registerRoutes(ctx, config) {
             patch.embeddedCardHidden = body.embeddedCardHidden;
           }
           if (Object.keys(patch).length === 0) {
-            return json(res, 400, { ok: false, error: 'composerPicker, officialRetain, bgDefaultFilter, embeddedSource or embeddedCardHidden is required' });
+            return json(res, 400, { ok: false, error: 'composerPicker, officialRetain, bgDefaultFilter, quickSuccessSeconds, embeddedSource or embeddedCardHidden is required' });
           }
           writeStore(patch);
           if (patch.officialRetain !== undefined) backgroundJobBridge?.setRetain?.(patch.officialRetain);
+          if (patch.quickSuccessSeconds !== undefined && backgroundSessions !== null) {
+            backgroundSessions.quickSuccessMs = patch.quickSuccessSeconds * 1000;
+          }
           if (patch.embeddedSource !== undefined) embeddedUpdateState = { status: 'unknown', at: Date.now() };
           return json(res, 200, await statePayload(ctx, config, false, false, true));
         }
@@ -3180,6 +3206,7 @@ export function apply(ctx, config) {
       maxJobs: bg.maxJobs,
       autoCleanup: bg.autoCleanup,
       autoCleanupKeep: bg.autoCleanupKeep,
+      quickSuccessMs: bg.quickSuccessSeconds * 1000,
       debug: (...parts) => debug('bg', ...parts),
     });
     return () => {

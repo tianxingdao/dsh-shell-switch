@@ -44,6 +44,8 @@ const DEFAULT_AUTO_CLEANUP_KEEP = 50;
  * to see.
  */
 const QUICK_SUCCESS_MS = 15_000;
+/** Largest accepted quick-success window (one hour), in milliseconds. */
+const MAX_QUICK_SUCCESS_MS = 3_600_000;
 /** How often the liveness sweep re-checks a running job's pid. */
 const SWEEP_MS = 4000;
 /**
@@ -328,6 +330,10 @@ export class BackgroundSessions {
     // (log file included). Default: enabled, keep 50.
     this.autoCleanup = options.autoCleanup !== false;
     this.autoCleanupKeep = Number.isFinite(options.autoCleanupKeep) ? options.autoCleanupKeep : DEFAULT_AUTO_CLEANUP_KEEP;
+    // A successful finish within this window is a "quick" command (hidden by
+    // default in the sidebar). 0 disables the classification entirely.
+    const quickMs = Number.isFinite(options.quickSuccessMs) ? options.quickSuccessMs : QUICK_SUCCESS_MS;
+    this.quickSuccessMs = Math.max(0, Math.min(MAX_QUICK_SUCCESS_MS, quickMs));
     this.debug = options.debug ?? (() => {});
     /** @type {Map<string, object>} jobId → record */
     this.jobs = new Map();
@@ -1005,7 +1011,8 @@ export class BackgroundSessions {
       durationMs,
       // A one-shot command that already succeeded: hidden by default in the
       // panel (a quick FAILURE with output stays visible — that is a signal).
-      quickSuccess: status === 'exited' && (record.exitCode ?? 0) === 0 && durationMs <= QUICK_SUCCESS_MS,
+      quickSuccess: status === 'exited' && (record.exitCode ?? 0) === 0
+        && this.quickSuccessMs > 0 && durationMs <= this.quickSuccessMs,
       // Who ended a killed job: the panel's Stop button ('manual') or a tool
       // call such as bg_kill ('call'). Older records only kept killReason.
       killSource: status === 'killed'
