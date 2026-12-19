@@ -3995,7 +3995,12 @@ window.__ModuleLoader__.load({
           const byOwner = groupByOwner(visible);
           const mine = byOwner.get(sessionId) ?? [];
           byOwner.delete(sessionId);
-          if (mine.length > 0) body.push(renderGroup('this', t('bgThis'), mine, { current: true, cleanupSession: sessionId }));
+          if (mine.length > 0) {
+            // The current conversation is collapsible too, so 全部折叠/展开
+            // controls every group shown here, including this session.
+            collapsibleKeys.push('this');
+            body.push(renderGroup('this', t('bgThis'), mine, { current: true, collapsible: true, cleanupSession: sessionId }));
+          }
           let index = 0;
           for (const [owner, jobs] of byOwner) {
             index += 1;
