@@ -66,6 +66,10 @@ const API = '/api/dsh-shell-switch';
 const SETTINGS_FILE = 'shell-switch.json';
 const DEFAULT_SHELL = 'auto';
 const isWin = process.platform === 'win32';
+/** Default window (seconds) for classifying a successful finish as "quick". */
+const DEFAULT_QUICK_SUCCESS_SECONDS = 15;
+/** Upper bound for the configurable quick-finish window. */
+const MAX_QUICK_SUCCESS_SECONDS = 3600;
 
 /**
  * Resolve a package that ships with the running DeepSeek Harness installation.
@@ -304,10 +308,6 @@ function selectionFile() {
 
 /** The status filters the sidebar's background-jobs tab can open with. */
 const BG_DEFAULT_FILTERS = new Set(['all', 'running', 'failed']);
-/** Default window (seconds) for classifying a successful finish as "quick". */
-const DEFAULT_QUICK_SUCCESS_SECONDS = 15;
-/** Upper bound for the configurable quick-finish window. */
-const MAX_QUICK_SUCCESS_SECONDS = 3600;
 /**
  * Clamp a stored default-filter preference.
  * @param {unknown} value - the stored value.
