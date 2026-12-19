@@ -572,3 +572,46 @@ test('lowering the retention limit trims records already in the official panel',
     sessions.dispose();
   }
 });
+
+test('clearFinished removes only this bridge\'s settled records for the requested owner', async () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const jobs = new FakeJobs();
+  const bridge = new BackgroundJobBridge({ sessions, jobs, debug: () => {}, retain: 10 });
+  try {
+    const failedJob = (owner, label) => bridge.start({
+      kind: 'bash',
+      owner,
+      input: {
+        ...longRunningNode(),
+        argv: [process.execPath, '-e', `console.log(${JSON.stringify(label)}); process.exit(1)`],
+        command: `node ${label}.js`,
+        label,
+      },
+    });
+    const a = failedJob('session-a', 'clear-a');
+    const b = failedJob('session-b', 'clear-b');
+    await jobs.settled(a.id);
+    await jobs.settled(b.id);
+    // A record from another producer must never be touched by this bridge.
+    jobs.records.set('native-1', {
+      id: 'native-1',
+      spec: { kind: 'bash', label: 'native' },
+      owner: 'session-a',
+      status: 'completed',
+      startedAt: Date.now(),
+      finishedAt: Date.now(),
+      removed: false,
+    });
+
+    assert.equal(bridge.clearFinished('session-a'), 1);
+    assert.equal(jobs.records.get(a.id)?.removed, true, 'the finished plugin record is removed');
+    assert.equal(jobs.records.get(b.id)?.removed, false, 'another conversation keeps its record');
+    assert.equal(jobs.records.get('native-1')?.removed, false, 'another producer keeps its record');
+
+    assert.equal(bridge.clearFinished(), 1);
+    assert.equal(jobs.records.get(b.id)?.removed, true, 'omitting the owner clears every conversation');
+  } finally {
+    bridge.dispose();
+    sessions.dispose();
+  }
+});

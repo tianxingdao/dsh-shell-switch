@@ -338,6 +338,7 @@ function readStore() {
   let officialRetain;
   let bgDefaultFilter = 'all';
   let embeddedSource = 'github';
+  let embeddedCardHidden = false;
   if (stamp !== 0) {
     try {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -370,11 +371,12 @@ function readStore() {
       if (Number.isFinite(parsed?.officialRetain)) officialRetain = normalizeOfficialRetain(parsed.officialRetain);
       if (BG_DEFAULT_FILTERS.has(parsed?.bgDefaultFilter)) bgDefaultFilter = parsed.bgDefaultFilter;
       if (EMBEDDED_SOURCES.includes(parsed?.embeddedSource)) embeddedSource = parsed.embeddedSource;
+      if (parsed?.embeddedCardHidden === true) embeddedCardHidden = true;
     } catch {
       // A corrupt file behaves like an empty one.
     }
   }
-  storeCache = { at: stamp, value: { shell, customPaths, shellConfigs, followTerminal, composerPicker, autoCleanup, autoCleanupKeep, officialRetain, bgDefaultFilter, embeddedSource } };
+  storeCache = { at: stamp, value: { shell, customPaths, shellConfigs, followTerminal, composerPicker, autoCleanup, autoCleanupKeep, officialRetain, bgDefaultFilter, embeddedSource, embeddedCardHidden } };
   return storeCache.value;
 }
 
@@ -409,6 +411,7 @@ function writeStore(patch) {
   if (Number.isFinite(next.officialRetain)) payload.officialRetain = normalizeOfficialRetain(next.officialRetain);
   payload.bgDefaultFilter = normalizeBgDefaultFilter(next.bgDefaultFilter);
   payload.embeddedSource = normalizeEmbeddedSource(next.embeddedSource);
+  payload.embeddedCardHidden = next.embeddedCardHidden === true;
   const file = selectionFile();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
@@ -1040,11 +1043,28 @@ function beginEmbeddedJob(op) {
     startedAt: Date.now(),
     finishedAt: null,
     running: true,
+    cancelling: false,
+    controller: new AbortController(),
     progress: null,
     result: null,
   };
   embeddedProgress = null;
   return embeddedJob;
+}
+
+/** Abort the running embedded install/update, if there is one. */
+function cancelEmbeddedJob() {
+  if (embeddedJob === null || embeddedJob.running !== true) return false;
+  embeddedJob.cancelling = true;
+  try { embeddedJob.controller.abort(); } catch { /* ignore */ }
+  return true;
+}
+
+/** The job as sent to clients: never expose the AbortController. */
+function publicEmbeddedJob(job) {
+  if (job === null) return null;
+  const { controller: _controller, ...rest } = job;
+  return rest;
 }
 
 /** Record a progress event on the host and on the running job. */
@@ -2267,6 +2287,7 @@ async function statePayload(ctx, config, refresh, settle = false, cachedShells =
       officialRetain: backgroundConfig(config).officialRetain,
       bgDefaultFilter: normalizeBgDefaultFilter(readStore().bgDefaultFilter),
       embeddedSource: normalizeEmbeddedSource(readStore().embeddedSource),
+      embeddedCardHidden: readStore().embeddedCardHidden === true,
     },
     sandbox: policy ?? null,
     settingsFile: selectionFile(),
@@ -2393,7 +2414,18 @@ function registerRoutes(ctx, config) {
           // flag and the final result so a reopened Settings page resumes the
           // same operation instead of losing it. Read-only, so it stays behind
           // the same-origin check above like every other route.
-          return json(res, 200, { ok: true, progress: embeddedProgress, job: embeddedJob });
+          return json(res, 200, { ok: true, progress: embeddedProgress, job: publicEmbeddedJob(embeddedJob) });
+        }
+        if (req.method === 'POST' && tail === '/embedded/cancel') {
+          if (!String(req.headers['content-type'] ?? '').toLowerCase().includes('application/json')) {
+            return json(res, 415, { ok: false, error: 'content-type must be application/json' });
+          }
+          if (!cancelEmbeddedJob()) {
+            // Nothing left to abort (it finished between the click and this
+            // request): not an error, the client simply waits for the result.
+            return json(res, 200, { ok: true, cancelling: false });
+          }
+          return json(res, 200, { ok: true, cancelling: true });
         }
         if (req.method === 'POST' && tail === '/embedded/install') {
           if (!String(req.headers['content-type'] ?? '').toLowerCase().includes('application/json')) {
@@ -2401,17 +2433,22 @@ function registerRoutes(ctx, config) {
           }
           const job = beginEmbeddedJob('install');
           if (job === null) return json(res, 409, { ok: false, error: 'another embedded operation is already running' });
+          const signal = job.controller.signal;
           let result;
           const endpoints = embeddedEndpoints();
           try {
             result = await installEmbedded({
               baseUrl: endpoints.baseUrl,
               debug: (...p) => debug('embedded', ...p),
+              signal,
               // Forward progress to the polling endpoint. An HTTP reply is
               // single-shot, so intermediate JSON written to the same res 
               // would corrupt the final result; a poll keeps the channel clean.
               onEvent: noteEmbeddedProgress,
             });
+            if (job.cancelling && result.ok !== true) {
+              result = { ok: false, cancelled: true, error: 'cancelled' };
+            }
             if (result.ok) { discovery = { at: 0, shells: [] }; embeddedUpdateState = { status: 'unknown', at: Date.now() }; }
           } finally {
             finishEmbeddedJob(job, result ?? { ok: false, error: 'install aborted' });
@@ -2439,6 +2476,7 @@ function registerRoutes(ctx, config) {
           // during the lookup already sees this operation as running.
           const job = beginEmbeddedJob('update');
           if (job === null) return json(res, 409, { ok: false, error: 'another embedded operation is already running' });
+          const signal = job.controller.signal;
           let result;
           const endpoints = embeddedEndpoints();
           try {
@@ -2450,7 +2488,12 @@ function registerRoutes(ctx, config) {
               const checked = await checkUpdate({
                 apiBase: endpoints.releasesApi,
                 timeoutMs: endpoints.source === 'ghproxy' || endpoints.custom ? 20000 : undefined,
+                signal,
               });
+              if (job.cancelling) {
+                result = { ok: false, cancelled: true, error: 'cancelled' };
+                return json(res, 500, result);
+              }
               if (checked.status !== 'update-available' || typeof checked.latest !== 'string') {
                 result = { ok: false, error: checked.status === 'up-to-date' ? 'already up to date' : (checked.error ?? 'no newer version found') };
                 return json(res, 400, result);
@@ -2461,11 +2504,15 @@ function registerRoutes(ctx, config) {
               baseUrl: endpoints.baseUrl,
               keep: 1,
               debug: (...p) => debug('embedded', ...p),
+              signal,
               // Forward progress to the polling endpoint. An HTTP reply is
               // single-shot, so intermediate JSON written to the same res 
               // would corrupt the final result; a poll keeps the channel clean.
               onEvent: noteEmbeddedProgress,
             });
+            if (job.cancelling && result.ok !== true) {
+              result = { ok: false, cancelled: true, error: 'cancelled' };
+            }
             if (result.ok) {
               discovery = { at: 0, shells: [] };
               embeddedUpdateState = { status: 'up-to-date', current: result.version, latest: result.version, at: Date.now() };
@@ -2656,8 +2703,14 @@ function registerRoutes(ctx, config) {
             }
             patch.embeddedSource = body.embeddedSource;
           }
+          if (Object.prototype.hasOwnProperty.call(body ?? {}, 'embeddedCardHidden')) {
+            if (typeof body.embeddedCardHidden !== 'boolean') {
+              return json(res, 400, { ok: false, error: 'embeddedCardHidden must be a boolean' });
+            }
+            patch.embeddedCardHidden = body.embeddedCardHidden;
+          }
           if (Object.keys(patch).length === 0) {
-            return json(res, 400, { ok: false, error: 'composerPicker, officialRetain, bgDefaultFilter or embeddedSource is required' });
+            return json(res, 400, { ok: false, error: 'composerPicker, officialRetain, bgDefaultFilter, embeddedSource or embeddedCardHidden is required' });
           }
           writeStore(patch);
           if (patch.officialRetain !== undefined) backgroundJobBridge?.setRetain?.(patch.officialRetain);
@@ -2720,7 +2773,10 @@ function registerRoutes(ctx, config) {
           }
           const sessionId = typeof body?.session === 'string' && body.session.length > 0 ? body.session : undefined;
           const removed = backgroundSessions.removeStopped(sessionId);
-          return json(res, 200, { ok: true, removed });
+          // Also drop this plugin's finished records from the official job
+          // registry so the session panel's list clears at the same time.
+          const cleared = backgroundJobBridge?.clearFinished?.(sessionId) ?? 0;
+          return json(res, 200, { ok: true, removed, cleared });
         }
         // Update the auto-cleanup policy at runtime.
         if (req.method === 'POST' && tail === '/jobs/auto-cleanup') {
@@ -3078,10 +3134,13 @@ export function apply(ctx, config) {
         void installEmbedded({
           baseUrl: endpoints.baseUrl,
           debug: (...p) => debug('embedded', ...p),
+          signal: job.controller.signal,
           onEvent: noteEmbeddedProgress,
         })
           .then((r) => {
-            result = r;
+            result = job.cancelling && r.ok !== true
+              ? { ok: false, cancelled: true, error: 'cancelled' }
+              : r;
             if (r.ok) { discovery = { at: 0, shells: [] }; debug('embedded-installed', r.path ?? ''); }
             else if (!r.skipped) debug('embedded-install-failed', r.error ?? '');
           })

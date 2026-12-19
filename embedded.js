@@ -335,6 +335,8 @@ async function download(url, dest, signal, debug = () => {}, onProgress) {
     } catch (error) {
       lastError = error;
       const msg = String(error?.message ?? error);
+      // A user-requested cancel must not be retried after the backoff.
+      if (signal?.aborted) throw new Error('aborted');
       debug(`embedded: download attempt ${attempt}/${DOWNLOAD_ATTEMPTS} failed (${msg}); retrying with resume`);
       // Backoff before the next attempt (200ms, 400ms, ... capped at 2s).
       await new Promise((resolve) => setTimeout(resolve, Math.min(2000, 200 * 2 ** (attempt - 1))));
@@ -627,6 +629,7 @@ export async function installEmbedded(options = {}) {
     debug('embedded: extracting');
     emit('extract');
     extractTarGz(archivePath, vdir);
+    if (options.signal?.aborted) throw new Error('aborted');
     const launcherDir = findLauncherDir(vdir, desc.exeRel);
     if (launcherDir === undefined) {
       throw new Error('archive did not contain the niu launcher');
@@ -651,6 +654,7 @@ export async function installEmbedded(options = {}) {
       throw new Error(`the extracted package failed its self-check: ${why}`);
     }
     emit('healthcheck');
+    if (options.signal?.aborted) throw new Error('aborted');
     writeCurrentTag(tag);
     debug('embedded: installed at ' + exePath);
     emit('done', { version: tag, path: exePath });
@@ -836,6 +840,7 @@ export async function updateEmbedded(tag, options = {}) {
   }
   const install = await installEmbedded({ ...options, tag: target, op: 'update' });
   if (!install.ok) return { ok: false, error: install.error };
+  if (options.signal?.aborted) return { ok: false, error: 'aborted' };
   // Verify the freshly extracted binary actually runs before trusting it.
   const exe = resolveInVersionDir(target, desc.exeRel);
   if (exe === undefined) {

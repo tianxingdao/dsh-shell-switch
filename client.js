@@ -206,6 +206,9 @@ window.__ModuleLoader__.load({
       pwshHiddenNote: 'on Windows the shipped pwsh tool stays hidden from every Agent while this plugin is active (disable or remove it to bring it back),',
       embGroup: 'Built-in bash (bundled)',
       embTitle: 'Built-in Niubash',
+      embHide: 'Hide',
+      embShow: 'Show built-in Niubash',
+      embHideSaved: 'Built-in Niubash section hidden.',
       embSource: 'Download source',
       embSourceGithub: 'GitHub (official)',
       embSourceGhproxy: 'China mirror (gh-proxy.com)',
@@ -218,6 +221,9 @@ window.__ModuleLoader__.load({
       embInstall: 'Download built-in bash',
       embRemove: 'Remove built-in bash',
       embWorking: 'Working…',
+      embStop: 'Stop download',
+      embStopping: 'Stopping…',
+      embStopped: 'Download stopped.',
       embInstalled: 'Built-in bash installed',
       embRemoved: 'Built-in bash removed',
       embFailed: 'Built-in bash action failed',
@@ -246,6 +252,9 @@ window.__ModuleLoader__.load({
       bgNav: 'Background jobs',
       bgDescription: 'Persistent background processes started by the shell',
       bgDetail: 'Details',
+      bgOfficialCleanupConfirm: 'Clear finished background jobs in this conversation? Running jobs are kept.',
+      bgOfficialCleanupCancel: 'Cancel',
+      bgOfficialCleanupOk: 'Clear',
       bgOpenSidebar: 'Open background jobs in the sidebar',
       bgThis: 'This conversation',
       bgAll: 'All conversations',
@@ -287,6 +296,8 @@ window.__ModuleLoader__.load({
       bgCleanupStopped: 'Clear ended',
       bgCleanupHint: 'Delete finished jobs and their logs (running jobs are kept)',
       bgCleanupFailed: 'Cleanup failed',
+      bgCleanupConfirm: 'Clear finished background jobs in this conversation? Running jobs are kept.',
+      bgCleanupConfirmAll: 'Clear finished background jobs in all conversations? Running jobs are kept.',
       bgAutoCleanup: 'Auto-clean finished jobs',
       bgAutoKeep: 'Keep latest',
       bgAutoKeepUnit: 'jobs',
@@ -402,6 +413,9 @@ window.__ModuleLoader__.load({
       pwshHiddenNote: '在 Windows 上本插件启用期间官方 pwsh 工具对所有 Agent 隐藏（停用或卸载即恢复），',
       embGroup: '内置 bash（插件自带）',
       embTitle: '内置 Niubash',
+      embHide: '隐藏',
+      embShow: '显示内置 Niubash',
+      embHideSaved: '已隐藏内置 Niubash 区域。',
       embSource: '下载源',
       embSourceGithub: 'GitHub 官方',
       embSourceGhproxy: '国内加速（gh-proxy.com）',
@@ -414,6 +428,9 @@ window.__ModuleLoader__.load({
       embInstall: '下载内置 bash',
       embRemove: '移除内置 bash',
       embWorking: '处理中…',
+      embStop: '停止下载',
+      embStopping: '停止中…',
+      embStopped: '已停止下载。',
       embInstalled: '内置 bash 已安装',
       embRemoved: '内置 bash 已移除',
       embFailed: '内置 bash 操作失败',
@@ -442,6 +459,9 @@ window.__ModuleLoader__.load({
       bgNav: '后台任务',
       bgDescription: '由 shell 启动的持久化后台进程',
       bgDetail: '详情',
+      bgOfficialCleanupConfirm: '清理本会话已结束的后台任务？运行中的任务会保留。',
+      bgOfficialCleanupCancel: '取消',
+      bgOfficialCleanupOk: '清理',
       bgOpenSidebar: '在侧栏查看后台任务',
       bgThis: '本会话',
       bgAll: '全部会话',
@@ -483,6 +503,8 @@ window.__ModuleLoader__.load({
       bgCleanupStopped: '清理已结束',
       bgCleanupHint: '删除已结束的任务及其日志（运行中的任务会保留）',
       bgCleanupFailed: '清理失败',
+      bgCleanupConfirm: '清理本会话已结束的后台任务？运行中的任务会保留。',
+      bgCleanupConfirmAll: '清理所有会话已结束的后台任务？运行中的任务会保留。',
       bgAutoCleanup: '自动清理已结束任务',
       bgAutoKeep: '保留最近',
       bgAutoKeepUnit: '条',
@@ -906,6 +928,7 @@ window.__ModuleLoader__.load({
       }, [behaviorMsg]);
       const [embCheck, setEmbCheck] = React.useState(null);
       const [embOp, setEmbOp] = React.useState(null);
+      const [embStopping, setEmbStopping] = React.useState(false);
       const [embProgress, setEmbProgress] = React.useState(null);
       // The polling timer of a running install/update, so closing the
       // Settings page stops it and a remount can start a fresh one.
@@ -986,6 +1009,11 @@ window.__ModuleLoader__.load({
 
       /** Apply an install/update outcome to the page (message, update check, state). */
       const showEmbOutcome = async (op, result) => {
+        if (result?.cancelled === true || result?.error === 'cancelled') {
+          setEmbMsg(t('embStopped'));
+          await load(true);
+          return;
+        }
         if (op === 'install') {
           setEmbMsg(result?.ok === true
             ? `${t('embInstalled')}${result.path ? `：${result.path}` : ''}`
@@ -1012,6 +1040,7 @@ window.__ModuleLoader__.load({
         setEmbMsg(null);
         // Only the install (download+extract) is long enough to be worth polling.
         const stopPoll = action === 'install' ? startEmbPoll('install') : null;
+        setEmbStopping(false);
         try {
           const res = await request(`/embedded/${action}`, {
             method: 'POST',
@@ -1025,10 +1054,29 @@ window.__ModuleLoader__.load({
             await load(true);
           }
         } catch (failure) {
-          setEmbMsg(`${t('embFailed')}：${failure.message}`);
+          setEmbMsg(failure.message === 'cancelled'
+            ? t('embStopped')
+            : `${t('embFailed')}：${failure.message}`);
         } finally {
           if (stopPoll !== null) { stopPoll(); if (embPollRef.current === stopPoll) embPollRef.current = null; setEmbProgress(null); }
           setEmbBusy(false);
+          setEmbStopping(false);
+        }
+      };
+
+      /** Ask the host to abort the running embedded download/update. */
+      const stopEmbedded = async () => {
+        if (embStopping) return;
+        setEmbStopping(true);
+        try {
+          await request('/embedded/cancel', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({}),
+          });
+        } catch (failure) {
+          setEmbStopping(false);
+          setEmbMsg(`${t('embFailed')}：${failure.message}`);
         }
       };
 
@@ -1053,6 +1101,7 @@ window.__ModuleLoader__.load({
       /** Download + switch to the latest embedded Niubash (manual click only). */
       const updateEmb = async () => {
         setEmbOp('update');
+        setEmbStopping(false);
         setEmbMsg(null);
         const stopPoll = startEmbPoll('update');
         try {
@@ -1063,12 +1112,15 @@ window.__ModuleLoader__.load({
           });
           await showEmbOutcome('update', res);
         } catch (failure) {
-          setEmbMsg(`${t('embFailed')}：${failure.message}`);
+          setEmbMsg(failure.message === 'cancelled'
+            ? t('embStopped')
+            : `${t('embFailed')}：${failure.message}`);
         } finally {
           stopPoll();
           if (embPollRef.current === stopPoll) embPollRef.current = null;
           setEmbProgress(null);
           setEmbOp(null);
+          setEmbStopping(false);
         }
       };
 
@@ -1160,6 +1212,7 @@ window.__ModuleLoader__.load({
             if (job.running === true && (job.op === 'update' || job.op === 'install')) {
               if (job.op === 'install') setEmbBusy(true);
               else setEmbOp('update');
+              setEmbStopping(job.cancelling === true);
               setEmbProgress(job.progress ?? { op: job.op, phase: 'download-start' });
               startEmbPoll(job.op, async (result) => {
                 if (cancelled) return;
@@ -1168,6 +1221,7 @@ window.__ModuleLoader__.load({
                 setEmbProgress(null);
                 setEmbBusy(false);
                 setEmbOp(null);
+                setEmbStopping(false);
               });
             } else if (typeof job.finishedAt === 'number' && Date.now() - job.finishedAt < 300000) {
               await showEmbOutcome(job.op, job.result);
@@ -1435,6 +1489,39 @@ window.__ModuleLoader__.load({
         }
       };
 
+      // Hides the Built-in Niubash section once the embedded bash is removed.
+      // The Behaviour group then offers a switch to bring the section back.
+      const saveEmbeddedCardHidden = async (hidden) => {
+        if (hidden === (state?.ui?.embeddedCardHidden === true)) return;
+        setBusy(true);
+        setError(null);
+        setMessage(null);
+        setBehaviorMsg(null);
+        try {
+          const next = await request('/ui', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ embeddedCardHidden: hidden }),
+          });
+          setState(next);
+          publishState(next);
+          if (hidden) {
+            setBehaviorMsg({ id: 'embedded-card', text: t('embHideSaved'), bad: false });
+          } else {
+            setEmbMsg(null);
+          }
+        } catch (failure) {
+          const text = `${t('saveFailed')}：${failure.message}`;
+          if (hidden) {
+            setEmbMsg(text);
+          } else {
+            setBehaviorMsg({ id: 'embedded-card', text, bad: true });
+          }
+        } finally {
+          setBusy(false);
+        }
+      };
+
       const addManual = async () => {
         const value = manualPath.trim();
         if (value === '') return;
@@ -1544,6 +1631,7 @@ window.__ModuleLoader__.load({
         : null;
       const embInfo = state.embedded ?? null;
       const embeddedSource = normalizeEmbeddedSource(state?.ui?.embeddedSource);
+      const embeddedCardHidden = state?.ui?.embeddedCardHidden === true;
 
       // One page, in the order the questions come: which shell, what that
       // choice resolves to, how it is tuned, what else follows it, and finally
@@ -1799,6 +1887,14 @@ window.__ModuleLoader__.load({
           }),
           h('span', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } }, t('bgOfficialRetainUnit')))));
       behaviorRows.push(behaviorNote('official-retain'));
+      // Only offered while the removed built-in section is hidden: turning it
+      // on brings the Built-in Niubash card back; hiding it again is the
+      // section's own Hide button.
+      if (embInfo !== null && embInfo.supported === true && embInfo.installed !== true && embeddedCardHidden) {
+        behaviorRows.push(row('embedded-card', t('embShow'), null,
+          toggleSwitch(false, (checked) => { if (checked) void saveEmbeddedCardHidden(false); }, busy)));
+        behaviorRows.push(behaviorNote('embedded-card'));
+      }
       if (betterSidebar) {
         behaviorRows.push(row('bg-default-filter', t('bgDefaultFilter'), null,
           h('select', {
@@ -1858,10 +1954,18 @@ window.__ModuleLoader__.load({
       }, running
         ? t('embRollingBack')
         : embRollbackTarget === null ? t('embRollback') : `${t('embRollback')} → v${embRollbackTarget}`);
+      const embStopButton = h('button', {
+        key: 'stop',
+        type: 'button',
+        style: styles.pill,
+        disabled: embStopping,
+        onClick: () => { void stopEmbedded(); },
+      }, embStopping ? t('embStopping') : t('embStop'));
       const embButtons = [];
       if (embBusy || embOp !== null) {
         if (embOp === 'update') {
           embButtons.push(embUpdateButton(true));
+          embButtons.push(embStopButton);
         } else if (embOp === 'rollback') {
           embButtons.push(embRollbackButton(true));
         } else if (embInfo.installed === true) {
@@ -1880,6 +1984,7 @@ window.__ModuleLoader__.load({
             disabled: true,
             onClick: () => embeddedAction('install'),
           }, t('embWorking')));
+          embButtons.push(embStopButton);
         }
       } else {
         embButtons.push(embInfo.installed === true
@@ -1916,9 +2021,21 @@ window.__ModuleLoader__.load({
       }
 
       // Built-in Niubash: part of choosing a shell, so it stays on this page.
+      // Once the embedded bash is removed, the section can be hidden; an
+      // installed embedded bash always keeps it visible.
       const embeddedSection = embInfo !== null && embInfo.supported === true
+        && (embInfo.installed === true || !embeddedCardHidden)
         ? h('div', { style: styles.stack },
-          h('h3', { style: styles.groupTitle }, t('embTitle')),
+          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
+            h('h3', { style: styles.groupTitle }, t('embTitle')),
+            embInfo.installed === true
+              ? null
+              : h('button', {
+                type: 'button',
+                style: { ...styles.pill, ...styles.pillQuiet, padding: '3px 8px', fontSize: '12px' },
+                disabled: busy || embBusy || embOp !== null,
+                onClick: () => { void saveEmbeddedCardHidden(true); },
+              }, t('embHide'))),
           card([
             row('emb-version', t('embCurrentVersion'),
               embInfo.installed === true ? null : t('embStateMissing'),
@@ -2874,6 +2991,18 @@ window.__ModuleLoader__.load({
       let userCollapsed = false;
       const autoFolds = new WeakSet();
       const DETAIL_ATTR = 'data-dsh-sw-detail';
+      const CLEANUP_ATTR = 'data-dsh-sw-cleanup';
+      const ACTIONS_ATTR = 'data-dsh-sw-official-actions';
+      const CONFIRM_ATTR = 'data-dsh-sw-cleanup-confirm';
+      let confirmPopover = null;
+      let confirmAnchor = null;
+
+      const closeConfirm = () => {
+        if (confirmPopover === null) return;
+        confirmPopover.remove();
+        confirmPopover = null;
+        confirmAnchor = null;
+      };
 
       const closeOverlay = () => {
         if (overlay === null) return;
@@ -2940,23 +3069,109 @@ window.__ModuleLoader__.load({
         if (service === null || typeof service.openTab !== 'function') return false;
         return typeof service.isTabEnabled !== 'function' || service.isTabEnabled(JOBS_TAB_ID) === true;
       };
+
       /**
-       * Put a small "Details" control at the right edge of the 后台任务 title
-       * row, just before the section drag handle. It opens the better-sidebar
-       * jobs tab for this very conversation; it is only present while that
-       * optional plugin and its jobs tab are usable.
+       * A small confirmation bubble anchored under a button. Clicking outside
+       * (or pressing Escape) closes it; only the explicit confirm button sends
+       * the cleanup request, so a second click is genuinely required.
+       */
+      const openConfirm = (anchor, sessionId, onConfirmed) => {
+        if (confirmPopover !== null && confirmAnchor === anchor) {
+          closeConfirm();
+          return;
+        }
+        closeConfirm();
+        const box = document.createElement('div');
+        box.setAttribute(CONFIRM_ATTR, '');
+        box.setAttribute('role', 'dialog');
+        const message = document.createElement('div');
+        message.setAttribute('data-dsh-sw-confirm-message', '');
+        message.textContent = t('bgOfficialCleanupConfirm');
+        const actions = document.createElement('div');
+        actions.setAttribute('data-dsh-sw-confirm-actions', '');
+        const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.textContent = t('bgOfficialCleanupCancel');
+        const ok = document.createElement('button');
+        ok.type = 'button';
+        ok.setAttribute('data-dsh-sw-confirm-ok', '');
+        ok.textContent = t('bgOfficialCleanupOk');
+        cancel.addEventListener('click', (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          closeConfirm();
+        });
+        ok.addEventListener('click', (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (ok.disabled) return;
+          ok.disabled = true;
+          cancel.disabled = true;
+          void Promise.resolve(onConfirmed()).then(() => {
+            closeConfirm();
+          }, (failure) => {
+            message.textContent = `${t('bgCleanupFailed')}：${failure?.message ?? failure}`;
+            message.setAttribute('data-dsh-sw-confirm-error', '');
+            ok.disabled = false;
+            cancel.disabled = false;
+          });
+        });
+        actions.append(cancel, ok);
+        box.append(message, actions);
+        document.body.appendChild(box);
+        const rect = anchor.getBoundingClientRect();
+        const width = box.offsetWidth > 0 ? box.offsetWidth : 240;
+        const height = box.offsetHeight > 0 ? box.offsetHeight : 80;
+        const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
+        let top = rect.bottom + 6;
+        if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - height - 6);
+        box.style.left = `${left}px`;
+        box.style.top = `${top}px`;
+        confirmPopover = box;
+        confirmAnchor = anchor;
+      };
+
+      const requestCleanup = async (sessionId) => {
+        await request('/jobs/cleanup', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ session: sessionId }),
+        });
+        void refresh();
+      };
+
+      /**
+       * Put small "Details" and "Clear" controls at the right edge of the
+       * 后台任务 title row, just before the section drag handle. Details opens
+       * the better-sidebar jobs tab for this conversation and only appears
+       * while that optional plugin and its tab are usable; Clear removes this
+       * conversation's finished jobs after a confirmation bubble.
        */
       const syncDetail = (section) => {
         // `data-session-panel-activities` sits on the activity list inside the
         // section body; the title lives on the containing panel section.
         const owner = section.closest('[data-session-panel-section]') ?? section;
-        const button = owner.querySelector(`[${DETAIL_ATTR}]`);
         const heading = owner.querySelector('h2');
-        if (!canOpenSidebar() || heading === null || sessionIdOf(section) === '') {
-          if (button !== null) button.remove();
+        const sessionId = sessionIdOf(section);
+        if (heading === null || sessionId === '') {
+          const stale = owner.querySelector(`[${ACTIONS_ATTR}]`);
+          if (stale !== null) stale.remove();
+          closeConfirm();
           return;
         }
-        if (button === null) {
+        let container = owner.querySelector(`[${ACTIONS_ATTR}]`);
+        if (container === null) {
+          container = document.createElement('div');
+          container.setAttribute(ACTIONS_ATTR, '');
+          heading.after(container);
+        }
+        if (heading.nextElementSibling !== container) heading.after(container);
+        const detailLabel = t('bgOpenSidebar');
+        let detail = container.querySelector(`[${DETAIL_ATTR}]`);
+        if (!canOpenSidebar()) {
+          if (detail !== null) detail.remove();
+          detail = null;
+        } else if (detail === null) {
           const control = document.createElement('button');
           control.type = 'button';
           control.setAttribute(DETAIL_ATTR, '');
@@ -2964,7 +3179,6 @@ window.__ModuleLoader__.load({
             event.preventDefault();
             event.stopPropagation();
             if (!canOpenSidebar()) return;
-            const sessionId = sessionIdOf(section);
             const service = betterSidebarService;
             if (sessionId === '' || service === null) return;
             // An already-open tab may be left on "All conversations": reset it
@@ -2980,15 +3194,34 @@ window.__ModuleLoader__.load({
             const toggle = document.getElementById(`dsh-session-panel-toggle-${sessionId}`);
             if (toggle instanceof HTMLElement && toggle.getAttribute('aria-expanded') === 'true') toggle.click();
           });
-          heading.after(control);
+          detail = control;
         }
-        const visible = owner.querySelector(`[${DETAIL_ATTR}]`);
-        if (visible === null) return;
-        if (heading.nextElementSibling !== visible) heading.after(visible);
-        const label = t('bgOpenSidebar');
-        if (visible.textContent !== t('bgDetail')) visible.textContent = t('bgDetail');
-        if (visible.title !== label) visible.title = label;
-        if (visible.getAttribute('aria-label') !== label) visible.setAttribute('aria-label', label);
+        const cleanupLabel = t('bgCleanupHint');
+        let cleanup = container.querySelector(`[${CLEANUP_ATTR}]`);
+        if (cleanup === null) {
+          cleanup = document.createElement('button');
+          cleanup.type = 'button';
+          cleanup.setAttribute(CLEANUP_ATTR, '');
+          cleanup.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            openConfirm(cleanup, sessionId, () => requestCleanup(sessionId));
+          });
+        }
+        if (detail !== null) {
+          container.appendChild(detail);
+          container.appendChild(cleanup);
+        } else {
+          container.appendChild(cleanup);
+        }
+        if (detail !== null) {
+          if (detail.textContent !== t('bgDetail')) detail.textContent = t('bgDetail');
+          if (detail.title !== detailLabel) detail.title = detailLabel;
+          if (detail.getAttribute('aria-label') !== detailLabel) detail.setAttribute('aria-label', detailLabel);
+        }
+        if (cleanup.textContent !== t('bgCleanup')) cleanup.textContent = t('bgCleanup');
+        if (cleanup.title !== cleanupLabel) cleanup.title = cleanupLabel;
+        if (cleanup.getAttribute('aria-label') !== cleanupLabel) cleanup.setAttribute('aria-label', cleanupLabel);
       };
       const sync = () => {
         const section = document.querySelector('[data-session-panel-activities="background-jobs"]');
@@ -3052,6 +3285,21 @@ window.__ModuleLoader__.load({
         return false;
       };
       document.addEventListener('click', onClick, true);
+      const onDocumentClick = (event) => {
+        if (confirmPopover === null) return;
+        const target = event.target instanceof Node ? event.target : null;
+        if (target !== null && (confirmPopover.contains(target)
+          || (confirmAnchor instanceof Node && confirmAnchor.contains(target)))) return;
+        closeConfirm();
+      };
+      const onDocumentKey = (event) => {
+        if (confirmPopover === null || event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        closeConfirm();
+      };
+      document.addEventListener('click', onDocumentClick);
+      document.addEventListener('keydown', onDocumentKey, true);
       // The sidebar may mount after this panel; re-run the heading control
       // check whenever its presence changes.
       presenceListeners.add(sync);
@@ -3059,14 +3307,26 @@ window.__ModuleLoader__.load({
       style.setAttribute('data-dsh-sw-official-panel', '');
       style.textContent = '[data-session-panel-activities="background-jobs"] '
         + '[data-activity-row][data-dsh-sw-job-row] > [data-activity-action="expand"] { display: none !important; }'
-        + '[' + DETAIL_ATTR + '] { position: absolute; right: 28px; top: 50%; z-index: 2; display: inline-flex; flex: none;'
-        + ' align-items: center; height: 20px; transform: translateY(-50%); padding: 0 4px; border: 0;'
-        + ' border-radius: var(--dsw-radius-xs, 4px); background: transparent;'
+        + '[' + ACTIONS_ATTR + '] { position: absolute; right: 28px; top: 50%; z-index: 2; display: inline-flex;'
+        + ' align-items: center; gap: 2px; transform: translateY(-50%); }'
+        + '[' + DETAIL_ATTR + '], [' + CLEANUP_ATTR + '] { display: inline-flex; flex: none; align-items: center;'
+        + ' height: 20px; padding: 0 4px; border: 0; border-radius: var(--dsw-radius-xs, 4px); background: transparent;'
         + ' color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 11px; line-height: 20px; cursor: pointer; }'
-        + '[' + DETAIL_ATTR + ']:hover { color: var(--dsw-alias-label-primary);'
+        + '[' + DETAIL_ATTR + ']:hover, [' + CLEANUP_ATTR + ']:hover { color: var(--dsw-alias-label-primary);'
         + ' background: color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent); }'
-        + '[' + DETAIL_ATTR + ']:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid'
+        + '[' + DETAIL_ATTR + ']:focus-visible, [' + CLEANUP_ATTR + ']:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid'
         + ' var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 1px; }';
+      style.textContent += '[' + CONFIRM_ATTR + '] { position: fixed; z-index: 10000; box-sizing: border-box; width: 240px;'
+        + ' padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px;'
+        + ' background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary);'
+        + ' box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18); font-size: 12px; line-height: 1.5; }'
+        + '[' + CONFIRM_ATTR + '] [data-dsh-sw-confirm-error] { color: var(--dsw-alias-state-error-primary); }'
+        + '[' + CONFIRM_ATTR + '] [data-dsh-sw-confirm-actions] { display: flex; justify-content: flex-end; gap: 6px; margin-top: 10px; }'
+        + '[' + CONFIRM_ATTR + '] button { height: 24px; padding: 0 8px; border: 1px solid var(--dsw-alias-border-l1);'
+        + ' border-radius: 6px; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; cursor: pointer; }'
+        + '[' + CONFIRM_ATTR + '] button:hover { background: color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent); }'
+        + '[' + CONFIRM_ATTR + '] button[data-dsh-sw-confirm-ok] { border-color: transparent; background: var(--dsw-alias-state-error-primary); color: #fff; }'
+        + '[' + CONFIRM_ATTR + '] button:disabled { opacity: 0.5; cursor: default; }';
       document.head.appendChild(style);
       observer = new MutationObserver((mutations) => {
         if (!relevant(mutations)) return;
@@ -3082,11 +3342,14 @@ window.__ModuleLoader__.load({
 
       return () => {
         document.removeEventListener('click', onClick, true);
+        document.removeEventListener('click', onDocumentClick);
+        document.removeEventListener('keydown', onDocumentKey, true);
         presenceListeners.delete(sync);
         if (observer !== null) observer.disconnect();
         if (refreshTimer !== null) clearTimeout(refreshTimer);
         if (poll !== null) clearInterval(poll);
         if (style !== null) style.remove();
+        closeConfirm();
         closeOverlay();
       };
     }
@@ -3157,6 +3420,33 @@ window.__ModuleLoader__.load({
       }, []);
       const [data, setData] = React.useState(null); // { active, groups, total } or { jobs }
       const [error, setError] = React.useState(null);
+      // Confirmation bubble for "Clear ended" in this sidebar tab. Holds the
+      // clicked button, its viewport rect and the cleanup scope.
+      const [cleanupConfirm, setCleanupConfirm] = React.useState(null);
+      const cleanupConfirmBox = React.useRef(null);
+      React.useEffect(() => {
+        if (cleanupConfirm === null) return undefined;
+        const onDown = (event) => {
+          const box = cleanupConfirmBox.current;
+          if (box !== null && event.target instanceof Node && box.contains(event.target)) return;
+          if (cleanupConfirm.anchor instanceof Element && cleanupConfirm.anchor.contains(event.target)) return;
+          setCleanupConfirm(null);
+        };
+        const onKey = (event) => {
+          if (event.key === 'Escape') setCleanupConfirm(null);
+        };
+        const onViewportChange = () => setCleanupConfirm(null);
+        document.addEventListener('mousedown', onDown, true);
+        document.addEventListener('keydown', onKey, true);
+        window.addEventListener('resize', onViewportChange);
+        window.addEventListener('scroll', onViewportChange, true);
+        return () => {
+          document.removeEventListener('mousedown', onDown, true);
+          document.removeEventListener('keydown', onKey, true);
+          window.removeEventListener('resize', onViewportChange);
+          window.removeEventListener('scroll', onViewportChange, true);
+        };
+      }, [cleanupConfirm]);
       const [expanded, setExpanded] = React.useState(() => new Set());
       const [openLog, setOpenLog] = React.useState(null); // jobId
       const [logText, setLogText] = React.useState({});
@@ -3305,16 +3595,40 @@ window.__ModuleLoader__.load({
 
       /** Delete every stopped job in this conversation (or all in 全部 view). */
       const cleanupStopped = async (sessionIdArg) => {
+        await request('/jobs/cleanup', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(typeof sessionIdArg === 'string' && sessionIdArg.length > 0 ? { session: sessionIdArg } : {}),
+        });
+        setOpenLog(null);
+        await load();
+      };
+
+      /** Show the confirmation bubble under a "Clear ended" button. */
+      const openCleanupConfirm = (event, sessionIdArg) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const anchor = event.currentTarget;
+        const rect = anchor.getBoundingClientRect();
+        const scopeArg = typeof sessionIdArg === 'string' && sessionIdArg.length > 0 ? sessionIdArg : null;
+        setCleanupConfirm((current) => {
+          if (current !== null && current.anchor === anchor) return null;
+          return { anchor, rect, scopeArg };
+        });
+      };
+
+      /** Run the cleanup only after the bubble's confirm button is clicked. */
+      const confirmCleanupStopped = async () => {
+        if (cleanupConfirm === null || cleanupConfirm.busy === true) return;
+        const scopeArg = cleanupConfirm.scopeArg;
+        setCleanupConfirm((current) => (current === null ? null : { ...current, busy: true, error: null }));
         try {
-          await request('/jobs/cleanup', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(typeof sessionIdArg === 'string' && sessionIdArg.length > 0 ? { session: sessionIdArg } : {}),
-          });
-          setOpenLog(null);
-          await load();
+          await cleanupStopped(scopeArg);
+          setCleanupConfirm(null);
         } catch (failure) {
-          setError(`${t('bgCleanupFailed')}：${failure.message}`);
+          setCleanupConfirm((current) => (current === null
+            ? null
+            : { ...current, busy: false, error: `${t('bgCleanupFailed')}：${failure.message}` }));
         }
       };
 
@@ -3485,7 +3799,7 @@ window.__ModuleLoader__.load({
               className: 'dsh-sw-act',
               style: jobStyles.btnLog,
               title: t('bgCleanupHint'),
-              onClick: (e) => { e.stopPropagation(); cleanupStopped(options.cleanupSession); },
+              onClick: (e) => { openCleanupConfirm(e, options.cleanupSession); },
             }, t('bgCleanupStopped'))
             : null);
 
@@ -3601,6 +3915,66 @@ window.__ModuleLoader__.load({
         }
         setExpanded(new Set(set));
       };
+      const confirmRect = cleanupConfirm === null ? null : cleanupConfirm.rect;
+      const confirmWidth = 260;
+      const confirmLeft = confirmRect === null
+        ? 8
+        : Math.max(8, Math.min(confirmRect.right - confirmWidth, window.innerWidth - confirmWidth - 8));
+      let confirmTop = confirmRect === null ? 8 : confirmRect.bottom + 6;
+      if (confirmRect !== null && confirmTop + 140 > window.innerHeight - 8) {
+        confirmTop = Math.max(8, confirmRect.top - 130);
+      }
+      const confirmMessage = cleanupConfirm === null
+        ? ''
+        : cleanupConfirm.scopeArg === null ? t('bgCleanupConfirmAll') : t('bgCleanupConfirm');
+      const confirmPopover = cleanupConfirm === null
+        ? null
+        : h('div', {
+          ref: cleanupConfirmBox,
+          role: 'dialog',
+          'aria-modal': 'false',
+          style: {
+            position: 'fixed',
+            zIndex: 10000,
+            left: `${confirmLeft}px`,
+            top: `${confirmTop}px`,
+            width: `${confirmWidth}px`,
+            boxSizing: 'border-box',
+            padding: '10px 12px',
+            border: '1px solid var(--dsw-alias-border-l1)',
+            borderRadius: '10px',
+            background: 'var(--dsw-alias-bg-layer-1)',
+            color: 'var(--dsw-alias-label-primary)',
+            boxShadow: '0 6px 20px rgba(0, 0, 0, 0.18)',
+            fontSize: '12px',
+            lineHeight: '1.5',
+          },
+          onClick: (event) => event.stopPropagation(),
+        },
+          h('div', null, confirmMessage),
+          cleanupConfirm.error !== undefined
+            ? h('div', { role: 'alert', style: { color: 'var(--dsw-alias-state-error-primary)', marginTop: '6px' } }, cleanupConfirm.error)
+            : null,
+          h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '6px', marginTop: '10px' } },
+            h('button', {
+              type: 'button',
+              style: jobStyles.toolBtn,
+              disabled: cleanupConfirm.busy === true,
+              onClick: () => setCleanupConfirm(null),
+            }, t('bgOfficialCleanupCancel')),
+            h('button', {
+              type: 'button',
+              className: 'dsh-sw-danger',
+              style: {
+                ...jobStyles.btnDanger,
+                borderColor: 'transparent',
+                background: 'var(--dsw-alias-state-error-primary)',
+                color: '#fff',
+                opacity: cleanupConfirm.busy === true ? 0.5 : 1,
+              },
+              disabled: cleanupConfirm.busy === true,
+              onClick: () => { void confirmCleanupStopped(); },
+            }, t('bgOfficialCleanupOk'))));
       return h('div', { style: jobStyles.root },
         h('style', null, jobCss),
         h('div', { style: jobStyles.toolbar },
@@ -3623,7 +3997,7 @@ window.__ModuleLoader__.load({
           view === 'all' && collapsibleKeys.length > 0
             ? h('button', { type: 'button', className: 'dsh-sw-act', style: jobStyles.toolBtn, onClick: toggleAllGroups }, anyCollapsed ? t('bgExpandAll') : t('bgCollapseAll'))
             : null,
-          h('button', { type: 'button', className: 'dsh-sw-act', style: jobStyles.toolBtn, title: t('bgCleanupHint'), onClick: () => cleanupStopped(view === 'session' ? sessionId : undefined) }, t('bgCleanupStopped')),
+          h('button', { type: 'button', className: 'dsh-sw-act', style: jobStyles.toolBtn, title: t('bgCleanupHint'), onClick: (e) => openCleanupConfirm(e, view === 'session' ? sessionId : undefined) }, t('bgCleanupStopped')),
           h('button', { type: 'button', className: 'dsh-sw-act', style: jobStyles.toolBtn, onClick: () => load() }, t('bgRefresh'))),
         h('div', { style: jobStyles.options },
           h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '2px' } },
@@ -3647,7 +4021,8 @@ window.__ModuleLoader__.load({
             `${t('bgHideQuick')}${quickTotal > 0 ? t('bgQuickCount').replace('{n}', String(quickTotal)) : ''}`,
             t('bgQuickOnly'))),
         error !== null ? h('div', { style: jobStyles.err, role: 'alert' }, error) : null,
-        h('div', { style: jobStyles.scroller }, body));
+        h('div', { style: jobStyles.scroller }, body),
+        confirmPopover);
     }
 
     return {

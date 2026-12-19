@@ -383,6 +383,55 @@ export class BackgroundJobBridge {
     this.armCleanup(CLEANUP_DELAY_MS);
   }
 
+  /**
+   * Remove every FINISHED record this bridge created from the official
+   * registry, optionally only for one owner. This is the explicit "clear"
+   * action: unlike {@link cleanupOwner}, retention and the noise rules do not
+   * matter. Running records and records from other producers are left alone.
+   * @param {string} [owner] - restrict to one conversation; omit for all.
+   * @returns {number} how many registry records were removed.
+   */
+  clearFinished(owner) {
+    if (
+      this.disposed
+      || typeof this.jobs?.list !== 'function'
+      || typeof this.jobs?.remove !== 'function'
+    ) return 0;
+    const owners = owner === undefined ? [...this.managed.keys()] : [String(owner ?? '')];
+    let removed = 0;
+    for (const key of owners) {
+      const ids = this.managed.get(key);
+      if (ids === undefined) continue;
+      let views;
+      try {
+        views = this.jobs.list(key);
+      } catch (error) {
+        this.debug(`clear list ${key} failed: ${String(error?.message ?? error)}`);
+        continue;
+      }
+      const byId = new Map(views.map((view) => [view.id, view]));
+      for (const id of [...ids]) {
+        const view = byId.get(id);
+        if (view === undefined) {
+          ids.delete(id);
+          continue;
+        }
+        if (!isTerminal(view.status)) continue;
+        try {
+          this.jobs.remove(id, key);
+          ids.delete(id);
+          removed += 1;
+        } catch (error) {
+          const message = String(error?.message ?? error);
+          if (/no such job/i.test(message)) ids.delete(id);
+          else this.debug(`clear remove ${id} failed: ${message}`);
+        }
+      }
+      if (ids.size === 0) this.managed.delete(key);
+    }
+    return removed;
+  }
+
   /** Arrange the next cleanup pass. */
   armCleanup(delay) {
     if (this.disposed || this.cleanupTimer !== undefined) return;
