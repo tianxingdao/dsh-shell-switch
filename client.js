@@ -23,6 +23,8 @@ window.__ModuleLoader__.load({
     let betterSidebarPresent = false;
     /** The optional dsh-better-sidebar service once it is mounted. */
     let betterSidebarService = null;
+    /** The Settings shell's openSettings callback, captured from a slot. */
+    let openSettingsFromShell = null;
     const presenceListeners = new Set();
     let terminalService;
     const setBetterSidebarPresent = (value) => {
@@ -37,6 +39,22 @@ window.__ModuleLoader__.load({
         return () => presenceListeners.delete(listener);
       }, []);
       return present;
+    }
+    /**
+     * Invisible settings.notice contribution that keeps the Settings shell's
+     * openSettings callback available to the sidebar jobs tab, so its gear can
+     * open this plugin's Shell settings section directly.
+     */
+    function SettingsOpenerCapture(props) {
+      const openSettings = props.openSettings;
+      React.useEffect(() => {
+        if (typeof openSettings !== 'function') return undefined;
+        openSettingsFromShell = openSettings;
+        return () => {
+          if (openSettingsFromShell === openSettings) openSettingsFromShell = null;
+        };
+      }, [openSettings]);
+      return null;
     }
     /** Keep the terminal client's remembered default aligned when following. */
     function syncTerminalPreference(state) {
@@ -335,6 +353,7 @@ window.__ModuleLoader__.load({
       cardInspect: 'Inspect',
       cardNoOutput: '(no output)',
       bgHideQuick: 'Hide quick-finishing jobs',
+      bgQuickSettings: 'Open Shell settings',
       bgQuickCount: ' ({n})',
       bgQuickOnly: 'Only quick-finishing jobs are shown here. Other jobs, such as long-running services (java, node, go, python, web), appear once they start.',
     };
@@ -546,6 +565,7 @@ window.__ModuleLoader__.load({
       cardInspect: '检查调用',
       cardNoOutput: '（无输出）',
       bgHideQuick: '隐藏快速结束的命令',
+      bgQuickSettings: '打开 Shell 设置',
       bgQuickCount: '（{n}条）',
       bgQuickOnly: '当前只有快速结束的命令。java / node / go / python / web 这类长时服务启动后会出现在这里。',
     };
@@ -4082,7 +4102,15 @@ window.__ModuleLoader__.load({
             hideQuick,
             toggleHideQuick,
             `${t('bgHideQuick')}${quickTotal > 0 ? t('bgQuickCount').replace('{n}', String(quickTotal)) : ''}`,
-            t('bgQuickOnly'))),
+            t('bgQuickOnly')),
+          h('button', {
+            type: 'button',
+            className: 'dsh-sw-act',
+            title: t('bgQuickSettings'),
+            'aria-label': t('bgQuickSettings'),
+            style: { ...jobStyles.toolBtn, marginLeft: 'auto', padding: '2px 6px', lineHeight: '18px', fontSize: '14px' },
+            onClick: () => { if (openSettingsFromShell !== null) openSettingsFromShell('shell-switch'); },
+          }, '⚙')),
         error !== null ? h('div', { style: jobStyles.err, role: 'alert' }, error) : null,
         h('div', { style: jobStyles.scroller }, body),
         confirmPopover);
@@ -4106,6 +4134,12 @@ window.__ModuleLoader__.load({
           locale: NS,
           inject: () => ({ t }),
         }, ShellSection));
+        // Remember the Settings shell's openSettings callback for the sidebar
+        // jobs tab's gear button. Invisible; rendering nothing is intended.
+        ctx.slots.inject('settings.notice', () => ctx.slots.register({
+          name: 'settings.notice',
+          id: 'shell-switch-opener',
+        }, SettingsOpenerCapture));
         // The shell a command runs in is a per-command choice, so it also gets a
         // compact switch in the composer tool row (conversation.input.left) —
         // next to the permission control, one click instead of a dialog path.
