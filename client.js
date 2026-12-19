@@ -23,8 +23,6 @@ window.__ModuleLoader__.load({
     let betterSidebarPresent = false;
     /** The optional dsh-better-sidebar service once it is mounted. */
     let betterSidebarService = null;
-    /** The Settings shell's openSettings callback, captured from a slot. */
-    let openSettingsFromShell = null;
     const presenceListeners = new Set();
     let terminalService;
     const setBetterSidebarPresent = (value) => {
@@ -41,20 +39,37 @@ window.__ModuleLoader__.load({
       return present;
     }
     /**
-     * Invisible settings.notice contribution that keeps the Settings shell's
-     * openSettings callback available to the sidebar jobs tab, so its gear can
-     * open this plugin's Shell settings section directly.
+     * Open this plugin's section in the DSH Settings dialog from outside it.
+     * The Settings shell has no public navigation service, and its notice slot
+     * is a single slot already owned by the account plugin, so this drives the
+     * same Settings trigger and section-nav buttons a user would click.
      */
-    function SettingsOpenerCapture(props) {
-      const openSettings = props.openSettings;
-      React.useEffect(() => {
-        if (typeof openSettings !== 'function') return undefined;
-        openSettingsFromShell = openSettings;
-        return () => {
-          if (openSettingsFromShell === openSettings) openSettingsFromShell = null;
-        };
-      }, [openSettings]);
-      return null;
+    function openShellSettings(t) {
+      const selectSection = () => {
+        const dialog = document.querySelector('[data-shortcut-modal="settings"]');
+        if (dialog === null) return false;
+        const label = t('nav');
+        const buttons = Array.from(dialog.querySelectorAll('nav button'));
+        const target = buttons.find((button) => (button.textContent ?? '').trim() === label);
+        if (!(target instanceof HTMLElement)) return false;
+        target.click();
+        return true;
+      };
+      if (selectSection()) return;
+      if (document.querySelector('[data-shortcut-modal="settings"]') === null) {
+        const triggers = Array.from(document.querySelectorAll('button[aria-haspopup="dialog"][aria-expanded]'));
+        const visible = triggers.filter((button) => button instanceof HTMLElement && !button.disabled && button.offsetParent !== null);
+        const trigger = visible.find((button) => button.hasAttribute('aria-keyshortcuts'))
+          ?? visible.find((button) => /^(设置|settings|設定|einstellungen|réglages|configuración|настройки)$/i
+            .test((button.getAttribute('aria-label') ?? '').trim()));
+        if (!(trigger instanceof HTMLElement)) return;
+        trigger.click();
+      }
+      let tries = 0;
+      const timer = window.setInterval(() => {
+        tries += 1;
+        if (selectSection() || tries >= 20) window.clearInterval(timer);
+      }, 50);
     }
     /** Keep the terminal client's remembered default aligned when following. */
     function syncTerminalPreference(state) {
@@ -4177,7 +4192,7 @@ window.__ModuleLoader__.load({
             title: t('bgQuickSettings'),
             'aria-label': t('bgQuickSettings'),
             style: { ...jobStyles.toolBtn, marginLeft: 'auto', padding: '2px 6px', lineHeight: '18px', fontSize: '14px' },
-            onClick: () => { if (openSettingsFromShell !== null) openSettingsFromShell('shell-switch'); },
+            onClick: () => { openShellSettings(t); },
           }, '⚙')),
         error !== null ? h('div', { style: jobStyles.err, role: 'alert' }, error) : null,
         h('div', { style: jobStyles.scroller }, body),
@@ -4203,12 +4218,6 @@ window.__ModuleLoader__.load({
           locale: NS,
           inject: () => ({ t }),
         }, ShellSection));
-        // Remember the Settings shell's openSettings callback for the sidebar
-        // jobs tab's gear button. Invisible; rendering nothing is intended.
-        ctx.slots.inject('settings.notice', () => ctx.slots.register({
-          name: 'settings.notice',
-          id: 'shell-switch-opener',
-        }, SettingsOpenerCapture));
         // The shell a command runs in is a per-command choice, so it also gets a
         // compact switch in the composer tool row (conversation.input.left) —
         // next to the permission control, one click instead of a dialog path.
