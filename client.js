@@ -2625,8 +2625,10 @@ window.__ModuleLoader__.load({
       modalHead: { display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 14px', borderBottom: '1px solid var(--dsw-alias-border-l1)' },
       modalClose: { width: '28px', height: '28px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0, borderRadius: '8px', border: '1px solid rgba(127, 127, 127, 0.24)', background: 'transparent', color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer', fontSize: '14px', lineHeight: 1 },
       modalBody: { display: 'flex', flexDirection: 'column', gap: '8px', flex: '1 1 auto', minHeight: 0, padding: '10px 14px 14px', boxSizing: 'border-box' },
-      fullMeta: { display: 'flex', flexWrap: 'wrap', gap: '4px 16px', fontSize: '11.5px', lineHeight: '1.6', color: 'var(--dsw-alias-label-secondary)', wordBreak: 'break-all' },
-      fullMetaItem: { minWidth: 0 },
+      fullMeta: { display: 'flex', flexWrap: 'nowrap', alignItems: 'center', gap: '12px', minWidth: 0, fontSize: '11.5px', lineHeight: '1.6', color: 'var(--dsw-alias-label-secondary)' },
+      fullMetaLeft: { display: 'flex', alignItems: 'center', gap: '12px', flex: '0 0 auto', whiteSpace: 'nowrap' },
+      fullMetaRight: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '12px', marginLeft: 'auto', minWidth: 0, overflow: 'hidden' },
+      fullMetaItem: { minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
     };
 
     /** Hover feedback for the panel's small buttons (inline styles have no :hover). */
@@ -2661,6 +2663,49 @@ window.__ModuleLoader__.load({
       if (m < 60) return `${m}m ${s % 60}s`;
       const hrs = Math.floor(m / 60);
       return `${hrs}h ${m % 60}m`;
+    }
+
+    /** Local "YYYY-MM-DD HH:mm:ss" for a timestamp in milliseconds. */
+    function formatDateTime(ms) {
+      const d = new Date(ms);
+      if (!Number.isFinite(d.getTime())) return '';
+      const pad = (n) => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    }
+
+    /** How a non-live job ended: manual stop, tool-call stop, normal exit or failure. */
+    function jobEndKind(job) {
+      if (job.status === 'killed') return job.killSource === 'manual' ? 'manual' : 'call';
+      if (job.status === 'failed') return 'failed';
+      if (job.exitCode !== null && job.exitCode !== undefined && job.exitCode !== 0) return 'failed';
+      return 'normal';
+    }
+
+    /** The user-facing state text for one job ("finished · stopped by tool call"). */
+    function jobStatusLabel(job, t) {
+      if (job.status === 'running' || job.status === 'orphan') return t('bgRunning');
+      if (job.status === 'stopping') return t('bgStopping');
+      const base = t('bgEnded');
+      const kind = jobEndKind(job);
+      if (kind === 'manual') return `${base} · ${t('bgEndManual')}`;
+      if (kind === 'call') return `${base} · ${t('bgEndCall')}`;
+      if (kind === 'failed') {
+        const label = `${base} · ${t('bgEndFailed')}`;
+        return job.exitCode !== null && job.exitCode !== undefined && job.exitCode !== 0
+          ? `${label} · ${t('bgExitCode').replace('{n}', String(job.exitCode))}`
+          : label;
+      }
+      return `${base} · ${t('bgEndNormal')}`;
+    }
+
+    /** Only running is green and only failure is red; every other state is neutral. */
+    function jobStatusTone(job) {
+      if (job.status === 'running' || job.status === 'orphan') return 'var(--dsw-alias-state-success-primary)';
+      if (job.status === 'failed') return 'var(--dsw-alias-state-error-primary)';
+      if (job.status === 'exited' && job.exitCode !== null && job.exitCode !== undefined && job.exitCode !== 0) {
+        return 'var(--dsw-alias-state-error-primary)';
+      }
+      return 'var(--dsw-alias-label-secondary)';
     }
 
     /** Short id for a session: drop the `session-` prefix, keep 8 hex chars. */
@@ -2716,6 +2761,12 @@ window.__ModuleLoader__.load({
       const [copiedCommand, setCopiedCommand] = React.useState(false);
       const boxRef = React.useRef(null);
       const modalBoxRef = React.useRef(null);
+      const modalShellRef = React.useRef(null);
+      const [modalFullscreen, setModalFullscreen] = React.useState(false);
+
+      const toggleModalFullscreen = () => {
+        setModalFullscreen((prev) => !prev);
+      };
 
       // Auto-scroll to the newest line while follow is on.
       React.useEffect(() => {
@@ -2969,14 +3020,42 @@ window.__ModuleLoader__.load({
       const modal = full
         ? ReactDOM.createPortal(
           h('div', { style: jobStyles.modalMask, onClick: (e) => { if (e.target === e.currentTarget) closeFull(); } },
-            h('div', { style: jobStyles.modalBox },
+            h('div', {
+              ref: modalShellRef,
+              style: modalFullscreen
+                ? {
+                  ...jobStyles.modalBox,
+                  position: 'fixed',
+                  inset: 0,
+                  zIndex: 10000,
+                  width: '100vw',
+                  maxWidth: 'none',
+                  height: '100vh',
+                  borderRadius: 0,
+                  border: 'none',
+                }
+                : jobStyles.modalBox,
+            },
               h('div', { style: jobStyles.modalHead },
                 h('strong', { style: { flex: '1 1 auto', fontSize: '13px' } }, props.job?.label ?? 'log'),
+                h('button', {
+                  type: 'button',
+                  style: { ...jobStyles.modalClose, width: 'auto', padding: '0 9px', fontSize: '12px' },
+                  title: modalFullscreen ? t('bgExitFull') : t('bgFullscreen'),
+                  'aria-label': modalFullscreen ? t('bgExitFull') : t('bgFullscreen'),
+                  onClick: toggleModalFullscreen,
+                }, modalFullscreen ? t('bgExitFull') : t('bgFullscreen')),
                 h('button', { type: 'button', style: jobStyles.modalClose, title: t('bgExitFull'), 'aria-label': t('bgExitFull'), onClick: closeFull }, '✕')),
               h('div', { style: jobStyles.modalBody },
                 h('div', { className: 'dsh-sw-full-meta', style: jobStyles.fullMeta },
-                  props.job?.shellLabel ? h('span', { style: jobStyles.fullMetaItem }, `${t('bgTerminalMeta')}：${props.job.shellLabel}`) : null,
-                  props.job?.cwd ? h('span', { style: jobStyles.fullMetaItem }, `${t('bgExecPath')}：${props.job.cwd}`) : null),
+                  h('div', { style: jobStyles.fullMetaLeft },
+                    props.job?.pid ? h('span', null, `pid ${props.job.pid}`) : null,
+                    props.job ? h('span', { style: { color: jobStatusTone(props.job) } }, jobStatusLabel(props.job, t)) : null,
+                    props.job ? h('span', null, elapsed(props.job.startedAt, props.job.endedAt)) : null),
+                  h('div', { style: jobStyles.fullMetaRight },
+                    props.job?.shellLabel ? h('span', { style: { whiteSpace: 'nowrap', flex: '0 0 auto' } }, `${t('bgTerminalMeta')}：${props.job.shellLabel}`) : null,
+                    props.job?.cwd ? h('span', { style: { ...jobStyles.fullMetaItem, flex: '0 1 auto', minWidth: 0 }, title: props.job.cwd }, `${t('bgExecPath')}：${props.job.cwd}`) : null,
+                    props.job?.startedAt ? h('span', { style: { whiteSpace: 'nowrap', flex: '0 0 auto' } }, `${t('bgStarted')}：${formatDateTime(props.job.startedAt)}`) : null)),
                 toolbar(true),
                 terminal(
                   modalBoxRef,
@@ -3535,8 +3614,18 @@ window.__ModuleLoader__.load({
       const [logText, setLogText] = React.useState({});
       const [logLoaded, setLogLoaded] = React.useState({}); // successful read, even when empty
       const [logFollow, setLogFollow] = React.useState(true); // auto-scroll to newest
-      const [logFull, setLogFull] = React.useState(false); // fullscreen modal
       const [busy, setBusy] = React.useState({});
+      React.useEffect(() => {
+        if (openLog === null) return undefined;
+        const onKey = (event) => {
+          if (event.key !== 'Escape') return;
+          event.preventDefault();
+          event.stopPropagation();
+          setOpenLog(null);
+        };
+        document.addEventListener('keydown', onKey, true);
+        return () => document.removeEventListener('keydown', onKey, true);
+      }, [openLog]);
       const [autoCleanup, setAutoCleanup] = React.useState({ enabled: true, keep: 50 });
       // Quick one-shot commands (finished successfully within seconds) are noise
       // for this panel: it exists to watch long-running services. Hidden by
@@ -3737,10 +3826,6 @@ window.__ModuleLoader__.load({
         setExpanded(new Set(set));
       };
 
-      const toggleLog = (jobId) => {
-        setOpenLog((prev) => (prev === jobId ? null : jobId));
-      };
-
       /** Copy one job's command to the clipboard, briefly confirming on the button. */
       const copyCommand = async (job) => {
         const value = job.command || job.label || '';
@@ -3768,42 +3853,15 @@ window.__ModuleLoader__.load({
       };
 
       /** How a non-live job ended: manual stop, tool-call stop, normal exit or failure. */
-      const endKind = (job) => {
-        if (job.status === 'killed') return job.killSource === 'manual' ? 'manual' : 'call';
-        if (job.status === 'failed') return 'failed';
-        if (job.exitCode !== null && job.exitCode !== undefined && job.exitCode !== 0) return 'failed';
-        return 'normal';
-      };
+      const endKind = (job) => jobEndKind(job);
 
-      const statusLabel = (job) => {
-        if (job.status === 'running' || job.status === 'orphan') return t('bgRunning');
-        if (job.status === 'stopping') return t('bgStopping');
-        const base = t('bgEnded');
-        const kind = endKind(job);
-        if (kind === 'manual') return `${base} · ${t('bgEndManual')}`;
-        if (kind === 'call') return `${base} · ${t('bgEndCall')}`;
-        if (kind === 'failed') {
-          const label = `${base} · ${t('bgEndFailed')}`;
-          return job.exitCode !== null && job.exitCode !== undefined && job.exitCode !== 0
-            ? `${label} · ${t('bgExitCode').replace('{n}', String(job.exitCode))}`
-            : label;
-        }
-        return `${base} · ${t('bgEndNormal')}`;
-      };
+      const statusLabel = (job) => jobStatusLabel(job, t);
 
       /** Only running is green and only failure is red; every other state stays neutral. */
-      const statusTone = (job) => {
-        if (job.status === 'running' || job.status === 'orphan') return 'var(--dsw-alias-state-success-primary)';
-        if (job.status === 'failed') return 'var(--dsw-alias-state-error-primary)';
-        if (job.status === 'exited' && job.exitCode !== null && job.exitCode !== undefined && job.exitCode !== 0) {
-          return 'var(--dsw-alias-state-error-primary)';
-        }
-        return 'var(--dsw-alias-label-secondary)';
-      };
+      const statusTone = (job) => jobStatusTone(job);
 
       const renderJob = (job, opts) => {
         const options = opts ?? {};
-        const isOpen = openLog === job.id;
         const live = job.status === 'running' || job.status === 'stopping' || job.status === 'orphan';
         const neutralParts = [];
         if (job.pid) neutralParts.push(`pid ${job.pid}`);
@@ -3827,20 +3885,10 @@ window.__ModuleLoader__.load({
                 h('span', { style: jobStyles.metaTime }, duration))),
             h('div', { style: jobStyles.jobActions },
               h('button', { type: 'button', className: 'dsh-sw-copy', style: jobStyles.btnLog, title: job.command || job.label, onClick: () => copyCommand(job) }, copiedJob === job.id ? t('bgCopied') : t('bgCopyCommand')),
-              h('button', { type: 'button', className: 'dsh-sw-log', style: isOpen ? jobStyles.btnLogOpen : jobStyles.btnLog, onClick: () => toggleLog(job.id) }, isOpen ? t('bgCloseLog') : t('bgOpenLog')),
+              h('button', { type: 'button', className: 'dsh-sw-log', style: jobStyles.btnLog, onClick: () => setOpenLog(job.id) }, t('bgOpenLog')),
               live
                 ? h('button', { type: 'button', className: 'dsh-sw-danger', style: jobStyles.btnDanger, disabled: busy[job.id] === true, onClick: () => kill(job.id) }, busy[job.id] ? t('bgKilling') : t('bgKill'))
-                : h('button', { type: 'button', className: 'dsh-sw-clean', style: jobStyles.btnLog, disabled: busy[job.id] === true, title: t('bgCleanupHint'), onClick: () => removeJob(job.id) }, t('bgCleanup')))),
-          isOpen
-            ? h('div', { style: jobStyles.logWrap },
-              h('div', { style: jobStyles.logMeta }, `${job.shellLabel ? `${job.shellLabel} · ` : ''}${job.cwd}`),
-              h(LogView, {
-                job,
-                t,
-                text: logText[job.id] ?? '',
-                loading: logLoaded[job.id] !== true,
-              }))
-            : null);
+                : h('button', { type: 'button', className: 'dsh-sw-clean', style: jobStyles.btnLog, disabled: busy[job.id] === true, title: t('bgCleanupHint'), onClick: () => removeJob(job.id) }, t('bgCleanup')))));
       };
 
       /** Is a job live (running/stopping/orphan)? */
@@ -4058,6 +4106,22 @@ window.__ModuleLoader__.load({
               disabled: cleanupConfirm.busy === true,
               onClick: () => { void confirmCleanupStopped(); },
             }, t('bgOfficialCleanupOk'))));
+      const openJob = openLog === null || data === null
+        ? undefined
+        : (data.jobs ?? [
+          ...(Array.isArray(data.active) ? data.active : []),
+          ...((Array.isArray(data.groups) ? data.groups : []).flatMap((group) => group.jobs ?? [])),
+        ]).find((job) => job.id === openLog);
+      const logModal = openJob === undefined
+        ? null
+        : h(LogView, {
+          job: openJob,
+          t,
+          text: logText[openJob.id] ?? '',
+          loading: logLoaded[openJob.id] !== true,
+          forceFull: true,
+          onExitFull: () => setOpenLog(null),
+        });
       return h('div', { style: jobStyles.root },
         h('style', null, jobCss),
         h('div', { style: jobStyles.toolbar },
@@ -4113,7 +4177,8 @@ window.__ModuleLoader__.load({
           }, '⚙')),
         error !== null ? h('div', { style: jobStyles.err, role: 'alert' }, error) : null,
         h('div', { style: jobStyles.scroller }, body),
-        confirmPopover);
+        confirmPopover,
+        logModal);
     }
 
     return {
