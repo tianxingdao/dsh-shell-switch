@@ -52,6 +52,8 @@ import {
   resolveEmbeddedExe,
   embeddedRoot,
   EMBEDDED_VERSION,
+  MIN_NIUBASH_VERSION,
+  isNiubashVersionBelowMinimum,
   activeVersion,
   installedVersions,
   checkUpdate,
@@ -2275,6 +2277,9 @@ async function statePayload(ctx, config, refresh, settle = false, cachedShells =
   } catch {
     policy = undefined;
   }
+  const embInstalled = embeddedInstalled();
+  const embVersion = activeVersion();
+  const embNeedsUpgrade = embInstalled && isNiubashVersionBelowMinimum(embVersion);
   return {
     ok: true,
     shells,
@@ -2313,8 +2318,10 @@ async function statePayload(ctx, config, refresh, settle = false, cachedShells =
     embedded: {
       enabled: embeddedOptions.enabled !== false,
       supported: embeddedAssetFor() !== undefined,
-      installed: embeddedInstalled(),
-      version: activeVersion() ?? EMBEDDED_VERSION,
+      installed: embInstalled,
+      version: embVersion ?? EMBEDDED_VERSION,
+      minVersion: MIN_NIUBASH_VERSION,
+      needsUpgrade: embNeedsUpgrade,
       versions: installedVersions(),
       lastCheck: embeddedUpdateState,
       platform: process.platform,
@@ -2411,12 +2418,16 @@ function registerRoutes(ctx, config) {
         const tail = url.pathname.slice(API.length) || '/';
         if (req.method === 'GET' && tail === '/embedded') {
           const desc = embeddedAssetFor();
+          const embInstalled = embeddedInstalled();
+          const embVersion = activeVersion();
           return json(res, 200, {
             ok: true,
             supported: desc !== undefined,
             enabled: embeddedOptions.enabled !== false,
-            installed: embeddedInstalled(),
-            version: activeVersion() ?? EMBEDDED_VERSION,
+            installed: embInstalled,
+            version: embVersion ?? EMBEDDED_VERSION,
+            minVersion: MIN_NIUBASH_VERSION,
+            needsUpgrade: embInstalled && isNiubashVersionBelowMinimum(embVersion),
             versions: installedVersions(),
             asset: desc?.asset ?? null,
             platform: process.platform,

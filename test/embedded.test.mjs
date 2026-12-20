@@ -20,7 +20,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { DEFAULT_BASE_URL, DEFAULT_RELEASES_API, embeddedExePath, embeddedInstalled, embeddedSourceEndpoints, extractTarGz, healthCheck, normalizeEmbeddedSource, tarPlan, verifyArchiveChecksum } from '../embedded.js';
+import { DEFAULT_BASE_URL, DEFAULT_RELEASES_API, embeddedExePath, embeddedInstalled, embeddedSourceEndpoints, extractTarGz, healthCheck, isNiubashVersionBelowMinimum, MIN_NIUBASH_VERSION, normalizeEmbeddedSource, tarPlan, verifyArchiveChecksum } from '../embedded.js';
 
 const win32 = process.platform === 'win32';
 /** The warm-up test needs a real package, not just the platform. */
@@ -49,6 +49,19 @@ test('embedded downloads follow the selected source', () => {
   assert.equal(custom.baseUrl, 'https://mirror.example/releases');
   assert.equal(custom.releasesApi, 'https://mirror.example/api');
   assert.equal(custom.custom, true);
+});
+
+test('embedded Niubash below 1.5.7 reports the upgrade advisory', () => {
+  assert.equal(MIN_NIUBASH_VERSION, '1.5.7');
+  assert.equal(isNiubashVersionBelowMinimum('1.5.0'), true);
+  assert.equal(isNiubashVersionBelowMinimum('v1.5.5'), true);
+  assert.equal(isNiubashVersionBelowMinimum('1.5.6'), true);
+  assert.equal(isNiubashVersionBelowMinimum('1.5.7-rc.1'), true);
+  assert.equal(isNiubashVersionBelowMinimum('1.5.7'), false);
+  assert.equal(isNiubashVersionBelowMinimum('1.5.8'), false);
+  assert.equal(isNiubashVersionBelowMinimum('1.10.0'), false);
+  assert.equal(isNiubashVersionBelowMinimum(undefined), false);
+  assert.equal(isNiubashVersionBelowMinimum('not-a-version'), false);
 });
 
 const ARCHIVE = 'C:\\Users\\u\\.dsh\\embedded-niubash\\niubash-v1.5.1-win-x64.tar.gz';

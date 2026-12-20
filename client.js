@@ -290,6 +290,7 @@ window.__ModuleLoader__.load({
       embStateInstalled: 'Installed',
       embCurrentVersion: 'Current version',
       embStateMissing: 'Not installed',
+      embNeedsUpgrade: 'This built-in version is below the recommended minimum {min}; use "Check for updates" to upgrade. Official niubash issues warn that versions below it may delete directory contents.',
       embExplain: 'The bash bundled with this plugin — Windows needs no separate Bash install. Linux/macOS already ship bash, so this item is optional.',
       embInstall: 'Download built-in bash',
       embRemove: 'Remove built-in bash',
@@ -503,6 +504,7 @@ window.__ModuleLoader__.load({
       embStateInstalled: '已安装',
       embCurrentVersion: '当前版本',
       embStateMissing: '未安装',
+      embNeedsUpgrade: '当前内置版本低于建议的最低版本 {min}，建议点击「检查更新」升级。niubash官方issues提示低于此版本可能误删目录内容',
       embExplain: '本插件自带的 bash，Windows 上无需另装 Bash。Linux/macOS 系统已有 bash，此项为可选项。',
       embInstall: '下载内置 bash',
       embRemove: '移除内置 bash',
@@ -2183,6 +2185,13 @@ window.__ModuleLoader__.load({
               h('span', { style: { ...styles.srowTitle, color: 'var(--dsw-alias-label-secondary)' } },
                 `v${embInfo.version}${embCheck !== null && embCheck !== 'busy' && embCheck.status === 'up-to-date' ? t('embLatestSuffix') : ''}`),
               true),
+            embInfo.installed === true && embInfo.needsUpgrade === true
+              ? h('div', {
+                key: 'emb-upgrade-advisory',
+                role: 'status',
+                style: { ...styles.noteRow, ...styles.srowBorder, ...styles.statusBad },
+              }, t('embNeedsUpgrade').split('{min}').join(String(embInfo.minVersion ?? '1.5.7')))
+              : null,
             row('emb-source',
               h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
                 t('embSource'),

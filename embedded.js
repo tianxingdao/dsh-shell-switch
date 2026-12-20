@@ -32,6 +32,13 @@ import path from 'node:path';
  */
 export const EMBEDDED_VERSION = '1.5.8';
 
+/**
+ * First Niubash release carrying the fix for empty operands resolving to the
+ * session working directory (upstream niubash#1243, rubash#4551). Older
+ * embedded installs stay usable, but the Settings card advises an upgrade.
+ */
+export const MIN_NIUBASH_VERSION = '1.5.7';
+
 /** Default download host (the project's GitHub releases). */
 export const DEFAULT_BASE_URL = 'https://github.com/unixwin/niubash/releases/download';
 
@@ -198,6 +205,19 @@ export function compareVersions(a, b) {
   if (pa.pre === '') return 1;
   if (pb.pre === '') return -1;
   return pa.pre < pb.pre ? -1 : 1;
+}
+
+/**
+ * Whether a Niubash version string is parseable and older than the embedded
+ * safety floor. Unparseable or missing input is treated as "not known to be
+ * older" so this helper only drives the upgrade advisory, never a hard block.
+ * @param {string | undefined} version - version tag, with or without a leading `v`.
+ * @returns {boolean} true when the version is below MIN_NIUBASH_VERSION.
+ */
+export function isNiubashVersionBelowMinimum(version) {
+  const text = typeof version === 'string' ? version.trim().replace(/^v/i, '') : '';
+  if (!/^\d+\.\d+\.\d+/.test(text)) return false;
+  return compareVersions(text, MIN_NIUBASH_VERSION) < 0;
 }
 
 /** The `niu` launcher path under the version dir, or undefined for this platform. */
