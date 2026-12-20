@@ -55,20 +55,59 @@ window.__ModuleLoader__.load({
         target.click();
         return true;
       };
+      const isVisible = (element) => element instanceof HTMLElement
+        && !element.disabled
+        && element.offsetParent !== null;
+      /** The settings entry inside an open account menu (0.3.x moves it there). */
+      const settingsMenuItem = () => Array.from(document.querySelectorAll('[role="menu"] button[role="menuitem"]'))
+        .find((button) => button.querySelector('use[href="#dsw-icon-settings-outline-regular"]') !== null
+          || /^(Control|Meta)\+Alt\+,$/i.test((button.getAttribute('aria-keyshortcuts') ?? '').trim()));
       if (selectSection()) return;
       if (document.querySelector('[data-shortcut-modal="settings"]') === null) {
         const triggers = Array.from(document.querySelectorAll('button[aria-haspopup="dialog"][aria-expanded]'));
-        const visible = triggers.filter((button) => button instanceof HTMLElement && !button.disabled && button.offsetParent !== null);
+        const visible = triggers.filter(isVisible);
         const trigger = visible.find((button) => button.hasAttribute('aria-keyshortcuts'))
           ?? visible.find((button) => /^(设置|settings|設定|einstellungen|réglages|configuración|настройки)$/i
             .test((button.getAttribute('aria-label') ?? '').trim()));
-        if (!(trigger instanceof HTMLElement)) return;
-        trigger.click();
+        if (trigger instanceof HTMLElement) trigger.click();
+        else {
+          // DSH 0.3 makes the settings launcher an account-menu item instead of
+          // a dialog trigger. Open that menu first; the poll below finds the
+          // item by its icon, shortcut or label and clicks it.
+          const menus = Array.from(document.querySelectorAll('button[aria-haspopup="menu"][aria-expanded="false"]'));
+          const accountTrigger = menus.filter(isVisible)
+            .find((button) => button.querySelector('use[href="#dsw-icon-ellipsis-outline-medium"]') !== null)
+            ?? menus.filter(isVisible)
+              .find((button) => /账号|账户|account|更多|more/i.test((button.getAttribute('aria-label') ?? '').trim()));
+          if (accountTrigger instanceof HTMLElement) accountTrigger.click();
+          else {
+            // Last resort for a launcher this script cannot see: press the
+            // default settings shortcut through the app's own key handler.
+            for (const [ctrlKey, metaKey] of [[true, false], [false, true]]) {
+              const event = new KeyboardEvent('keydown', {
+                key: ',',
+                code: 'Comma',
+                ctrlKey,
+                metaKey,
+                altKey: true,
+                bubbles: true,
+                cancelable: true,
+              });
+              (document.activeElement ?? document.body).dispatchEvent(event);
+            }
+          }
+        }
       }
       let tries = 0;
       const timer = window.setInterval(() => {
         tries += 1;
-        if (selectSection() || tries >= 20) window.clearInterval(timer);
+        if (selectSection()) {
+          window.clearInterval(timer);
+          return;
+        }
+        const item = settingsMenuItem();
+        if (item !== undefined) item.click();
+        if (tries >= 20) window.clearInterval(timer);
       }, 50);
     }
     /** Keep the terminal client's remembered default aligned when following. */
@@ -199,6 +238,7 @@ window.__ModuleLoader__.load({
       advEnv: 'Extra environment (KEY=VALUE, one per line)',
       advEnvPlaceholder: 'MSYS=winsymlinks:nativestrict',
       advPath: 'PATH prefixes (one directory per line)',
+      advHiddenTag: 'hidden',
       advPathPlaceholder: 'C:\\tools\\bin',
       advSave: 'Save advanced',
       advClear: 'Clear',
@@ -411,6 +451,7 @@ window.__ModuleLoader__.load({
       advEnv: '环境变量（KEY=VALUE，一行一个）',
       advEnvPlaceholder: 'MSYS=winsymlinks:nativestrict',
       advPath: 'PATH 前缀（一行一个目录）',
+      advHiddenTag: '已隐藏',
       advPathPlaceholder: 'C:\\tools\\bin',
       advSave: '保存高级配置',
       advClear: '清除',
@@ -1635,6 +1676,10 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({ path: value }),
           });
           setState(next);
+          // If the removed entry was the one shown in the dropdown, drop the
+          // stale draft too; otherwise Save/Configure keep pointing at a path
+          // that no longer exists.
+          setDraft((current) => (current === value ? '' : current));
           setMessage(t('removed'));
         } catch (failure) {
           setError(`${t('addFailed')}：${failure.message}`);
@@ -1648,11 +1693,10 @@ window.__ModuleLoader__.load({
       }
 
       const all = Array.isArray(state.shells) ? state.shells : [];
-      // An entry hidden through its advanced settings stays out of the picker
-      // unless it is the one currently chosen — hiding the active shell would
-      // look like an empty selector.
-      const keep = (shell) => shell.hidden !== true || optionValue(shell) === activeValue;
-      const shells = all.filter(keep);
+      // Hidden entries remain in the Settings dropdown: that is the only place
+      // their advanced panel (and therefore "unhide") can be reached. The
+      // composer picker still leaves them out; options carry a suffix here.
+      const shells = all;
       const isPs = (shell) => shell.dialect === 'powershell' || shell.kind === 'powershell';
       const isEmbedded = (shell) => shell.id === 'embedded-niu' || shell.source === 'embedded';
       const isManual = (shell) => shell.manual === true;
@@ -1674,7 +1718,7 @@ window.__ModuleLoader__.load({
       // label already carries the version.
       const optionLabel = (shell) => {
         const version = typeof shell.version === 'string' ? shell.version : '';
-        return `${shell.label}${version !== '' && version.length <= 16 ? ` · ${version}` : ''}`;
+        return `${shell.label}${version !== '' && version.length <= 16 ? ` · ${version}` : ''}${shell.hidden === true ? `（${t('advHiddenTag')}）` : ''}`;
       };
 
       const groups = [];
@@ -1698,7 +1742,7 @@ window.__ModuleLoader__.load({
           optionLabel(shell)))));
       if (others.length > 0) groups.push(h('optgroup', { key: 'others', label: t('other') },
         others.map((shell) => h('option', { key: shell.path, value: optionValue(shell), disabled: true },
-          `${shell.label}（${t('incompatible')}）`))));
+          `${shell.label}${shell.hidden === true ? `（${t('advHiddenTag')}）` : ''}（${t('incompatible')}）`))));
 
       const selectedShell = shells.find((shell) => optionValue(shell) === currentValue) ?? null;
       // A stored selection only; null means automatic, which is not a choice
@@ -3384,11 +3428,15 @@ window.__ModuleLoader__.load({
             openConfirm(cleanup, sessionId, () => requestCleanup(sessionId));
           });
         }
+        // Re-appending the same nodes on every sync would produce a childList
+        // mutation, wake the observer below, and sync again forever. Only
+        // touch the DOM when the controls are not already in place.
         if (detail !== null) {
-          container.appendChild(detail);
-          container.appendChild(cleanup);
-        } else {
-          container.appendChild(cleanup);
+          if (detail.parentNode !== container || cleanup.parentNode !== container || detail.nextSibling !== cleanup) {
+            container.replaceChildren(detail, cleanup);
+          }
+        } else if (cleanup.parentNode !== container) {
+          container.replaceChildren(cleanup);
         }
         if (detail !== null) {
           if (detail.textContent !== t('bgDetail')) detail.textContent = t('bgDetail');

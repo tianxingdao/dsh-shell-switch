@@ -36,6 +36,7 @@ import {
   shellArgv,
   shellConfigKey,
   shellEnv,
+  shellRunEnv,
   shellSwitchEnvFacts,
 } from './argv.js';
 import { BackgroundSessions, DEFAULT_MAX_JOBS, DEFAULT_MAX_LOG_BYTES, DEFAULT_AUTO_CLEANUP_KEEP } from './background.js';
@@ -1949,7 +1950,7 @@ async function shellSwitchExecutor() {
       // the spec's env map, which the base layers over the ambient environment.
       const runSpec = {
         ...(isPowerShell(shell) ? { ...spec, ...this.powershellSpec(spec) } : spec),
-        env: shellEnv(shell, shellAdvanced(shell), spec.env),
+        env: shellRunEnv(shell, shellAdvanced(shell), spec.env),
         ...promote.take ? { onExpiry: 'none', signal: promote.signal } : {},
       };
       const startedAt = Date.now();

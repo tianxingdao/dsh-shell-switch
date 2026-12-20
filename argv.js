@@ -182,6 +182,36 @@ export function shellEnv(shell, config, base = {}) {
 }
 
 /**
+ * The environment a foreground command spawns with: this shell's advanced
+ * variables and PATH prefix, plus the directories a Windows bash needs for its
+ * own coreutils (Git Bash's `usr/bin` is not on the host PATH).
+ *
+ * The PATH is computed against the ambient environment, because the caller's
+ * map only carries explicit overrides — setting PATH from just the prefixes
+ * would drop every system directory.
+ * @param {Record<string, unknown>} shell - the resolved shell.
+ * @param {unknown} config - its advanced config.
+ * @param {Record<string, string>} [base] - explicit env overrides for this call.
+ * @returns {Record<string, string>} env entries to layer over the ambient env.
+ */
+export function shellRunEnv(shell, config, base = {}) {
+  const advanced = normalizeShellConfig(config);
+  const extraPath = bashExtraPath(shell?.path) ?? [];
+  const prefixed = [...extraPath, ...advanced.pathPrepend];
+  if (prefixed.length === 0) return shellEnv(shell, advanced, base);
+  const baseKey = pathKeyOf(base);
+  const key = baseKey ?? pathKeyOf(process.env) ?? 'PATH';
+  const current = String(baseKey !== undefined ? base[baseKey] : process.env[key] ?? '');
+  return {
+    ...(base ?? {}),
+    ...advanced.env,
+    [key]: current.length > 0
+      ? `${prefixed.join(path.delimiter)}${path.delimiter}${current}`
+      : prefixed.join(path.delimiter),
+  };
+}
+
+/**
  * The DSH_* environment facts dsh-shell-switch contributes for the chosen shell.
  *
  * They go through DSH 0.3's `ctx.shellEnv` registry, so each managed shell call

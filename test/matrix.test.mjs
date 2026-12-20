@@ -34,6 +34,7 @@ import {
   shellArgv,
   shellConfigKey,
   shellEnv,
+  shellRunEnv,
   shellSwitchEnvFacts,
   toWslPath,
   wslCommand,
@@ -278,6 +279,27 @@ test('environment and PATH prefixes reach the shell, on both paths', () => {
   // WSL sets them inside the distro, so bash itself sees them.
   const wslArgv = wslCommand('/wsl.exe', 'echo hi', 'C:\\w', 'Ubuntu-24.04', [], { A: '1' });
   assert.ok(wslArgv.join(' ').includes('-e env A=1 bash'), 'wsl goes through env(1)');
+});
+
+test('the foreground env keeps the ambient PATH and adds Windows bash coreutils directories', () => {
+  const bash = { path: 'C:\\Program Files\\Git\\usr\\bin\\bash.exe', kind: 'bash' };
+  const env = shellRunEnv(bash, {
+    env: { DSH_MATRIX: 'from-advanced' },
+    pathPrepend: ['C:\\tools\\bin'],
+  }, {});
+  const pathKey = Object.keys(env).find((key) => key.toLowerCase() === 'path');
+  assert.ok(pathKey !== undefined, 'a PATH entry is present');
+  const entries = env[pathKey].split(path.delimiter);
+  // The Git directories come first, then the configured prefix, then the
+  // ambient PATH; only prefixes would break every other executable.
+  assert.equal(entries[0], 'C:\\Program Files\\Git\\usr\\bin');
+  assert.equal(entries[1], 'C:\\Program Files\\Git\\mingw64\\bin');
+  assert.equal(entries[2], 'C:\\tools\\bin');
+  assert.ok(entries.length > 4, 'the ambient PATH survives');
+  assert.equal(env.DSH_MATRIX, 'from-advanced');
+  // No extra dirs for a shell that does not live in a Git/MSYS tree.
+  const niu = shellRunEnv({ path: 'C:\\niubash\\niu.exe' }, { pathPrepend: ['C:\\a'] }, {});
+  assert.ok(Object.keys(niu).some((key) => key.toLowerCase() === 'path'));
 });
 
 test('the shellEnv facts name the chosen shell and its executable path', () => {
