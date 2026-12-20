@@ -214,7 +214,7 @@ Thanks to everyone who has contributed to this project.
 
 ## Listing
 
-This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repository and display its plugin information.
+This project authorizes [DSH Plugin](https://github.com/dshplugin/dsh-plugin-hub), [awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) and [dsh-plugin-index](https://github.com/polang233/dsh-plugin-index) to list this repository and display its plugin information.
 
 ## License
 
