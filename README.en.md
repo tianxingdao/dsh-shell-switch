@@ -1,10 +1,10 @@
 # dsh-shell-switch
 
+[![DSH](https://img.shields.io/badge/DSH-0.2.1--rc.2%2B-blue)](https://github.com/deepseek-ai/deepseek-harness) [![npm](https://img.shields.io/npm/v/dsh-shell-switch?color=cb3837&logo=npm&logoColor=white)](https://www.npmjs.com/package/dsh-shell-switch) [![downloads](https://img.shields.io/npm/dm/dsh-shell-switch?color=2ea44f&logo=npm&logoColor=white)](https://www.npmjs.com/package/dsh-shell-switch) [![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)](README.en.md#requirements) [![license](https://img.shields.io/github/license/tianxingdao/dsh-shell-switch?color=green)](LICENSE) [![GitHub stars](https://img.shields.io/github/stars/tianxingdao/dsh-shell-switch?logo=github)](https://github.com/tianxingdao/dsh-shell-switch)
+
 English | [简体中文](README.md)
 
-Give [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH) the Shell you choose: the model can run commands in a local bash (bundled Niubash, Git Bash, MSYS2, Cygwin, WSL) or in PowerShell (pwsh, Windows PowerShell). Pick one in Settings and the next command uses it — no restart needed.
-
-The plugin also bundles an online-installable, updatable and rollback-capable [Niubash](https://github.com/unixwin/niubash), ready to use on Windows. It provides **persistent background jobs** — background processes started by a shell that keep running after the tool call ends. Jobs show up in DSH's official conversation panel, and can also be managed from the sidebar when `dsh-better-sidebar` is installed.
+> Give [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH) the Shell you choose (bundled Niubash, Git Bash, MSYS2, Cygwin, WSL, PowerShell and more): pick one in Settings and the next command uses it. The plugin bundles an online-installable, upgradable and rollback-capable [Niubash](https://github.com/unixwin/niubash), ready to use on Windows, and adds **persistent background jobs** that keep running after the tool call ends — viewable in DSH's official conversation panel or manageable in the optional `dsh-better-sidebar` sidebar.
 
 ## Screenshots
 
@@ -195,6 +195,22 @@ Disable the `shell-switch` entry or remove the plugin:
 
 - `npm run check`: syntax checks, package integrity and tests.
 - Debug log: `%TEMP%\dsh-shell-switch-debug.log`.
+
+## Related projects
+
+- [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness): the host this plugin runs in, extended with shell selection and persistent background jobs.
+- [Niubash](https://github.com/unixwin/niubash): the bundled bash distribution that makes Windows work out of the box.
+- [dsh-better-sidebar](https://github.com/omdsh-dev/DSH-better-sidebar): optional sidebar; enables the background jobs tab and sidebar terminal shell following.
+
+## Contributors
+
+Thanks to everyone who has contributed to this project.
+
+[![Contributors](https://contrib.rocks/image?repo=tianxingdao/dsh-shell-switch)](https://github.com/tianxingdao/dsh-shell-switch/graphs/contributors)
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=tianxingdao/dsh-shell-switch&type=Date)](https://star-history.com/#tianxingdao/dsh-shell-switch&Date)
 
 ## License
 

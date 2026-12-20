@@ -1,10 +1,10 @@
 # dsh-shell-switch
 
+[![DSH](https://img.shields.io/badge/DSH-0.2.1--rc.2%2B-blue)](https://github.com/deepseek-ai/deepseek-harness) [![npm](https://img.shields.io/npm/v/dsh-shell-switch?color=cb3837&logo=npm&logoColor=white)](https://www.npmjs.com/package/dsh-shell-switch) [![downloads](https://img.shields.io/npm/dm/dsh-shell-switch?color=2ea44f&logo=npm&logoColor=white)](https://www.npmjs.com/package/dsh-shell-switch) [![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)](README.md#环境要求) [![license](https://img.shields.io/github/license/tianxingdao/dsh-shell-switch?color=green)](LICENSE) [![GitHub stars](https://img.shields.io/github/stars/tianxingdao/dsh-shell-switch?logo=github)](https://github.com/tianxingdao/dsh-shell-switch)
+
 [English](README.en.md) | 简体中文
 
-给 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）换上你自己选的 Shell：模型执行命令时，可以直接用本机的 bash（内置 Niubash、Git Bash、MSYS2、Cygwin、WSL），也可以用 PowerShell（pwsh、Windows PowerShell）。在设置里选择一个，下一条命令就生效，不用重启。
-
-插件自带一份可在线安装、升级和回退的 [Niubash](https://github.com/unixwin/niubash)，Windows 上开箱即用。它还提供**持久后台任务**：由 shell 启动的持久化后台进程，不会随着工具调用结束而停止；任务会显示在 DSH 官方的会话面板里，也可以选装 `dsh-better-sidebar` 后在侧栏管理。
+> 给 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）换上自选的 Shell（内置 Niubash、Git Bash、MSYS2、Cygwin、WSL、PowerShell 等），设置里选一个，下一条命令即生效；自带 Windows 开箱即用、可在线安装/升级/回滚的 [Niubash](https://github.com/unixwin/niubash)，并提供**持久后台任务**：工具调用结束后仍继续运行，可在 DSH 官方会话面板或可选侧栏 `dsh-better-sidebar` 中管理。
 
 ## 截图
 
@@ -195,6 +195,22 @@ icacls "你的工作区目录" /grant "%USERNAME%":(OI)(CI)F /T
 
 - `npm run check`：语法检查、打包完整性检查和测试；
 - 调试日志：`%TEMP%\dsh-shell-switch-debug.log`。
+
+## 相关项目
+
+- [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)：本插件运行的宿主，为它提供 Shell 选择和持久后台任务。
+- [Niubash](https://github.com/unixwin/niubash)：插件内置的 bash 发行版，让 Windows 开箱即用。
+- [dsh-better-sidebar](https://github.com/omdsh-dev/DSH-better-sidebar)：可选侧栏；安装后可以使用后台任务侧栏和侧边终端跟随。
+
+## 贡献者
+
+感谢所有为本项目做出贡献的人。
+
+[![Contributors](https://contrib.rocks/image?repo=tianxingdao/dsh-shell-switch)](https://github.com/tianxingdao/dsh-shell-switch/graphs/contributors)
+
+## Star 曲线
+
+[![Star History Chart](https://api.star-history.com/svg?repos=tianxingdao/dsh-shell-switch&type=Date)](https://star-history.com/#tianxingdao/dsh-shell-switch&Date)
 
 ## License
 
