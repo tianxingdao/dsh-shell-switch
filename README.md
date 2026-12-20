@@ -212,6 +212,12 @@ icacls "你的工作区目录" /grant "%USERNAME%":(OI)(CI)F /T
 
 [![Star History Chart](https://api.star-history.com/svg?repos=tianxingdao/dsh-shell-switch&type=Date)](https://star-history.com/#tianxingdao/dsh-shell-switch&Date)
 
+## 收录声明
+
+本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库并展示其插件信息。
+
+This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repository and display its plugin information.
+
 ## License
 
 MIT
