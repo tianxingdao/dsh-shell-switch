@@ -29,6 +29,12 @@ import { formatJobLimitError, isJobLimitError, registryJobKind } from './backgro
  * @param {(name: string) => object} deps.defineTool - the DSH `defineTool`.
  * @param {(violations: string[]) => Error} deps.ToolArgsError - the DSH args error constructor.
  * @param {() => (import('./background-jobs.js').BackgroundJobBridge | null | undefined)} [deps.jobRegistry] - live bridge to ctx.jobs, when available.
+ * @param {object} [deps.sandbox] - host sandbox + approval bridge for `bg_start`.
+ * @param {boolean} [deps.sandbox.canEscalate] - helpers and an approval service are wired.
+ * @param {(exec: object) => (object | undefined)} [deps.sandbox.resolvePolicy] - per-call standing sandbox policy.
+ * @param {(permissions: unknown, justification: unknown) => void} [deps.sandbox.validateEscalationArgs] - shipped pairing/non-empty validator.
+ * @param {(request: object, approval: object) => Promise<string>} [deps.sandbox.approveEscalation] - shipped one-shot approval helper.
+ * @param {() => unknown} [deps.sandbox.getApproval] - live `ctx.get('approval')` reader.
  * @param {(...parts: unknown[]) => void} [deps.debug] - optional logger.
  * @returns {object[]} the four tool definitions.
  */
@@ -37,9 +43,40 @@ export function buildBackgroundTools(deps) {
   const sessionCwd = typeof deps.sessionCwd === 'function' ? deps.sessionCwd : undefined;
   const jobRegistry = typeof deps.jobRegistry === 'function' ? deps.jobRegistry : () => undefined;
   const debug = typeof deps.debug === 'function' ? deps.debug : () => {};
+  // Sandbox escalation is optional: a host without the shipped helpers keeps
+  // the legacy path (and `bg_start` advertises no escalation parameters).
+  const escalation = typeof deps.sandbox === 'object' && deps.sandbox !== null
+    && deps.sandbox.canEscalate === true
+    && typeof deps.sandbox.validateEscalationArgs === 'function'
+    && typeof deps.sandbox.approveEscalation === 'function'
+    ? deps.sandbox
+    : undefined;
+  const canEscalate = escalation !== undefined;
+  const resolvePolicy = typeof deps.sandbox?.resolvePolicy === 'function' ? deps.sandbox.resolvePolicy : undefined;
 
   /** The owner session id of a call, when known. */
   const ownerOf = (exec) => (exec?.agent === undefined ? '' : String(exec.agent.id ?? ''));
+
+  /** Build a JSON-clean sandbox facts object carried by approval results and job records. */
+  const sandboxFacts = (fields) => {
+    const out = {};
+    for (const key of ['policyMode', 'requestedMode', 'approved', 'enforcement', 'requiresApproval', 'errorCode']) {
+      if (fields?.[key] !== undefined) out[key] = fields[key];
+    }
+    return out;
+  };
+  const sandboxSchema = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      policyMode: { type: 'string' },
+      requestedMode: { type: 'string' },
+      approved: { type: 'boolean' },
+      enforcement: { type: 'string' },
+      requiresApproval: { type: 'boolean' },
+      errorCode: { type: 'string' },
+    },
+  };
 
   const bgStart = defineTool({
     name: 'bg_start',
@@ -52,12 +89,30 @@ export function buildBackgroundTools(deps) {
       + 'which returns their output directly. A command that ends within seconds pollutes the background list and gives you nothing that a foreground run would not; '
       + 'a job that stops without having written a single log byte is discarded and will not be listed. '
       + 'The command runs through the shell currently selected in Settings (bash-family, WSL, or PowerShell syntax accordingly). '
-      + 'NOTE: the process is detached and is NOT confined by the session sandbox; it runs with your user privileges. '
-      + 'Read its output with bg_output, stop it with bg_kill.',
+      + 'Read its output with bg_output and stop it with bg_kill. '
+      + 'NOTE: the process is detached and runs with your user privileges outside the session sandbox; in a restricted sandbox mode it is refused unless the user approves this one run. '
+      + (canEscalate
+        ? 'If a restricted-mode call is refused and the user genuinely needs a persistent background process, retry the same call once with '
+          + 'sandbox_permissions: "danger-full-access" and a justification; DSH will show the user an approval prompt. '
+          + 'Without the user\'s approval nothing is started, and every background job needs its own approval.'
+        : (resolvePolicy !== undefined
+          ? 'This host cannot request approval, so restricted-mode calls stay refused.'
+          : '')),
     parameters: {
       command: { type: 'string', required: true, description: 'The command to run in the background, in the selected shell dialect.' },
       label: { type: 'string', description: 'Short label shown in the job list. Write it in the language the user is writing in (a Chinese conversation gets a Chinese label, e.g. 「预览服务器 8097」), not always English; keep it under about 20 characters. Defaults to the raw command.' },
       workdir: { type: 'string', description: 'Working directory. Defaults to the session workspace; a relative path resolves against it.' },
+      ...(canEscalate ? {
+        sandbox_permissions: {
+          type: 'string',
+          enum: ['danger-full-access'],
+          description: 'Request a one-shot user approval to start this persistent background process outside the file sandbox. Only "danger-full-access" is accepted; without user approval the process is not started.',
+        },
+        justification: {
+          type: 'string',
+          description: 'Required with sandbox_permissions: one sentence for the user, in the user\'s current language, explaining why this exact command must run as a persistent background process outside the sandbox. The approval prompt shows it.',
+        },
+      } : {}),
     },
     output: {
       schema: {
@@ -71,21 +126,48 @@ export function buildBackgroundTools(deps) {
           cwd: { type: 'string' },
           shellLabel: { type: 'string' },
           logPath: { type: 'string' },
+          sandbox: sandboxSchema,
           error: { type: 'string' },
         },
       },
       render(_args, value) {
+        if (!value.ok) return [{ type: 'text', text: `bg_start failed: ${value.error ?? 'unknown error'}` }];
+        const approved = value.sandbox?.enforcement === 'bg-unconfined-approved';
         return [{
           type: 'text',
-          text: value.ok
-            ? `started background job ${value.jobId} (pid ${value.pid ?? '?'}, ${value.shellLabel ?? 'shell'}) in ${value.cwd}`
-            : `bg_start failed: ${value.error ?? 'unknown error'}`,
+          text: `started background job ${value.jobId} (pid ${value.pid ?? '?'}, ${value.shellLabel ?? 'shell'}) in ${value.cwd}`
+            + (approved ? ' — user-approved unconfined background run' : ''),
         }];
       },
     },
     async execute(args, exec) {
       const command = typeof args?.command === 'string' ? args.command.trim() : '';
       if (command.length === 0) throw new ToolArgsError(['command must be a non-empty string']);
+      const rawPermission = args?.sandbox_permissions;
+      const rawJustification = args?.justification;
+      // Match the official escalation contract: an empty justification without
+      // sandbox_permissions is normalized away; either field alone is invalid.
+      const justification = rawPermission === undefined
+        && typeof rawJustification === 'string'
+        && rawJustification.trim() === ''
+        ? undefined
+        : rawJustification;
+      if (!canEscalate) {
+        if (rawPermission !== undefined || justification !== undefined) {
+          throw new ToolArgsError(['sandbox_permissions and justification are not available on this host']);
+        }
+      } else if (rawPermission !== undefined || justification !== undefined) {
+        try {
+          escalation.validateEscalationArgs(rawPermission, justification);
+        } catch (error) {
+          throw new ToolArgsError([String(error?.message ?? error)]);
+        }
+        // A detached process cannot be confined here, so "workspace-write"
+        // would be a lie: only an unconfined bg_start is meaningful.
+        if (rawPermission !== 'danger-full-access') {
+          throw new ToolArgsError(['bg_start only supports sandbox_permissions: "danger-full-access"']);
+        }
+      }
       const workdirArg = typeof args?.workdir === 'string' && args.workdir.length > 0 ? args.workdir : undefined;
       let resolved;
       try {
@@ -100,13 +182,100 @@ export function buildBackgroundTools(deps) {
             cwd = undefined;
           }
         }
-        resolved = await resolve({ cwd, command, agent: exec?.agent });
+        resolved = await resolve({ cwd, command, agent: exec?.agent, exec });
       } catch (error) {
         return { ok: false, error: String(error?.message ?? error) };
       }
       if (resolved === undefined || Array.isArray(resolved.argv) === false || resolved.argv.length === 0) {
         return { ok: false, error: 'no shell resolved' };
       }
+
+      // Sandbox gate: resolve the standing policy BEFORE any approval or spawn.
+      // A detached process is never confined by DSH's sandbox, so a restricted
+      // session must explicitly approve one unconfined background run first.
+      let policy;
+      try {
+        policy = resolvePolicy === undefined ? undefined : await resolvePolicy(exec);
+      } catch (error) {
+        return {
+          ok: false,
+          error: `bg_start was not started: could not resolve the session sandbox policy: ${String(error?.message ?? error)}`,
+        };
+      }
+      const policyMode = typeof policy?.mode === 'string' ? policy.mode : undefined;
+      const restricted = policyMode !== undefined && policyMode !== 'danger-full-access';
+      let sandboxResult;
+      if (restricted) {
+        if (rawPermission === undefined) {
+          const hint = canEscalate
+            ? `bg_start was not started: this session uses the "${policyMode}" sandbox, and a detached background process cannot be confined. If the user genuinely needs a persistent background process, retry this exact call with sandbox_permissions: "danger-full-access" and a justification; DSH will ask the user to approve one unconfined background run. Without approval nothing is started.`
+            : `bg_start was not started: this session uses the "${policyMode}" sandbox, and a detached background process cannot be confined. This host cannot request approval; switch to danger-full-access to run a persistent background process.`;
+          return { ok: false, error: hint, sandbox: sandboxFacts({ policyMode, requiresApproval: true }) };
+        }
+        if (!canEscalate) {
+          return {
+            ok: false,
+            error: `bg_start was not started: this session uses the "${policyMode}" sandbox and this host cannot request approval. Switch to danger-full-access to run a persistent background process.`,
+            sandbox: sandboxFacts({ policyMode, requiresApproval: true }),
+          };
+        }
+        // State the persistence in the approval reason itself: the host's
+        // generic escalation copy talks about a one-shot retry, while this
+        // process keeps running after the tool call until the user stops it.
+        const shellName = typeof resolved.shellLabel === 'string' && resolved.shellLabel.trim().length > 0
+          ? resolved.shellLabel.trim()
+          : 'selected shell';
+        const approvalReason = `persistent background job outside the sandbox until stopped [shell: ${shellName}]: ${String(justification).trim()}`;
+        try {
+          const granted = await escalation.approveEscalation(
+            {
+              requestedMode: 'danger-full-access',
+              justification: approvalReason,
+              effectiveMode: policyMode,
+              subject: 'background command',
+            },
+            {
+              approver: escalation.getApproval?.(),
+              agent: exec?.agent,
+              callId: exec?.callId,
+              toolName: 'bg_start',
+              ...(exec?.signal === undefined ? {} : { signal: exec.signal }),
+            },
+          );
+          if (granted !== 'danger-full-access') {
+            return {
+              ok: false,
+              error: `bg_start was not started: approval did not grant "danger-full-access" (got ${JSON.stringify(granted)})`,
+              sandbox: sandboxFacts({ policyMode, requestedMode: 'danger-full-access', approved: false }),
+            };
+          }
+          sandboxResult = sandboxFacts({
+            policyMode,
+            requestedMode: 'danger-full-access',
+            approved: true,
+            enforcement: 'bg-unconfined-approved',
+          });
+        } catch (error) {
+          return {
+            ok: false,
+            error: `bg_start was not started: ${String(error?.message ?? error)}`,
+            sandbox: sandboxFacts({
+              policyMode,
+              requestedMode: 'danger-full-access',
+              approved: false,
+              errorCode: typeof error?.code === 'string' ? error.code : undefined,
+            }),
+          };
+        }
+      } else if (policyMode !== undefined) {
+        sandboxResult = sandboxFacts({ policyMode, enforcement: 'unconfined' });
+      } else if (rawPermission !== undefined) {
+        return {
+          ok: false,
+          error: 'bg_start was not started: sandbox_permissions was supplied, but this session has no sandbox policy to escalate.',
+        };
+      }
+
       const argv = [...resolved.argv];
       // The selected shell's argv carries the command as its final argument —
       // bash: [shell, '-c', command]; WSL: [bash.exe, '-d', distro, '-c', ...];
@@ -132,6 +301,7 @@ export function buildBackgroundTools(deps) {
         env: resolved.env,
         wslDistro: resolved.wslDistro,
         wslLauncher: resolved.wslLauncher,
+        ...(sandboxResult === undefined ? {} : { sandbox: sandboxResult }),
       };
       let publicJob;
       const bridge = jobRegistry();
@@ -162,6 +332,7 @@ export function buildBackgroundTools(deps) {
         cwd: publicJob.cwd,
         shellLabel: publicJob.shellLabel,
         logPath: publicJob.logPath,
+        ...(publicJob.sandbox === undefined ? {} : { sandbox: publicJob.sandbox }),
       };
     },
   });
@@ -263,6 +434,7 @@ export function buildBackgroundTools(deps) {
                 sessionId: { type: 'string' },
                 startedAt: { type: 'number' },
                 promoted: { type: 'boolean' },
+                sandbox: sandboxSchema,
               },
             },
           },
@@ -273,6 +445,7 @@ export function buildBackgroundTools(deps) {
         const lines = value.jobs.map(
           (job) => `${job.jobId} [${job.status}] ${job.label}`
             + `${job.promoted === true ? ' (promoted from a foreground timeout)' : ''}`
+            + `${job.sandbox?.enforcement === 'bg-unconfined-approved' ? ' (user-approved unconfined background run)' : ''}`
             + `${job.sessionId ? ` — session ${job.sessionId}` : ''}`,
         );
         return [{ type: 'text', text: lines.join('\n') }];
@@ -291,6 +464,7 @@ export function buildBackgroundTools(deps) {
         // A job a foreground `bash` call handed over at its timeout; listing it
         // keeps the model from re-running work it already started.
         promoted: job.promoted === true,
+        ...(job.sandbox && typeof job.sandbox === 'object' ? { sandbox: job.sandbox } : {}),
       }));
       return { ok: true, jobs };
     },

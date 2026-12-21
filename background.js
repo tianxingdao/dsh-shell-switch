@@ -285,6 +285,73 @@ function launchPowerShellDetached(opts) {
   return { launcher, pidFile, resolvePid: opts.resolvePid };
 }
 
+// --- log decoding ---------------------------------------------------------
+// Node/npm/Vite emit UTF-8, but Windows cmd.exe prints its localized errors in
+// the OEM code page (GBK/936 on Chinese Windows). Decode each completed line as
+// strict UTF-8 first, then GB18030 when that fails. Byte offsets stay byte
+// offsets. A fragment without a trailing LF, and the first partial line of a
+// read that starts mid-line, stay on the old lossy-UTF-8 path so a multibyte
+// character split by a 64 KiB read boundary is never mistaken for GBK.
+const utf8StrictDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+let gb18030LogDecoder;
+function gb18030Decoder() {
+  if (gb18030LogDecoder === undefined) {
+    try {
+      gb18030LogDecoder = new TextDecoder('gb18030', { fatal: false, ignoreBOM: true });
+    } catch {
+      gb18030LogDecoder = null;
+    }
+  }
+  return gb18030LogDecoder;
+}
+
+/** Decode one LF-terminated log line, trying UTF-8 then GB18030. */
+function decodeLogLine(line) {
+  try {
+    return utf8StrictDecoder.decode(line);
+  } catch {
+    // Not valid UTF-8; Windows cmd.exe messages are the usual suspect.
+  }
+  const decoder = gb18030Decoder();
+  if (decoder !== null) {
+    try {
+      const text = decoder.decode(line);
+      // Reject a half-binary GB18030 guess; keep the old UTF-8 replacement text.
+      if (!text.includes('\uFFFD')) return text;
+    } catch {
+      // Unsupported byte sequence; fall through.
+    }
+  }
+  return line.toString('utf8');
+}
+
+/**
+ * Decode a raw log chunk without changing its byte-offset contract.
+ * @param {Buffer} buf - bytes read from the log file.
+ * @param {boolean} [startsAtLineStart=true] - whether buf starts at byte 0 or right after LF.
+ * @returns {string} decoded text.
+ */
+export function decodeLogBuffer(buf, startsAtLineStart = true) {
+  let text = '';
+  let start = 0;
+  let lineStart = startsAtLineStart;
+  for (;;) {
+    const nl = buf.indexOf(0x0A, start);
+    if (nl === -1) break;
+    const line = buf.subarray(start, nl + 1);
+    text += lineStart ? decodeLogLine(line) : line.toString('utf8');
+    start = nl + 1;
+    lineStart = true;
+  }
+  if (start < buf.length) {
+    // The final line has no LF yet. cmd.exe's localized errors end in CRLF, so
+    // they are handled above; keeping this fragment lossy-UTF-8 avoids guessing
+    // GBK when a read limit cut a real UTF-8 character in half.
+    text += buf.subarray(start).toString('utf8');
+  }
+  return text;
+}
+
 /** Read one log file's tail from `offset`, capped at `limit` bytes. */
 function readLogAt(file, offset, limit) {
   let stat;
@@ -302,7 +369,13 @@ function readLogAt(file, offset, limit) {
   try {
     const buf = Buffer.alloc(end - start);
     fs.readSync(fd, buf, 0, buf.length, start);
-    return { text: buf.toString('utf8'), offset: end, size, eof: end >= size };
+    let startsAtLineStart = start === 0;
+    if (!startsAtLineStart) {
+      const prev = Buffer.alloc(1);
+      fs.readSync(fd, prev, 0, 1, start - 1);
+      startsAtLineStart = prev[0] === 0x0A;
+    }
+    return { text: decodeLogBuffer(buf, startsAtLineStart), offset: end, size, eof: end >= size };
   } finally {
     fs.closeSync(fd);
   }
@@ -432,10 +505,36 @@ export class BackgroundSessions {
         continue;
       }
       this.jobs.set(record.id, record);
+      if (this.restoreRegistryIds(record)) changed = true;
     }
     this.syncLogSizes();
     this.prune();
     if (changed) this.save();
+  }
+
+  /**
+   * Rebuild the in-memory alias maps from the registry ids saved on a record.
+   * A job stays recognizable by the ids it was registered under in earlier
+   * plugin lifetimes (official rows that were left behind as terminal
+   * records), so both ids resolve to the same manager record after a reload.
+   * @param {object} record - one loaded manager record.
+   * @returns {boolean} true when the saved id list had to be normalized.
+   */
+  restoreRegistryIds(record) {
+    if (!Array.isArray(record.registryIds)) return false;
+    const history = [];
+    for (const id of record.registryIds) {
+      if (typeof id === 'string' && id.length > 0 && id !== record.id && !history.includes(id)) history.push(id);
+    }
+    const normalized = history.length === record.registryIds.length && history.every((id, i) => id === record.registryIds[i]);
+    if (history.length === 0) {
+      delete record.registryIds;
+      return !normalized;
+    }
+    record.registryIds = history;
+    for (const id of history) this.aliases.set(id, record.id);
+    this.externalIds.set(record.id, history[history.length - 1]);
+    return !normalized;
   }
 
   /** Refresh each job's logged byte count from disk (best effort). */
@@ -591,6 +690,7 @@ export class BackgroundSessions {
    * @param {string} [input.sessionCwd] - the owning conversation's cwd.
    * @param {Record<string, string>} [input.env] - extra environment variables for the child.
    * @param {string} [input.id] - registry-issued id to use as the job id, when one exists.
+   * @param {object} [input.sandbox] - sandbox/approval facts for this background start (`bg-unconfined-approved`, etc.).
    * @returns {object} the public job snapshot.
    */
   start(input) {
@@ -616,10 +716,16 @@ export class BackgroundSessions {
     // by the caller from the resolved shell dialect.
     const selfRedirect = input.selfRedirect === true;
     let spawnArgv = input.argv;
-    // Per-shell advanced settings: the caller passes the same env map the
-    // foreground executor uses, so a job sees the variables and PATH prefix its
-    // shell is configured with.
-    let spawnEnv = { ...process.env, ...(input.env ?? {}) };
+    // Match the foreground subprocess service's DSH_* boundary: ambient DSH_*
+    // values are discarded, then the explicit env map (per-shell advanced
+    // settings, the shellRunEnv PATH prefix, and the ctx.shellEnv snapshot
+    // collected for this call) is layered on top.
+    let spawnEnv = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value === undefined || key.toUpperCase().startsWith('DSH_')) continue;
+      spawnEnv[key] = value;
+    }
+    Object.assign(spawnEnv, input.env ?? {});
     // Extra PATH dirs (e.g. Git Bash's usr/bin + mingw64/bin) so a detached
     // Git Bash still finds its own coreutils (`sleep`, `ls`, `date`, …).
     if (Array.isArray(input.extraPath) && input.extraPath.length > 0) {
@@ -723,6 +829,7 @@ export class BackgroundSessions {
       bytes: 0,
       error: undefined,
       pidPending: isPowerShellDialect === true,
+      ...(input.sandbox && typeof input.sandbox === 'object' ? { sandbox: input.sandbox } : {}),
     };
     this.jobs.set(id, record);
     this.save();
@@ -992,6 +1099,12 @@ export class BackgroundSessions {
       : Math.max(0, record.endedAt - (record.startedAt ?? record.endedAt));
     const view = {
       id: this.externalIds.get(record.id) ?? record.id,
+      // Every registry id this record has been registered under, including its
+      // own id. The client uses the set to recognize official rows left from
+      // an earlier plugin lifetime and keep them on the full-log interaction.
+      ...Array.isArray(record.registryIds) && record.registryIds.length > 0
+        ? { registryIds: [...new Set([record.id, ...record.registryIds])] }
+        : {},
       kind: record.kind,
       label: record.label,
       command: record.command,
@@ -1027,6 +1140,7 @@ export class BackgroundSessions {
       bytes: record.bytes ?? 0,
       logPath: record.logPath,
       error: record.error ?? null,
+      ...(record.sandbox && typeof record.sandbox === 'object' ? { sandbox: record.sandbox } : {}),
     };
     // A promoted job rides on a process the manager did not spawn, so it may
     // have no pid at all. An `undefined` field cannot survive a JSON tool
@@ -1063,6 +1177,17 @@ export class BackgroundSessions {
     } else {
       this.aliases.set(registryId, target);
       this.externalIds.set(target, registryId);
+      const record = this.jobs.get(target);
+      if (record !== undefined) {
+        const history = Array.isArray(record.registryIds)
+          ? record.registryIds.filter((id) => typeof id === 'string' && id !== record.id && id !== registryId)
+          : [];
+        history.push(registryId);
+        record.registryIds = history;
+        // Persist the alias so the next plugin lifetime still recognizes the
+        // official row registered under this id.
+        this.save();
+      }
     }
     return target;
   }
@@ -1239,6 +1364,82 @@ export class BackgroundSessions {
     this.forgetAliases(resolved);
     this.save();
     return { ok: true };
+  }
+
+  /**
+   * Settled jobs straight from the on-disk index, without merging them into
+   * the in-memory list. Another DSH plugin lifetime may share this jobs
+   * directory; retention and clear use this view so rows registered by an
+   * earlier manager (or left behind in index.json by another process) can
+   * still be removed from the official registry and the index.
+   * @param {string} [sessionId] - restrict to one owner; omit for all.
+   * @returns {object[]} public snapshots of the stored records.
+   */
+  storedJobs(sessionId) {
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(indexFile(), 'utf8'));
+    } catch {
+      return [];
+    }
+    const list = Array.isArray(parsed?.jobs) ? parsed.jobs : [];
+    return list
+      .filter((record) => record !== null && typeof record === 'object'
+        && typeof record.id === 'string'
+        && (sessionId === undefined || record.sessionId === sessionId))
+      .map((record) => this.public(record));
+  }
+
+  /**
+   * Drop stopped records directly from the on-disk index (and their log
+   * files). Used after an official registry row is removed when the matching
+   * manager record is not in this process's memory (for example, it was
+   * written by another plugin lifetime). Live records are left alone.
+   * @param {Iterable<string>} ids - manager or registry ids to drop.
+   * @returns {number} how many stored records were removed.
+   */
+  forgetStored(ids) {
+    const wanted = new Set();
+    for (const id of ids ?? []) {
+      const text = String(id ?? '');
+      if (text.length > 0) wanted.add(text);
+    }
+    if (wanted.size === 0) return 0;
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(indexFile(), 'utf8'));
+    } catch {
+      return 0;
+    }
+    const list = Array.isArray(parsed?.jobs) ? parsed.jobs : [];
+    const kept = [];
+    let removed = 0;
+    for (const record of list) {
+      const recordIds = [record?.id, ...Array.isArray(record?.registryIds) ? record.registryIds : []]
+        .map((id) => String(id ?? ''));
+      const live = record?.status === 'running' || record?.status === 'stopping' || record?.status === 'orphan';
+      if (!live && recordIds.some((id) => id.length > 0 && wanted.has(id))) {
+        try {
+          if (typeof record.logPath === 'string') fs.unlinkSync(record.logPath);
+        } catch {
+          // already gone
+        }
+        removed += 1;
+      } else {
+        kept.push(record);
+      }
+    }
+    if (removed === 0) return 0;
+    try {
+      this.ensureDir();
+      const file = indexFile();
+      const tmp = `${file}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ version: 1, jobs: kept }, null, 2), 'utf8');
+      fs.renameSync(tmp, file);
+    } catch (error) {
+      this.debug(`forget stored failed: ${String(error)}`);
+    }
+    return removed;
   }
 
   /** Stop the sweep timer (plugin teardown). Jobs themselves keep running. */

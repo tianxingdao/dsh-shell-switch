@@ -18,7 +18,7 @@ import test from 'node:test';
 const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-shell-switch-test-'));
 process.env.DSH_HOME = tempHome;
 
-const { BackgroundSessions } = await import('../background.js');
+const { BackgroundSessions, decodeLogBuffer } = await import('../background.js');
 
 /** A stream reader over an append-only string buffer, read by byte offset. */
 function bufferReader() {
@@ -426,5 +426,116 @@ test('start() keeps a real command that wrote output', async () => {
     assert.match(sessions.read(job.id, 0, 4096).text, /hello/);
   } finally {
     sessions.dispose();
+  }
+});
+
+test('start() drops ambient DSH_* and layers the foreground DSH snapshot', async () => {
+  process.env.DSH_AMBIENT_ONLY = 'ambient';
+  process.env.DSH_SHELL_SWITCH_SHELL = 'stale-ambient';
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  try {
+    const code = 'process.stdout.write(JSON.stringify({ambient:process.env.DSH_AMBIENT_ONLY??null,shell:process.env.DSH_SHELL_SWITCH_SHELL??null,flag:process.env.JOB_FLAG??null,home:process.env.DSH_HOME??null}))';
+    const job = sessions.start({
+      argv: [process.execPath, '-e', code],
+      command: 'env probe',
+      cwd: tempHome,
+      shellLabel: 'Node',
+      dialect: 'bash',
+      env: { DSH_HOME: 'collected-home', DSH_SHELL_SWITCH_SHELL: 'Niubash', JOB_FLAG: '1' },
+    });
+    assert.equal(await waitUntil(() => sessions.get(job.id)?.status === 'exited'), true, 'the job settles');
+    const text = sessions.read(job.id, 0, 4096).text;
+    assert.match(text, /"ambient":null/, 'ambient DSH_* values are not inherited');
+    assert.match(text, /"shell":"Niubash"/, 'the collected DSH snapshot wins');
+    assert.match(text, /"flag":"1"/, 'per-shell advanced env is preserved');
+    assert.match(text, /"home":"collected-home"/, 'the explicit env map is layered last');
+  } finally {
+    delete process.env.DSH_AMBIENT_ONLY;
+    delete process.env.DSH_SHELL_SWITCH_SHELL;
+    sessions.dispose();
+  }
+});
+
+
+
+test('decodeLogBuffer decodes a GBK cmd.exe line without touching UTF-8 lines', () => {
+  const gbkLine = Buffer.concat([
+    Buffer.from("'\"node\"' ", 'utf8'),
+    Buffer.from([0xb2, 0xbb, 0xca, 0xc7]),
+    Buffer.from('\r\n', 'utf8'),
+  ]);
+  const raw = Buffer.concat([
+    Buffer.from('\u001b[32mVITE\u001b[39m \u279c Local: http://localhost:5173/\n', 'utf8'),
+    Buffer.from('\u4e2d\u6587\u65e5\u5fd7\n', 'utf8'),
+    gbkLine,
+    Buffer.from('tail', 'utf8'),
+  ]);
+  assert.equal(
+    decodeLogBuffer(raw, true),
+    "\u001b[32mVITE\u001b[39m \u279c Local: http://localhost:5173/\n\u4e2d\u6587\u65e5\u5fd7\n'\"node\"' \u4e0d\u662f\r\ntail",
+  );
+});
+
+test('decodeLogBuffer keeps split UTF-8 or mid-line chunks on the lossy UTF-8 path', () => {
+  // 'A' + first byte of the 3-byte arrow U+279C
+  assert.equal(decodeLogBuffer(Buffer.from([0x41, 0xe2]), true), 'A\ufffd');
+  // Continuation bytes of that arrow, plus a newline, read at a mid-line offset.
+  assert.equal(decodeLogBuffer(Buffer.from([0x9e, 0x9c, 0x0a]), false), '\ufffd\ufffd\n');
+});
+
+test('read() returns a real job log with GBK cmd.exe output decoded', async () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  try {
+    const code = "const b=Buffer.concat([Buffer.from('VITE ready\\n'),Buffer.from([0x27,0x22,0x6e,0x6f,0x64,0x65,0x22,0x27,0x20,0xb2,0xbb,0xca,0xc7,0x0d,0x0a])]);process.stdout.write(b)";
+    const job = sessions.start({
+      argv: [process.execPath, '-e', code],
+      command: 'encoding probe',
+      cwd: tempHome,
+      shellLabel: 'Node',
+      dialect: 'bash',
+    });
+    assert.equal(await waitUntil(() => sessions.get(job.id)?.status === 'exited'), true, 'the job settles');
+    const read = sessions.read(job.id, 0, 4096);
+    assert.equal(read.text, "VITE ready\n'\"node\"' \u4e0d\u662f\r\n");
+  } finally {
+    sessions.dispose();
+  }
+});
+
+test('registry aliases are persisted and stay resolvable after a manager reload', () => {
+  const dir = path.join(tempHome, 'shell-switch-jobs');
+  const logPath = path.join(dir, 'bg-alias-test.log');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(logPath, 'ready\n');
+  fs.writeFileSync(path.join(dir, 'index.json'), JSON.stringify({
+    version: 1,
+    jobs: [{
+      id: 'bg-alias-test', kind: 'bg', label: 'alias', command: 'node server.js', cwd: tempHome,
+      sessionId: 'session-alias', status: 'exited', startedAt: 1, endedAt: 2, logPath, bytes: 6,
+    }],
+  }), 'utf8');
+  const first = new BackgroundSessions({ debug: () => {} });
+  try {
+    first.bindAlias('bash-alias-one', 'bg-alias-test');
+  } finally {
+    first.dispose();
+  }
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, 'index.json'), 'utf8'));
+  assert.deepEqual(saved.jobs[0].registryIds, ['bash-alias-one']);
+  const second = new BackgroundSessions({ debug: () => {} });
+  try {
+    const job = second.get('bash-alias-one');
+    assert.equal(job?.id, 'bash-alias-one');
+    assert.deepEqual(job?.registryIds, ['bg-alias-test', 'bash-alias-one']);
+    assert.equal(second.get('bg-alias-test')?.id, 'bash-alias-one', 'the old id still resolves to the same job');
+    assert.equal(second.read('bash-alias-one', 0, 4096).ok, true);
+    second.bindAlias('bash-alias-two', 'bg-alias-test');
+    const rebound = second.get('bash-alias-two');
+    assert.equal(rebound?.id, 'bash-alias-two');
+    assert.deepEqual(rebound?.registryIds, ['bg-alias-test', 'bash-alias-one', 'bash-alias-two']);
+    assert.equal(second.get('bash-alias-one')?.id, 'bash-alias-two', 'an earlier alias still resolves');
+  } finally {
+    second.remove('bash-alias-two');
+    second.dispose();
   }
 });

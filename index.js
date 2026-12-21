@@ -27,6 +27,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
+  backgroundShellEnv,
   isNiu,
   isPowerShell,
   isWslLauncher,
@@ -35,7 +36,6 @@ import {
   POWERSHELL_UTF8_PREFACE,
   shellArgv,
   shellConfigKey,
-  shellEnv,
   shellRunEnv,
   shellSwitchEnvFacts,
 } from './argv.js';
@@ -116,7 +116,7 @@ const loadShipped = (id) => import(pathToFileURL(dsh.resolve(id)).href);
  * Loading is deferred until {@link shipped} is first awaited: creating an
  * Agent must not pay for three dynamic imports, and only attaching an Agent
  * actually needs these modules. A second Agent reuses the same promise.
- * @returns {Promise<{ SandboxBashExecutor: Function, toolBash: object, toolPwsh: object }>} the loaded modules.
+ * @returns {Promise<{ SandboxBashExecutor: Function, toolBash: object, toolPwsh: object, validateEscalationArgs?: Function, approveEscalation?: Function }>} the loaded modules.
  */
 let shippedPromise;
 function shipped() {
@@ -135,6 +135,13 @@ function shipped() {
       classifyRunnerFailure: diagnostics.classifyRunnerFailure,
       isRunnerSpawnFailure: diagnostics.isRunnerSpawnFailure,
       sandboxDenialMarker: diagnostics.sandboxDenialMarker,
+      // One-shot escalation surface for bg_start's explicit background
+      // approval (the same helpers the shipped bash tool uses). Optional on
+      // older hosts: a missing export keeps bg_start fail-closed in restricted
+      // modes instead of silently running unconfined.
+      approveEscalation: diagnostics.approveEscalation,
+      validateEscalationArgs: diagnostics.validateEscalationArgs,
+      SandboxEscalationError: diagnostics.SandboxEscalationError,
       toolBash: tool,
       toolPwsh: pwshTool,
     };
@@ -1679,9 +1686,10 @@ function writeShellAdvanced(shell, config) {
  * @param {Record<string, unknown>} config - the row config.
  * @param {string} command - the command source.
  * @param {string} workdir - the resolved working directory.
+ * @param {Record<string, string>} [dshEnv] - trusted DSH_* snapshot for this execution.
  * @returns {Promise<{argv: string[], cwd: string, shellLabel: string}>} the detached invocation.
  */
-async function resolveShellArgv(config, command, workdir) {
+async function resolveShellArgv(config, command, workdir, dshEnv = {}) {
   const decision = resolveShell(config, await discoverShells());
   const shell = decision.shell;
   if (shell === undefined) {
@@ -1710,10 +1718,13 @@ async function resolveShellArgv(config, command, workdir) {
     dialect: invocation.dialect,
     ...invocation.wslDistro === undefined ? {} : { wslDistro: invocation.wslDistro },
     ...invocation.wslLauncher === undefined ? {} : { wslLauncher: invocation.wslLauncher },
-    // Directories this install needs (Git Bash coreutils) plus the user's own
-    // prefixes; `bg_start` puts both in front of PATH for the detached child.
-    extraPath: [...(invocation.extraPath ?? []), ...advanced.pathPrepend],
-    env: shellEnv(shell, advanced),
+    // Match the foreground executor's env layers: shellRunEnv adds this shell's
+    // bash coreutils directories, advanced variables and PATH prefix; the
+    // trusted DSH_* snapshot collected for this call wins last. PATH prefixes
+    // therefore ride in `env` (joined with the ambient PATH inside shellRunEnv)
+    // and must not also be passed as `extraPath`, or the background manager
+    // would prepend them a second time.
+    env: backgroundShellEnv(shell, advanced, dshEnv),
   };
 }
 
@@ -2810,10 +2821,12 @@ function registerRoutes(ctx, config) {
             body = {};
           }
           const sessionId = typeof body?.session === 'string' && body.session.length > 0 ? body.session : undefined;
-          const removed = backgroundSessions.removeStopped(sessionId);
           // Also drop this plugin's finished records from the official job
-          // registry so the session panel's list clears at the same time.
+          // registry first, while the manager still knows the registry ids
+          // each finished record was registered under (including ids from an
+          // earlier plugin lifetime), and mirror that removal into index.json.
           const cleared = backgroundJobBridge?.clearFinished?.(sessionId) ?? 0;
+          const removed = backgroundSessions.removeStopped(sessionId);
           return json(res, 200, { ok: true, removed, cleared });
         }
         // Update the auto-cleanup policy at runtime.
@@ -2839,6 +2852,56 @@ function registerRoutes(ctx, config) {
   });
   return () => {
     if (typeof dispose === 'function') dispose();
+  };
+}
+
+/**
+ * Build the sandbox/approval bridge for one Agent's background tools.
+ *
+ * The tools run inside the Agent's isolated shell scope, while the approval
+ * service lives on the host context; both are probed by name through `get`
+ * (and direct injected properties) so an undeclared optional service never
+ * turns into a property-access throw. Missing shipped helpers keep
+ * `canEscalate` false, which makes restricted-mode bg_start fail closed.
+ * @param {object} inner - the Agent's isolated shell-scope context.
+ * @param {object} outer - the plugin row context.
+ * @param {object} modules - the shipped modules returned by {@link shipped}.
+ * @returns {object} the deps.sandbox bridge consumed by buildBackgroundTools.
+ */
+function backgroundSandboxSupport(inner, outer, modules) {
+  const getService = (key) => {
+    for (const scope of [inner, outer]) {
+      try {
+        const direct = scope?.[key];
+        if (direct !== undefined) return direct;
+      } catch {
+        // Undeclared services throw on direct property access; try get().
+      }
+      try {
+        const viaGet = typeof scope?.get === 'function' ? scope.get(key) : undefined;
+        if (viaGet !== undefined) return viaGet;
+      } catch {
+        // This scope cannot read the service; try the next one.
+      }
+    }
+    return undefined;
+  };
+  const policyService = getService('sandboxPolicy');
+  const canEscalate = typeof policyService?.resolve === 'function'
+    && typeof modules?.validateEscalationArgs === 'function'
+    && typeof modules?.approveEscalation === 'function';
+  return {
+    canEscalate,
+    ...(typeof policyService?.resolve === 'function'
+      ? {
+        resolvePolicy: (exec) => policyService.resolve(
+          exec?.agent === undefined ? {} : { session: exec.agent.session },
+        ),
+      }
+      : {}),
+    getApproval: () => getService('approval'),
+    validateEscalationArgs: modules?.validateEscalationArgs,
+    approveEscalation: modules?.approveEscalation,
   };
 }
 
@@ -3032,14 +3095,35 @@ function attachAgent(ctx, config, agent) {
         // the dialect), and run detached processes that outlive the call.
         if (backgroundSessions !== null && backgroundConfig(config).enabled) {
           const kit = await toolKit();
+          // Background jobs use the same trusted DSH_* snapshot as foreground
+          // shell calls. ctx.shellEnv is optional (DSH 0.2.x has no registry)
+          // and ctx.get() is the safe optional read on a cordis Proxy.
+          const collectBackgroundDshEnv = (exec) => {
+            try {
+              const service = ctx.get?.('shellEnv');
+              if (service === undefined || typeof service.collect !== 'function') return {};
+              try {
+                return service.collect(exec ?? {});
+              } catch {
+                // Synthetic/partial executions may lack agent.session.header;
+                // the tool-independent facts (DSH_HOME, etc.) still apply.
+                return service.collect({});
+              }
+            } catch {
+              return {};
+            }
+          };
           const bgDefs = buildBackgroundTools({
             sessions: backgroundSessions,
-            resolve: ({ cwd, command }) => resolveShellArgv(config, command, cwd),
+            resolve: ({ cwd, command, exec }) => resolveShellArgv(config, command, cwd, collectBackgroundDshEnv(exec)),
             // Default the working directory to the Agent's session workspace,
             // exactly as the `bash` tool does, so a relative command behaves
             // the same in the foreground and the background.
             sessionCwd: (agent, signal) => inner.workingDirectory.ensure(agent, signal),
             jobRegistry: () => backgroundJobBridge,
+            // bg_start is refused in restricted sandbox modes unless the user
+            // approves one unconfined background run through this bridge.
+            sandbox: backgroundSandboxSupport(inner, ctx, modules),
             debug: (...parts) => debug('bg-tool', ...parts),
             defineTool: kit.defineTool,
             ToolArgsError: kit.ToolArgsError,

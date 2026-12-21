@@ -212,6 +212,23 @@ export function shellRunEnv(shell, config, base = {}) {
 }
 
 /**
+ * The environment entries for a detached background job: the foreground shell
+ * env (`shellRunEnv`: extra variables, PATH prefix, Windows bash coreutils)
+ * plus the trusted DSH_* snapshot collected for this execution. The DSH_*
+ * snapshot wins last, matching the foreground executor's spawn layering.
+ * @param {Record<string, unknown>} shell - the resolved shell.
+ * @param {unknown} config - its advanced config.
+ * @param {Record<string, string>} [dshEnv] - `ctx.shellEnv.collect(exec)` snapshot.
+ * @returns {Record<string, string>} env entries to layer over the ambient env.
+ */
+export function backgroundShellEnv(shell, config, dshEnv = {}) {
+  return {
+    ...shellRunEnv(shell, config, {}),
+    ...(dshEnv !== null && typeof dshEnv === 'object' ? dshEnv : {}),
+  };
+}
+
+/**
  * The DSH_* environment facts dsh-shell-switch contributes for the chosen shell.
  *
  * They go through DSH 0.3's `ctx.shellEnv` registry, so each managed shell call

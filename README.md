@@ -97,7 +97,7 @@ Windows 上 DSH 默认没有 bash，插件自带一份 [Niubash](https://github.
 - **后台常驻**：进程以 detached 方式启动，输出写到 `%DSH_HOME%\shell-switch-jobs\<id>.log`。工具调用结束、DSH 重启后进程仍在运行；重启后仍然存活的任务会标成 `orphan`，仍可停止。
 - **自动清理**：所有会话合计只保留最近 50 个已结束任务；单个任务日志上限 8 MB，任务总数上限 50 个。停止时仍然没有任何日志的任务会被丢弃，不会出现在列表里。
 - **超时转后台**：前台命令运行超过 `timeoutMs`（默认 120 秒）时不会被直接杀掉，而是转成一个后台任务继续运行，工具会返回任务 id；之后用 `bg_output` 读输出，或用 `bg_kill` 停止。不想这样可以在配置里关闭 `promoteOnTimeout`。被接管的进程由 DSH 托管，DSH 重启时会结束；要跨重启请直接用 `bg_start`。
-- **沙箱**：`bg_start` 启动的后台进程不受会话沙箱限制，以当前用户权限运行；前台 `bash` 命令仍然遵守会话的沙箱策略。
+- **沙箱与一次性授权**：受限模式（`read-only` / `workspace-write`）下 `bg_start` 默认拒绝——detached 进程无法被文件沙箱包裹。确需持久后台进程时，模型可带 `sandbox_permissions: "danger-full-access"` 和 `justification` 重试同一调用，由 DSH 弹出审批；用户同意后才以当前用户权限启动，不受会话沙箱限制，并在 `bg_start` 结果、`bg_list` 和侧栏任务行标记「经授权免沙箱」；拒绝或宿主无审批通道时不启动。每次 `bg_start` 单独授权，不落盘。前台 `bash` 和超时提升的进程仍遵守会话沙箱策略。
 
 #### 官方会话面板
 

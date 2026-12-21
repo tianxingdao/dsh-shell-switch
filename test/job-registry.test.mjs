@@ -48,13 +48,31 @@ async function waitFor(check, { timeout = 8000, interval = 50, message = 'condit
  * ids are issued by the registry, `done` settles one record, cancel receives a
  * verbatim reason, and the owner's teardown asks producers to cancel.
  */
+let fakeJobsSerial = 0;
+
 class FakeJobs {
   constructor({ rejectStart = false, limit = 10 } = {}) {
     this.rejectStart = rejectStart;
     this.limit = limit;
     this.records = new Map();
     this.sequence = 0;
+    // Real registry ids are unique across registry lifetimes. The tests share
+    // one temp profile, so a per-instance prefix keeps an id issued in one
+    // test from colliding with a persisted job id from an earlier test.
+    this.serial = ++fakeJobsSerial;
     this.attached = 0;
+    this.listeners = new Set();
+  }
+
+  get events() {
+    return {
+      subscribe: (_filter, listener) => {
+        this.listeners.add(listener);
+        return () => {
+          this.listeners.delete(listener);
+        };
+      },
+    };
   }
 
   attachController(name) {
@@ -79,7 +97,7 @@ class FakeJobs {
       error.code = 'JOB_LIMIT_REACHED';
       throw error;
     }
-    const id = `${spec.kind}-${++this.sequence}`;
+    const id = `${spec.kind}-${this.serial}-${++this.sequence}`;
     const record = {
       id,
       spec,
@@ -144,6 +162,9 @@ class FakeJobs {
       throw new Error(`job ${id} is still ${record.status}; kill it and wait for settlement before removing it`);
     }
     record.removed = true;
+    for (const listener of [...this.listeners]) {
+      listener({ type: 'removed', job: { id: record.id, owner: record.owner } });
+    }
   }
 
   kill(id, _caller, reason) {
@@ -610,6 +631,218 @@ test('clearFinished removes only this bridge\'s settled records for the requeste
 
     assert.equal(bridge.clearFinished(), 1);
     assert.equal(jobs.records.get(b.id)?.removed, true, 'omitting the owner clears every conversation');
+  } finally {
+    bridge.dispose();
+    sessions.dispose();
+  }
+});
+
+test('a registry id from an earlier plugin lifetime is still recognized after reload', async () => {
+  const jobs = new FakeJobs();
+  const owner = 'session-reload';
+  let originalId;
+  let pid;
+  const sessions1 = new BackgroundSessions({ debug: () => {} });
+  const bridge1 = new BackgroundJobBridge({ sessions: sessions1, jobs, debug: () => {} });
+  let sessions2;
+  let bridge2;
+  let sessions3;
+  let bridge3;
+  try {
+    const first = bridge1.start({ kind: 'bash', owner, input: { ...longRunningNode('reload'), sessionId: owner } });
+    originalId = first.id;
+    await waitFor(() => {
+      const current = sessions1.jobs.get(originalId);
+      return current?.status === 'running' && Number.isInteger(current.pid) ? current : undefined;
+    }, { message: 'running job' });
+    pid = sessions1.jobs.get(originalId).pid;
+
+    // First plugin reload: the old registry row stays behind as a terminal
+    // record while the detached process keeps running.
+    bridge1.dispose();
+    sessions1.dispose();
+    await waitFor(() => jobs.records.get(originalId)?.status === 'killed', { message: 'old registry row settled' });
+    assert.equal(jobs.records.get(originalId)?.removed, false, 'the old official row is left behind');
+
+    sessions2 = new BackgroundSessions({ debug: () => {} });
+    bridge2 = new BackgroundJobBridge({ sessions: sessions2, jobs, debug: () => {} });
+    assert.equal(bridge2.adoptOwner({ id: owner }), 1, 'the surviving process is re-registered');
+    const adopted = [...jobs.records.values()].find(
+      (record) => record.owner === owner && record.removed === false && record.status === 'running',
+    );
+    assert.ok(adopted, 'a fresh registry record exists');
+    const adoptedId = adopted.id;
+    assert.notEqual(adoptedId, originalId);
+    let view = sessions2.get(originalId);
+    assert.equal(view?.id, adoptedId);
+    assert.deepEqual(view?.registryIds, [originalId, adoptedId], 'both the old and the new row id are known');
+    assert.equal(sessions2.read(originalId, 0, 4096).ok, true, 'the old id still reads the same log');
+
+    // Second plugin reload: the alias written by the previous adoption was
+    // persisted, so /jobs already reports the official row id before any
+    // re-adoption happens.
+    bridge2.dispose();
+    sessions2.dispose();
+    await waitFor(() => jobs.records.get(adoptedId)?.status === 'killed', { message: 'adopted registry row settled' });
+    sessions3 = new BackgroundSessions({ debug: () => {} });
+    bridge3 = new BackgroundJobBridge({ sessions: sessions3, jobs, debug: () => {} });
+    view = sessions3.get(adoptedId);
+    assert.equal(view?.id, adoptedId, 'the persisted id is used for display right after reload');
+    assert.deepEqual(view?.registryIds, [originalId, adoptedId]);
+    assert.equal(sessions3.resolveId(adoptedId), originalId);
+    assert.equal(bridge3.adoptOwner({ id: owner }), 1);
+    const readopted = [...jobs.records.values()].find(
+      (record) => record.owner === owner && record.removed === false && record.status === 'running',
+    );
+    assert.ok(readopted !== undefined && readopted.id !== adoptedId);
+    view = sessions3.get(adoptedId);
+    assert.equal(view?.id, readopted.id);
+    assert.deepEqual(view?.registryIds, [originalId, adoptedId, readopted.id]);
+    assert.equal(sessions3.read(originalId, 0, 4096).ok, true, 'every earlier id still resolves');
+    jobs.kill(readopted.id, owner, 'stop');
+    await jobs.settled(readopted.id);
+    await waitFor(() => !pidAlive(pid), { message: 'process exit' });
+    pid = undefined;
+  } finally {
+    if (pid !== undefined && pidAlive(pid)) {
+      try {
+        (sessions3 ?? sessions2 ?? sessions1).kill(originalId, 'cleanup', 'call');
+      } catch {
+        // The manager was already disposed; the temp profile is discarded.
+      }
+    }
+    bridge3?.dispose();
+    bridge2?.dispose();
+    bridge1.dispose();
+    sessions3?.dispose();
+    sessions2?.dispose();
+    sessions1.dispose();
+  }
+});
+
+test('clearing or trimming official rows also drops the matching manager records from index.json', async () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const jobs = new FakeJobs();
+  const owner = 'session-index-sync';
+  const bridge = new BackgroundJobBridge({ sessions, jobs, debug: () => {}, retain: 1 });
+  const indexFile = path.join(tempHome, 'shell-switch-jobs', 'index.json');
+  const indexedIds = () => {
+    const parsed = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
+    return parsed.jobs.filter((job) => job.sessionId === owner).map((job) => job.id);
+  };
+  try {
+    const ids = [];
+    for (const n of [1, 2]) {
+      const job = bridge.start({
+        kind: 'bash',
+        owner,
+        input: {
+          ...longRunningNode('index-sync'),
+          sessionId: owner,
+          argv: [process.execPath, '-e', `console.log('sync ${n}'); setTimeout(() => process.exit(0), 250)`],
+          command: `node sync-${n}.js`,
+          label: `sync-${n}`,
+        },
+      });
+      ids.push(job.id);
+      backdate(sessions, job.id);
+      await jobs.settled(job.id);
+    }
+    await waitFor(() => jobs.records.get(ids[0])?.removed === true, {
+      message: 'oldest trimmed past the retention limit',
+    });
+    assert.equal(jobs.records.get(ids[1])?.removed, false, 'newest kept');
+    assert.equal(sessions.get(ids[0]), undefined, 'trimmed task is gone from the manager');
+    assert.deepEqual(indexedIds(), [ids[1]], 'index.json no longer lists the trimmed task');
+
+    assert.equal(bridge.clearFinished(owner), 1);
+    assert.equal(jobs.records.get(ids[1])?.removed, true, 'cleared from the official panel');
+    assert.equal(sessions.get(ids[1]), undefined, 'cleared task is gone from the manager');
+    assert.deepEqual(indexedIds(), [], 'index.json no longer lists the cleared task');
+  } finally {
+    for (const id of [...jobs.records.keys()]) {
+      if (sessions.get(id)?.status === 'running') sessions.kill(id, 'cleanup', 'call');
+    }
+    bridge.dispose();
+    sessions.dispose();
+  }
+});
+
+test('a removal made directly in the official registry also drops the manager record', async () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const jobs = new FakeJobs();
+  const owner = 'session-external-clear';
+  const bridge = new BackgroundJobBridge({ sessions, jobs, debug: () => {}, retain: 10 });
+  try {
+    const job = bridge.start({
+      kind: 'bash',
+      owner,
+      input: {
+        ...longRunningNode('external-clear'),
+        sessionId: owner,
+        argv: [process.execPath, '-e', 'console.log("external"); process.exit(1)'],
+        command: 'node external-clear.js',
+        label: 'external-clear',
+      },
+    });
+    await jobs.settled(job.id);
+    assert.ok(sessions.get(job.id), 'manager record exists before the external clear');
+
+    jobs.remove(job.id, owner);
+    assert.equal(sessions.get(job.id), undefined, 'the manager record follows the registry removal');
+  } finally {
+    bridge.dispose();
+    sessions.dispose();
+  }
+});
+
+test('clearFinished also handles plugin rows that only remain in an on-disk index.json', async () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const jobs = new FakeJobs();
+  const owner = 'session-stale-disk-index';
+  const bridge = new BackgroundJobBridge({ sessions, jobs, debug: () => {}, retain: 10 });
+  const indexFile = path.join(tempHome, 'shell-switch-jobs', 'index.json');
+  const indexDir = path.dirname(indexFile);
+  try {
+    // Another plugin lifetime registered this official row and wrote the
+    // manager record to index.json; this manager never saw it in memory.
+    const staleId = jobs.start({
+      kind: 'bash',
+      label: 'stale-disk-job',
+      owner,
+      output: [],
+      run: () => ({ done: Promise.resolve({ status: 'completed' }), cancel() {} }),
+    });
+    await jobs.settled(staleId);
+    assert.equal(sessions.get(staleId), undefined, 'not present in this manager memory');
+    fs.mkdirSync(indexDir, { recursive: true });
+    fs.writeFileSync(indexFile, JSON.stringify({
+      version: 1,
+      jobs: [{
+        id: staleId,
+        kind: 'bash',
+        label: 'stale-disk-job',
+        command: 'node stale.js',
+        shellLabel: 'Node',
+        cwd: tempHome,
+        sessionId: owner,
+        sessionCwd: tempHome,
+        argv: [process.execPath],
+        pid: 0,
+        logPath: path.join(indexDir, `${staleId}.log`),
+        startedAt: Date.now() - 5000,
+        endedAt: Date.now() - 1000,
+        exitCode: 0,
+        status: 'exited',
+        bytes: 10,
+      }],
+    }, null, 2), 'utf8');
+
+    assert.equal(bridge.clearFinished(owner), 1, 'the stale official row is cleared');
+    assert.equal(jobs.records.get(staleId)?.removed, true, 'removed from the official registry');
+    const remaining = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
+    assert.deepEqual(remaining.jobs.filter((job) => job.sessionId === owner), [],
+      'index.json no longer lists the cleared task');
   } finally {
     bridge.dispose();
     sessions.dispose();

@@ -326,6 +326,8 @@ window.__ModuleLoader__.load({
       bgNav: 'Background jobs',
       bgDescription: 'Persistent background processes started by the shell',
       bgDetail: 'Details',
+      bgViewLog: 'View',
+      bgViewLogTitle: 'View the full log',
       bgOfficialCleanupConfirm: 'Clear finished background jobs in this conversation? Running jobs are kept.',
       bgOfficialCleanupCancel: 'Cancel',
       bgOfficialCleanupOk: 'Clear',
@@ -342,6 +344,7 @@ window.__ModuleLoader__.load({
       bgExitCode: 'exit {n}',
       bgOrphan: 'detached',
       bgPromoted: 'took over on timeout',
+      bgApprovedUnconfined: 'user-approved unconfined',
       bgJobId: 'job id',
       bgStopping: 'stopping',
       bgEmpty: 'No background jobs yet.',
@@ -377,7 +380,7 @@ window.__ModuleLoader__.load({
       bgAutoKeepUnit: 'jobs',
       bgAutoHint: 'Across ALL conversations combined, keep only the newest N ended jobs; older ones and their logs are deleted automatically. Running jobs are never touched',
       bgOfficialRetain: 'Official panel finished jobs',
-      bgOfficialRetainHint: 'Per conversation, the official session panel keeps only the newest N finished jobs registered by this plugin. Older finished records are removed from the official registry; the sidebar history is unaffected. Jobs with no log and quick successful finishes are not kept. 0 keeps no finished jobs. Running jobs are never touched.',
+      bgOfficialRetainHint: 'Per conversation, the official session panel keeps only the newest N finished jobs registered by this plugin. Older finished records are removed from the official registry and from the local job index, so the sidebar history keeps only the retained ones. Jobs with no log and quick successful finishes are not kept. 0 keeps no finished jobs. Running jobs are never touched.',
       bgOfficialRetainUnit: 'jobs',
       bgOfficialRetainSaved: 'Official panel retention updated.',
       bgQuickSeconds: 'Quick-finish command threshold',
@@ -540,6 +543,8 @@ window.__ModuleLoader__.load({
       bgNav: '后台任务',
       bgDescription: '由 shell 启动的持久化后台进程',
       bgDetail: '详情',
+      bgViewLog: '查看',
+      bgViewLogTitle: '查看完整日志',
       bgOfficialCleanupConfirm: '清理本会话已结束的后台任务？运行中的任务会保留。',
       bgOfficialCleanupCancel: '取消',
       bgOfficialCleanupOk: '清理',
@@ -556,6 +561,7 @@ window.__ModuleLoader__.load({
       bgExitCode: '退出码 {n}',
       bgOrphan: '已脱管',
       bgPromoted: '超时接管',
+      bgApprovedUnconfined: '经授权免沙箱',
       bgJobId: '任务 id',
       bgStopping: '停止中',
       bgEmpty: '暂无后台任务。',
@@ -591,7 +597,7 @@ window.__ModuleLoader__.load({
       bgAutoKeepUnit: '条',
       bgAutoHint: '对所有会话合计只保留最新 N 个已结束任务；更早的任务及其日志自动删除，运行中的任务不受影响',
       bgOfficialRetain: '官方面板保留已结束任务',
-      bgOfficialRetainHint: '每个会话的官方会话面板只保留最近 N 条本插件登记的已结束任务；更早的记录会从官方登记中移除，侧栏历史不受影响。无日志和快速成功结束的命令不保留；运行中的任务不受影响。0 表示不保留已结束任务。',
+      bgOfficialRetainHint: '每个会话的官方会话面板只保留最近 N 条本插件登记的已结束任务；更早的记录会从官方登记和本地任务索引中移除，侧栏历史也只保留这些被保留的任务。无日志和快速成功结束的命令不保留；运行中的任务不受影响。0 表示不保留已结束任务。',
       bgOfficialRetainUnit: '条',
       bgOfficialRetainSaved: '官方面板保留数量已保存。',
       bgQuickSeconds: '快速结束的命令阈值',
@@ -3222,6 +3228,7 @@ window.__ModuleLoader__.load({
       const DETAIL_ATTR = 'data-dsh-sw-detail';
       const CLEANUP_ATTR = 'data-dsh-sw-cleanup';
       const ACTIONS_ATTR = 'data-dsh-sw-official-actions';
+      const VIEW_ATTR = 'data-dsh-sw-view';
       const CONFIRM_ATTR = 'data-dsh-sw-cleanup-confirm';
       let confirmPopover = null;
       let confirmAnchor = null;
@@ -3255,7 +3262,14 @@ window.__ModuleLoader__.load({
           const data = await request('/jobs?all=1');
           const next = new Map();
           for (const job of Array.isArray(data?.jobs) ? data.jobs : []) {
-            if (typeof job?.id === 'string' && job.id.length > 0) next.set(job.id, job);
+            if (typeof job?.id !== 'string' || job.id.length === 0) continue;
+            next.set(job.id, job);
+            // An official row can still carry an id the job was registered
+            // under in an earlier plugin lifetime; recognize it as this job so
+            // the full-log interaction is kept instead of the inline drawer.
+            for (const alias of Array.isArray(job.registryIds) ? job.registryIds : []) {
+              if (typeof alias === 'string' && alias.length > 0) next.set(alias, job);
+            }
           }
           managed.clear();
           for (const [id, job] of next) managed.set(id, job);
@@ -3275,14 +3289,34 @@ window.__ModuleLoader__.load({
       };
       /**
        * Mark this plugin's rows so the stylesheet can drop the now-redundant
-       * chevron (a row press opens the fullscreen log instead). Native job
-       * rows, which still expand inline, are left untouched.
+       * chevron, and put a visible "View" button in its place (a row press
+       * already opens the fullscreen log, but the button makes that obvious).
+       * Native job rows, which still expand inline, are left untouched.
        */
       const markRows = (section) => {
+        const viewLabel = t('bgViewLog');
+        const viewTitle = t('bgViewLogTitle');
         for (const row of section.querySelectorAll('[data-activity-row]')) {
           const id = row.getAttribute('data-activity-row');
-          if (id !== null && managed.has(id)) row.setAttribute('data-dsh-sw-job-row', '');
-          else row.removeAttribute('data-dsh-sw-job-row');
+          const existing = row.querySelector(`[${VIEW_ATTR}]`);
+          if (id === null || !managed.has(id)) {
+            row.removeAttribute('data-dsh-sw-job-row');
+            if (existing !== null) existing.remove();
+            continue;
+          }
+          if (!row.hasAttribute('data-dsh-sw-job-row')) row.setAttribute('data-dsh-sw-job-row', '');
+          let button = existing;
+          if (button === null) {
+            button = document.createElement('button');
+            button.type = 'button';
+            button.setAttribute(VIEW_ATTR, '');
+            const chevron = row.querySelector(':scope > [data-activity-action="expand"]');
+            if (chevron !== null) row.insertBefore(button, chevron);
+            else row.appendChild(button);
+          }
+          if (button.textContent !== viewLabel) button.textContent = viewLabel;
+          if (button.title !== viewTitle) button.title = viewTitle;
+          if (button.getAttribute('aria-label') !== viewTitle) button.setAttribute('aria-label', viewTitle);
         }
       };
       /** The conversation a background-jobs section belongs to. */
@@ -3540,6 +3574,16 @@ window.__ModuleLoader__.load({
       style.setAttribute('data-dsh-sw-official-panel', '');
       style.textContent = '[data-session-panel-activities="background-jobs"] '
         + '[data-activity-row][data-dsh-sw-job-row] > [data-activity-action="expand"] { display: none !important; }'
+        + '[data-session-panel-activities="background-jobs"] [' + VIEW_ATTR + '] {'
+        + ' display: inline-flex; flex: none; align-items: center; height: 20px; padding: 0 5px;'
+        + ' border: 0; border-radius: var(--dsw-radius-xs, 4px); background: transparent;'
+        + ' color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 11px; line-height: 20px; cursor: pointer; }'
+        + '[data-session-panel-activities="background-jobs"] [' + VIEW_ATTR + ']:hover {'
+        + ' color: var(--dsw-alias-label-primary);'
+        + ' background: color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent); }'
+        + '[data-session-panel-activities="background-jobs"] [' + VIEW_ATTR + ']:focus-visible {'
+        + ' outline: var(--dsw-focus-ring-width, 2px) solid'
+        + ' var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 1px; }'
         + '[' + ACTIONS_ATTR + '] { position: absolute; right: 28px; top: 50%; z-index: 2; display: inline-flex;'
         + ' align-items: center; gap: 2px; transform: translateY(-50%); }'
         + '[' + DETAIL_ATTR + '], [' + CLEANUP_ATTR + '] { display: inline-flex; flex: none; align-items: center;'
@@ -3937,6 +3981,7 @@ window.__ModuleLoader__.load({
         const neutralParts = [];
         if (job.pid) neutralParts.push(`pid ${job.pid}`);
         if (job.promoted) neutralParts.push(t('bgPromoted'));
+        if (job.sandbox?.enforcement === 'bg-unconfined-approved') neutralParts.push(t('bgApprovedUnconfined'));
         const neutral = neutralParts.join(' · ');
         const commandText = typeof job.command === 'string' ? job.command.trim() : '';
         const showCommand = commandText.length > 0 && commandText !== String(job.label ?? '').trim();

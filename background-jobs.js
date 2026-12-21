@@ -160,11 +160,50 @@ export class BackgroundJobBridge {
     this.cleanupOwners = new Set();
     this.cleanupTimer = undefined;
     this.detachController = undefined;
+    this.detachEvents = undefined;
     if (typeof this.jobs?.attachController === 'function') {
       try {
         this.detachController = this.jobs.attachController('dsh-shell-switch');
       } catch (error) {
         this.debug(`jobs attachController failed: ${String(error?.message ?? error)}`);
+      }
+    }
+    // Every id a manager job has ever been registered under belongs to this
+    // bridge, even when it was issued to an earlier plugin lifetime. Seed them
+    // so retention and clear can also handle rows left over from before a
+    // reload instead of letting them pile up in the official panel.
+    try {
+      const known = [...this.sessions.list()];
+      // Records written by another plugin lifetime may exist only on disk.
+      if (typeof this.sessions?.storedJobs === 'function') {
+        try {
+          known.push(...this.sessions.storedJobs());
+        } catch (error) {
+          this.debug(`seed stored registry ids failed: ${String(error?.message ?? error)}`);
+        }
+      }
+      for (const job of known) {
+        const owner = String(job?.sessionId ?? '');
+        if (owner === '') continue;
+        this.remember(owner, job.id);
+        for (const id of Array.isArray(job.registryIds) ? job.registryIds : []) {
+          if (typeof id === 'string' && id.length > 0) this.remember(owner, id);
+        }
+      }
+    } catch (error) {
+      this.debug(`seed known registry ids failed: ${String(error?.message ?? error)}`);
+    }
+    // The official panel or DSH itself may remove a finished record (its own
+    // Clear action or an explicit registry prune). Mirror such removals into
+    // the manager's index.json so it never keeps tasks the panel has dropped.
+    if (typeof this.jobs?.events?.subscribe === 'function') {
+      try {
+        this.detachEvents = this.jobs.events.subscribe({ owners: 'all' }, (event) => {
+          if (event?.type !== 'removed' || event.job === undefined) return;
+          this.handleRegistryRemoved(event.job);
+        });
+      } catch (error) {
+        this.debug(`jobs events subscribe failed: ${String(error?.message ?? error)}`);
       }
     }
   }
@@ -357,6 +396,12 @@ export class BackgroundJobBridge {
       });
     }
     try {
+      this.detachEvents?.();
+    } catch {
+      // The jobs service may already be gone.
+    }
+    this.detachEvents = undefined;
+    try {
       this.detachController?.();
     } catch {
       // The effect that owns the controller may already be gone.
@@ -374,6 +419,112 @@ export class BackgroundJobBridge {
       this.managed.set(key, ids);
     }
     ids.add(registryId);
+  }
+
+  /**
+   * Refresh the ownership set for one owner from the manager's records, so
+   * rows registered under an id from an earlier plugin lifetime (saved in
+   * `registryIds`) are counted and removable by retention/clear too.
+   * @param {string} owner - the owning conversation id.
+   * @returns {Set<string> | undefined} the combined id set.
+   */
+  knownIds(owner) {
+    const key = String(owner ?? '');
+    if (key === '') return this.managed.get(key);
+    let jobs = [];
+    try {
+      jobs = typeof this.sessions?.list === 'function' ? this.sessions.list(key) : [];
+    } catch (error) {
+      this.debug(`known ids list ${key} failed: ${String(error?.message ?? error)}`);
+    }
+    if (typeof this.sessions?.storedJobs === 'function') {
+      try {
+        for (const job of this.sessions.storedJobs(key)) {
+          if (String(job?.sessionId ?? '') !== key) continue;
+          if (typeof job.id === 'string' && job.id.length > 0) this.remember(key, job.id);
+          for (const id of Array.isArray(job.registryIds) ? job.registryIds : []) {
+            if (typeof id === 'string' && id.length > 0) this.remember(key, id);
+          }
+        }
+      } catch (error) {
+        this.debug(`known ids stored ${key} failed: ${String(error?.message ?? error)}`);
+      }
+    }
+    for (const job of jobs) {
+      if (String(job?.sessionId ?? '') !== key) continue;
+      if (typeof job.id === 'string' && job.id.length > 0) this.remember(key, job.id);
+      for (const id of Array.isArray(job.registryIds) ? job.registryIds : []) {
+        if (typeof id === 'string' && id.length > 0) this.remember(key, id);
+      }
+    }
+    return this.managed.get(key);
+  }
+
+  /**
+   * Drop the manager record (and its log file) behind a registry row that is
+   * being removed, so index.json does not retain tasks that were cleared from
+   * the official panel or fell past its retention limit. Live processes are
+   * never touched.
+   * @param {string} registryId - the registry id of the removed record.
+   * @returns {boolean} true when a finished manager record was removed.
+   */
+  discardManagerRecord(registryId) {
+    if (this.disposed || typeof this.sessions?.get !== 'function') return false;
+    const id = String(registryId ?? '');
+    if (id === '') return false;
+    let managerId = id;
+    try {
+      if (typeof this.sessions.resolveId === 'function') managerId = this.sessions.resolveId(id);
+    } catch {
+      // keep the original id
+    }
+    let view;
+    try {
+      view = this.sessions.get(managerId);
+    } catch {
+      view = undefined;
+    }
+    if (view !== undefined && (view.status === 'running' || view.status === 'stopping' || view.status === 'orphan')) {
+      return false;
+    }
+    let removed = false;
+    if (view !== undefined && typeof this.sessions?.remove === 'function') {
+      try {
+        const result = this.sessions.remove(managerId);
+        if (result?.ok === true) {
+          this.debug(`removed manager record ${managerId} with registry row ${registryId}`);
+          removed = true;
+        }
+      } catch (error) {
+        this.debug(`discard manager record ${managerId} failed: ${String(error?.message ?? error)}`);
+      }
+    }
+    // The record may live only in index.json (written by another plugin
+    // lifetime or another host sharing the profile); drop it there as well.
+    if (typeof this.sessions?.forgetStored === 'function') {
+      try {
+        if (this.sessions.forgetStored([id, managerId]) > 0) removed = true;
+      } catch (error) {
+        this.debug(`forget stored record ${managerId} failed: ${String(error?.message ?? error)}`);
+      }
+    }
+    return removed;
+  }
+
+  /** Mirror one registry removal (any producer) onto the manager's index. */
+  handleRegistryRemoved(job) {
+    if (this.disposed) return;
+    const id = typeof job?.id === 'string' ? job.id : '';
+    if (id === '') return;
+    const owner = String(job?.owner ?? '');
+    const ids = this.managed.get(owner);
+    if (owner !== '') {
+      if (ids !== undefined) {
+        ids.delete(id);
+        if (ids.size === 0) this.managed.delete(owner);
+      }
+    }
+    this.discardManagerRecord(id);
   }
 
   /** Queue one owner's finished records for pruning. */
@@ -400,7 +551,7 @@ export class BackgroundJobBridge {
     const owners = owner === undefined ? [...this.managed.keys()] : [String(owner ?? '')];
     let removed = 0;
     for (const key of owners) {
-      const ids = this.managed.get(key);
+      const ids = this.knownIds(key);
       if (ids === undefined) continue;
       let views;
       try {
@@ -420,10 +571,14 @@ export class BackgroundJobBridge {
         try {
           this.jobs.remove(id, key);
           ids.delete(id);
+          this.discardManagerRecord(id);
           removed += 1;
         } catch (error) {
           const message = String(error?.message ?? error);
-          if (/no such job/i.test(message)) ids.delete(id);
+          if (/no such job/i.test(message)) {
+            ids.delete(id);
+            this.discardManagerRecord(id);
+          }
           else this.debug(`clear remove ${id} failed: ${message}`);
         }
       }
@@ -466,15 +621,15 @@ export class BackgroundJobBridge {
    */
   cleanupOwner(owner) {
     const key = String(owner ?? '');
-    const ids = this.managed.get(key);
     if (
       this.disposed
-      || ids === undefined
       || typeof this.jobs?.list !== 'function'
       || typeof this.jobs?.remove !== 'function'
     ) {
       return { removed: 0, pending: false };
     }
+    const ids = this.knownIds(key);
+    if (ids === undefined) return { removed: 0, pending: false };
     let views;
     try {
       views = this.jobs.list(key);
@@ -524,12 +679,15 @@ export class BackgroundJobBridge {
       try {
         this.jobs.remove(view.id, key);
         ids.delete(view.id);
+        this.discardManagerRecord(view.id);
         removed += 1;
       } catch (error) {
         const message = String(error?.message ?? error);
         if (/still (?:running|stopping)\b/i.test(message)) {
           pending = true;
-        } else if (!/no such job/i.test(message)) {
+        } else if (/no such job/i.test(message)) {
+          this.discardManagerRecord(view.id);
+        } else {
           this.debug(`retention remove ${view.id} failed: ${message}`);
         }
       }

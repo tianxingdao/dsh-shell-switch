@@ -24,6 +24,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  backgroundShellEnv,
   bashExtraPath,
   isNiu,
   isPowerShell,
@@ -300,6 +301,34 @@ test('the foreground env keeps the ambient PATH and adds Windows bash coreutils 
   // No extra dirs for a shell that does not live in a Git/MSYS tree.
   const niu = shellRunEnv({ path: 'C:\\niubash\\niu.exe' }, { pathPrepend: ['C:\\a'] }, {});
   assert.ok(Object.keys(niu).some((key) => key.toLowerCase() === 'path'));
+});
+
+test('the detached background env mirrors the foreground shell env and DSH_* snapshot', () => {
+  const niu = { path: 'C:\\niubash\\niu.exe', kind: 'bash' };
+  const env = backgroundShellEnv(niu, {
+    env: { DSH_HOME: 'from-advanced', SHELL_JOB_FLAG: '1' },
+    pathPrepend: ['C:\\tools\\bin'],
+  }, {
+    DSH_HOME: 'trusted-home',
+    DSH_SHELL_SWITCH_SHELL: 'Niubash',
+  });
+  assert.equal(env.SHELL_JOB_FLAG, '1');
+  assert.equal(env.DSH_HOME, 'trusted-home', 'the collected DSH snapshot wins last');
+  assert.equal(env.DSH_SHELL_SWITCH_SHELL, 'Niubash');
+  const pathKey = Object.keys(env).find((key) => key.toLowerCase() === 'path');
+  assert.ok(pathKey !== undefined, 'a PATH entry is present');
+  const entries = env[pathKey].split(path.delimiter);
+  assert.equal(entries[0], 'C:\\tools\\bin');
+  assert.ok(entries.length > 3, 'the ambient PATH survives the prefix');
+
+  const git = { path: 'C:\\Program Files\\Git\\usr\\bin\\bash.exe', kind: 'bash' };
+  const gitEnv = backgroundShellEnv(git, {}, {});
+  const gitKey = Object.keys(gitEnv).find((key) => key.toLowerCase() === 'path');
+  assert.ok(gitKey !== undefined, 'Git Bash gets a PATH entry');
+  const gitEntries = gitEnv[gitKey].split(path.delimiter);
+  assert.equal(gitEntries[0], 'C:\\Program Files\\Git\\usr\\bin');
+  assert.equal(gitEntries[1], 'C:\\Program Files\\Git\\mingw64\\bin');
+  assert.ok(gitEntries.length > 4, 'the ambient PATH survives the Git directories');
 });
 
 test('the shellEnv facts name the chosen shell and its executable path', () => {
