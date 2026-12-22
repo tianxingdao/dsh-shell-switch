@@ -25,6 +25,8 @@
  * @module dsh-shell-switch/background-jobs
  */
 
+import path from 'node:path';
+
 /** The reasons the local registry passes when the owner or service goes away. */
 const TEARDOWN_REASONS = new Set(['owner disposed', 'jobs service disposed']);
 /** How often a registration checks whether the detached process has settled. */
@@ -484,6 +486,14 @@ export class BackgroundJobBridge {
     } catch {
       view = undefined;
     }
+    // An old registry id (an alias from an earlier plugin lifetime) can
+    // resolve to the same manager record as its current registry id. Removing
+    // that obsolete official row must not delete the still-current record or
+    // its log; only the row under the record's current public id owns it.
+    if (view !== undefined) {
+      const currentId = typeof view.id === 'string' ? view.id : managerId;
+      if (currentId !== id) return false;
+    }
     if (view !== undefined && (view.status === 'running' || view.status === 'stopping' || view.status === 'orphan')) {
       return false;
     }
@@ -646,6 +656,47 @@ export class BackgroundJobBridge {
       return { removed: 0, pending: false };
     }
 
+    // An older plugin lifetime may have lost the registry-id history for a
+    // job. The official row still points at the same manager log through its
+    // output spill path, which identifies it without touching native jobs.
+    let ownerJobs = [];
+    try {
+      if (typeof this.sessions?.list === 'function') ownerJobs = this.sessions.list(key);
+    } catch {
+      ownerJobs = [];
+    }
+    const bySpill = new Map();
+    for (const job of ownerJobs) {
+      if (typeof job?.logPath !== 'string' || job.logPath.length === 0) continue;
+      try {
+        bySpill.set(path.resolve(job.logPath), job);
+      } catch {
+        bySpill.set(job.logPath, job);
+      }
+    }
+    const spillOwner = (view) => {
+      const paths = Array.isArray(view?.output?.spillPaths) ? view.output.spillPaths : [];
+      for (const raw of paths) {
+        if (typeof raw !== 'string' || raw.length === 0) continue;
+        let resolved = raw;
+        try {
+          resolved = path.resolve(raw);
+        } catch {
+          // fall through with the raw string
+        }
+        const job = bySpill.get(resolved) ?? bySpill.get(raw);
+        if (job !== undefined && typeof job.id === 'string' && job.id !== view.id) return job;
+      }
+      return undefined;
+    };
+    for (const view of views) {
+      if (view.owner !== key || ids.has(view.id)) continue;
+      if (spillOwner(view) !== undefined) {
+        this.remember(key, view.id);
+        ids.add(view.id);
+      }
+    }
+
     const finished = [];
     let pending = false;
     for (const view of views) {
@@ -665,13 +716,16 @@ export class BackgroundJobBridge {
     let kept = 0;
     let removed = 0;
     for (const view of finished) {
-      const snapshot = this.sessions.get(view.id);
+      let snapshot = this.sessions.get(view.id);
+      const viaSpill = snapshot === undefined ? spillOwner(view) : undefined;
+      if (viaSpill !== undefined) snapshot = viaSpill;
       // A job may be registered again with a fresh registry id after a
       // plugin reload or owner rebuild. Its previous official record is
       // still terminal, but keeping it would duplicate the row and consume
       // the retention budget, pushing real history out of the panel. Drop
       // such stale ids without touching the current manager record.
-      if (snapshot !== undefined && typeof snapshot.id === 'string' && snapshot.id !== view.id) {
+      if (viaSpill !== undefined
+        || (snapshot !== undefined && typeof snapshot.id === 'string' && snapshot.id !== view.id)) {
         try {
           this.jobs.remove(view.id, key);
           ids.delete(view.id);

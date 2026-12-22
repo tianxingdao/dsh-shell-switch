@@ -441,6 +441,30 @@ export function decodeLogBuffer(buf, startsAtLineStart = true) {
   return text;
 }
 
+/**
+ * Length of the prefix of `buf` that ends on a complete UTF-8 character.
+ * Used only when a read stops before EOF, so the next read can resume at the
+ * dropped lead byte instead of decoding half a character as U+FFFD twice.
+ * @param {Buffer} buf - bytes read from a log.
+ * @returns {number} a safe prefix length (always > 0 when buf is non-empty).
+ */
+function utf8SafePrefixLength(buf) {
+  let cut = buf.length;
+  let continuations = 0;
+  while (cut > 0 && continuations < 3 && (buf[cut - 1] & 0xC0) === 0x80) {
+    cut -= 1;
+    continuations += 1;
+  }
+  if (cut === 0) return buf.length;
+  const lead = buf[cut - 1];
+  let needed = 0;
+  if ((lead & 0xE0) === 0xC0) needed = 2;
+  else if ((lead & 0xF0) === 0xE0) needed = 3;
+  else if ((lead & 0xF8) === 0xF0) needed = 4;
+  if (needed > 0 && continuations + 1 < needed) return cut - 1;
+  return buf.length;
+}
+
 /** Read one log file's tail from `offset`, capped at `limit` bytes. */
 function readLogAt(file, offset, limit) {
   let stat;
@@ -458,13 +482,24 @@ function readLogAt(file, offset, limit) {
   try {
     const buf = Buffer.alloc(end - start);
     fs.readSync(fd, buf, 0, buf.length, start);
+    let used = buf.length;
+    if (end < size && used > 0) {
+      used = utf8SafePrefixLength(buf);
+      if (used <= 0) used = buf.length;
+    }
     let startsAtLineStart = start === 0;
     if (!startsAtLineStart) {
       const prev = Buffer.alloc(1);
       fs.readSync(fd, prev, 0, 1, start - 1);
       startsAtLineStart = prev[0] === 0x0A;
     }
-    return { text: decodeLogBuffer(buf, startsAtLineStart), offset: end, size, eof: end >= size };
+    const next = start + used;
+    return {
+      text: decodeLogBuffer(buf.subarray(0, used), startsAtLineStart),
+      offset: next,
+      size,
+      eof: next >= size,
+    };
   } finally {
     fs.closeSync(fd);
   }
@@ -485,6 +520,7 @@ function readLogTailAt(file, limit) {
   if (start > 0) {
     const newline = text.indexOf('\n');
     if (newline >= 0) text = text.slice(newline + 1);
+    else text = text.replace(/^\uFFFD+/, '');
   }
   return { ...read, text, truncated: start > 0 };
 }
@@ -561,6 +597,8 @@ export class BackgroundSessions {
     this.cardAliases = new Map();
     this.sweep = undefined;
     this.orphanTimer = undefined;
+    /** Set by dispose(): async callbacks from a torn-down host must not save. */
+    this.disposed = false;
     this.load();
   }
 
@@ -654,6 +692,13 @@ export class BackgroundSessions {
     this.cleanupOrphanArtifacts();
     if (changed) this.save();
     this.ensureOrphanTimer();
+    // A job loaded from the index as `orphan` (or kept as running for a live
+    // foreign host) has no child process handler in this manager. Without the
+    // sweep nobody notices when that process exits, so the card would stay
+    // `running` forever.
+    if ([...this.jobs.values()].some((job) => job.status === 'running' || job.status === 'stopping' || job.status === 'orphan')) {
+      this.ensureSweep();
+    }
   }
 
   /** Periodically remove old unreferenced job artifacts on an idle manager. */
@@ -776,6 +821,7 @@ export class BackgroundSessions {
 
   /** Persist the index atomically (write temp, then rename). */
   save() {
+    if (this.disposed) return;
     this.ensureDir();
     const file = indexFile();
     const tmp = `${file}.tmp`;
@@ -837,7 +883,7 @@ export class BackgroundSessions {
    */
   prune() {
     const settled = [...this.jobs.values()]
-      .filter((job) => job.status !== 'running' && job.status !== 'stopping')
+      .filter((job) => job.status !== 'running' && job.status !== 'stopping' && job.status !== 'orphan')
       .sort((a, b) => (a.endedAt ?? a.startedAt ?? 0) - (b.endedAt ?? b.startedAt ?? 0));
     let removed = 0;
     while (this.jobs.size > this.maxJobs && settled.length > 0) {
@@ -1073,6 +1119,7 @@ export class BackgroundSessions {
     // liveness sweep and kill target the right process.
     if (isPowerShellDialect && psLaunch) {
       const adopt = (attempt) => {
+        if (this.disposed) return;
         let real;
         try { real = Number.parseInt(fs.readFileSync(psLaunch.pidFile, 'utf8').trim(), 10); } catch { real = NaN; }
         if (Number.isInteger(real) && real > 0) {
@@ -1092,6 +1139,7 @@ export class BackgroundSessions {
       setTimeout(() => adopt(0), 200).unref?.();
     }
     child.on('error', (error) => {
+      if (this.disposed) return;
       const job = this.jobs.get(id);
       if (job === undefined) return;
       job.status = 'failed';
@@ -1106,6 +1154,7 @@ export class BackgroundSessions {
     // (which checks the adopted pid) owns its terminal state.
     if (!isPowerShellDialect) {
       child.on('exit', (code, signal) => {
+        if (this.disposed) return;
         const job = this.jobs.get(id);
         if (job === undefined) return;
         // Preserve a kill: whether the status is still `stopping` or was already
@@ -1206,6 +1255,7 @@ export class BackgroundSessions {
 
     /** Append whatever the rings produced since the last pass to the job log. */
     const mirror = () => {
+      if (this.disposed) return;
       const job = this.jobs.get(id);
       if (job === undefined) return;
       let text = '';
@@ -1241,6 +1291,7 @@ export class BackgroundSessions {
 
     /** Terminal bookkeeping, shared by exit and failure. */
     const finish = (status, exitCode, signal, error) => {
+      if (this.disposed) return;
       const job = this.jobs.get(id);
       if (job === undefined) return;
       mirror(); // one last pass: the tail is written before the record settles
@@ -1427,7 +1478,10 @@ export class BackgroundSessions {
   trimLogToCap(record) {
     if (record === null || typeof record !== 'object' || typeof record.logPath !== 'string') return false;
     const status = record.status;
-    if (status === 'running' || status === 'stopping' || status === 'orphan') return false;
+    // Manager-written logs (a promoted foreground job) use appendFileSync per
+    // pass, so trimming between passes is safe. A shell that opened the log
+    // itself may keep writing at the old offset, so wait for it to settle.
+    if ((status === 'running' || status === 'stopping' || status === 'orphan') && record.promoted !== true) return false;
     let size;
     try {
       size = fs.statSync(record.logPath).size;
@@ -1920,6 +1974,7 @@ export class BackgroundSessions {
 
   /** Stop the sweep timer (plugin teardown). Jobs themselves keep running. */
   dispose() {
+    this.disposed = true;
     if (this.sweep !== undefined) {
       clearInterval(this.sweep);
       this.sweep = undefined;

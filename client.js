@@ -2561,7 +2561,7 @@ window.__ModuleLoader__.load({
      */
     function stripAnsi(text) {
       return String(text ?? '').replace(
-        /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])/g,
+        /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\|$)|[PX^_][^\x1b]*(?:\x1b\\|$)|\[[0-?]*[ -/]*$|(?![\[\]PX^_])[ -/]*[0-~]|$)/g,
         '',
       );
     }
@@ -2572,7 +2572,7 @@ window.__ModuleLoader__.load({
      */
     function stripNonSgrAnsi(text) {
       return String(text ?? '').replace(
-        /\x1b(?:\[(?![0-9;:]*m)[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])/g,
+        /\x1b(?:\[(?![0-9;:]*m)[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\|$)|[PX^_][^\x1b]*(?:\x1b\\|$)|\[[0-?]*[ -/]*$|(?![\[\]PX^_])[ -/]*[0-~]|$)/g,
         '',
       );
     }
@@ -2976,7 +2976,7 @@ window.__ModuleLoader__.load({
       // Stream the live log while expanded. Offset + epoch keep each chunk
       // once; a head-trim resets the local text instead of duplicating it.
       React.useEffect(() => {
-        if (!open || !hasJob || !cacheChecked || hasFinal || jobTerminal) return undefined;
+        if (!open || !hasJob || !cacheChecked || hasFinal || jobTerminal || jobGone) return undefined;
         let cancelled = false;
         let timer = null;
         const tick = async () => {
@@ -3004,7 +3004,8 @@ window.__ModuleLoader__.load({
             if (read.eof === true) return;
             if (read.job && BACKGROUND_TERMINAL_STATUSES.has(read.job.status)) return;
           } catch {
-            return;
+            // A transient read failure must not freeze live output; retry on
+            // the next tick instead of giving up until the job settles.
           }
           if (!cancelled) timer = setTimeout(tick, 1000);
         };
@@ -3013,7 +3014,7 @@ window.__ModuleLoader__.load({
           cancelled = true;
           if (timer !== null) clearTimeout(timer);
         };
-      }, [open, hasJob, cacheChecked, hasFinal, jobTerminal, start.jobId]);
+      }, [open, hasJob, cacheChecked, hasFinal, jobTerminal, jobGone, start.jobId]);
 
       // On settlement replace the live text with the complete final tail and
       // keep it for future renders, reloads and sidebar cleanups.
@@ -3429,8 +3430,19 @@ window.__ModuleLoader__.load({
             nodes.push(color ? h('span', { key: `a${key++}`, style: { color } }, seg) : seg);
           }
           if (m[1] !== undefined) {
-            for (const part of m[1].split(';')) {
+            const parts = m[1].split(';');
+            for (let i = 0; i < parts.length; i += 1) {
+              const part = parts[i];
               const code = part === '' ? 0 : Number(part);
+              if (code === 38 || code === 48 || code === 58) {
+                // Extended foreground/background/underline color: skip its
+                // parameters so `38;2;255;0;0` does not treat 0 as a reset.
+                const mode = Number(parts[i + 1]);
+                if (mode === 5) i += 2;
+                else if (mode === 2) i += 4;
+                else i += 1;
+                continue;
+              }
               if (code === 0 || code === 39) color = undefined;
               else if (ansiColor(code) !== undefined) color = ansiColor(code);
               // bold(1)/dim(2)/underline(4) etc. are ignored; color is enough.
@@ -3536,7 +3548,7 @@ window.__ModuleLoader__.load({
 
       const download = () => {
         try {
-          const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+          const blob = new Blob([stripAnsi(text)], { type: 'text/plain;charset=utf-8' });
           const url = URL.createObjectURL(blob);
           const a = document.createElement('a');
           a.href = url;
@@ -3550,7 +3562,7 @@ window.__ModuleLoader__.load({
 
       const copy = async () => {
         try {
-          await navigator.clipboard.writeText(text);
+          await navigator.clipboard.writeText(stripAnsi(text));
           setCopied(true);
           setTimeout(() => setCopied(false), 1500);
         } catch { /* ignore */ }
@@ -3941,6 +3953,7 @@ window.__ModuleLoader__.load({
       if (typeof document === 'undefined' || document.body === null) return () => {};
       const canOpenLog = ReactDOMClient !== null && typeof ReactDOMClient.createRoot === 'function';
       const managed = new Map();
+      let refreshSeq = 0;
       let refreshTimer = null;
       let poll = null;
       let observer = null;
@@ -3982,8 +3995,10 @@ window.__ModuleLoader__.load({
         root.render(h(OfficialJobLogOverlay, { job, t, onClose: closeOverlay }));
       };
       const refresh = async () => {
+        const seq = ++refreshSeq;
         try {
           const data = await request('/jobs?all=1');
+          if (seq !== refreshSeq) return;
           const next = new Map();
           for (const job of Array.isArray(data?.jobs) ? data.jobs : []) {
             if (typeof job?.id !== 'string' || job.id.length === 0) continue;
@@ -4542,6 +4557,20 @@ window.__ModuleLoader__.load({
         }
       }, [view, sessionId, t]);
 
+      // Async actions (kill/remove/cleanup/settings) must refresh whatever
+      // view and conversation are current when they finish, not the closure
+      // that was current when the click started.
+      const loadRef = React.useRef(load);
+      loadRef.current = load;
+
+      // A scope switch starts from an empty panel: showing the previous
+      // conversation's rows until the new response arrives would let a click
+      // act on the wrong job (or leave them stranded if the new load fails).
+      React.useEffect(() => {
+        setData(null);
+        setError(null);
+      }, [view, sessionId]);
+
       // Initial + view-change load.
       React.useEffect(() => { void load(); }, [load]);
 
@@ -4605,7 +4634,7 @@ window.__ModuleLoader__.load({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ reason: 'stopped from sidebar' }),
           });
-          await load();
+          await loadRef.current();
         } catch (failure) {
           setError(`${t('bgKillFailed')}：${failure.message}`);
         } finally {
@@ -4627,7 +4656,7 @@ window.__ModuleLoader__.load({
           setLogLoaded((prev) => { const copy = { ...prev }; delete copy[jobId]; return copy; });
           delete logOffsetRef.current[jobId];
           delete logEpochRef.current[jobId];
-          await load();
+          await loadRef.current();
         } catch (failure) {
           setError(`${t('bgCleanupFailed')}：${failure.message}`);
         } finally {
@@ -4643,7 +4672,7 @@ window.__ModuleLoader__.load({
           body: JSON.stringify(typeof sessionIdArg === 'string' && sessionIdArg.length > 0 ? { session: sessionIdArg } : {}),
         });
         setOpenLog(null);
-        await load();
+        await loadRef.current();
       };
 
       /** Show the confirmation bubble under a "Clear ended" button. */
@@ -4684,7 +4713,7 @@ window.__ModuleLoader__.load({
             body: JSON.stringify(merged),
           });
           setAutoCleanup({ enabled: applied.enabled, keep: applied.keep });
-          await load();
+          await loadRef.current();
         } catch (failure) {
           setError(`${t('bgCleanupFailed')}：${failure.message}`);
         }

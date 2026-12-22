@@ -51,6 +51,17 @@ function fakeExecution() {
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Poll until `predicate()` is truthy, failing with `message` on timeout. */
+async function waitFor(predicate, { timeout = 6000, interval = 50, message = 'condition' } = {}) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    const value = predicate();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${message}`);
+    await pause(interval);
+  }
+}
+
 test('the debug log trims itself and keeps only the newest lines', () => {
   const file = path.join(tempHome, 'debug-trim.log');
   for (let i = 0; i < 300; i += 1) {
@@ -96,21 +107,15 @@ test('orphan job artifacts are removed while live artifacts stay', () => {
   });
 });
 
-test('oversized logs are not trimmed while live, then trimmed on settle', async () => {
+test('manager-written live logs trim, shell-owned live logs wait for settle', async () => {
   const manager = new BackgroundSessions({ debug: () => {}, maxLogBytes: 1024 });
   const fake = fakeExecution();
   const job = manager.adopt({ process: fake.handle, command: 'echo noisy', cwd: tempHome });
   const record = manager.jobs.get(job.id);
   fs.writeFileSync(record.logPath, `${'old-line\n'.repeat(400)}last-line\n`, 'utf8');
-  const liveSize = fs.statSync(record.logPath).size;
-  assert.equal(manager.trimLogToCap(record), false, 'a live shell may hold an append handle at the old offset');
-  assert.equal(fs.statSync(record.logPath).size, liveSize, 'the live log is not truncated underneath the writer');
-
-  fake.exit(0);
-  await pause(20);
-  assert.equal(record.status, 'exited');
+  assert.equal(manager.trimLogToCap(record), true, 'the manager appends this log itself, so it can rotate between passes');
   const size = fs.statSync(record.logPath).size;
-  assert.ok(size <= manager.maxLogBytes, `log capped (size ${size})`);
+  assert.ok(size <= manager.maxLogBytes, `promoted log capped (size ${size})`);
   assert.match(fs.readFileSync(record.logPath, 'utf8'), /last-line/);
   assert.ok(Number.isFinite(record.logEpoch) && record.logEpoch >= 1);
 
@@ -120,6 +125,20 @@ test('oversized logs are not trimmed while live, then trimmed on settle', async 
   assert.equal(stale.ok, true);
   assert.equal(stale.reset, true, 'a stale epoch resets instead of appending garbage');
   assert.match(stale.text, /last-line/);
+
+  fake.exit(0);
+  await pause(20);
+  assert.equal(record.status, 'exited');
+
+  const shellLog = path.join(tempHome, 'shell-switch-jobs', 'shell-live.log');
+  fs.writeFileSync(shellLog, `${'old-line\n'.repeat(400)}last-line\n`, 'utf8');
+  const shell = { id: 'shell-live', status: 'running', logPath: shellLog, bytes: 0 };
+  const liveSize = fs.statSync(shellLog).size;
+  assert.equal(manager.trimLogToCap(shell), false, 'a live shell may hold an append handle at the old offset');
+  assert.equal(fs.statSync(shellLog).size, liveSize, 'the live shell log is not truncated underneath the writer');
+  shell.status = 'exited';
+  assert.equal(manager.trimLogToCap(shell), true, 'a settled shell log is trimmed');
+  assert.ok(fs.statSync(shellLog).size <= manager.maxLogBytes);
 
   manager.dispose();
 });
@@ -191,6 +210,138 @@ test('pruning over maxJobs is persisted so old jobs do not come back on list', (
       manager.dispose();
     }
   } finally {
+    process.env.DSH_HOME = previousHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('pruning over maxJobs never deletes a live orphan', async () => {
+  const home = fs.mkdtempSync(path.join(tempHome, 'prune-orphan-'));
+  const previousHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
+  try {
+    const dir = path.join(home, 'shell-switch-jobs');
+    fs.mkdirSync(dir, { recursive: true });
+    const orphanLog = path.join(dir, 'bgorphan.log');
+    fs.writeFileSync(orphanLog, 'live output\n');
+    const jobs = [{
+      id: 'bgorphan', kind: 'bg', label: 'orphan', command: 'sleep', cwd: home,
+      sessionId: '', sessionCwd: home, ownerPid: process.pid, pid: child.pid,
+      logPath: orphanLog, startedAt: 1, status: 'running', bytes: 12,
+    }];
+    for (let i = 0; i < 3; i += 1) {
+      const logPath = path.join(dir, `bgexit${i}.log`);
+      fs.writeFileSync(logPath, `job ${i} output\n`);
+      jobs.push({
+        id: `bgexit${i}`, kind: 'bg', label: `job ${i}`, command: 'echo', cwd: home,
+        sessionId: '', status: 'exited', startedAt: 100 + i, endedAt: 200 + i, logPath, bytes: 14,
+      });
+    }
+    fs.writeFileSync(path.join(dir, 'index.json'), JSON.stringify({ version: 1, jobs }), 'utf8');
+
+    const manager = new BackgroundSessions({ debug: () => {}, maxJobs: 2, autoCleanup: false });
+    try {
+      assert.equal(manager.jobs.get('bgorphan')?.status, 'orphan');
+      assert.equal(manager.jobs.has('bgorphan'), true, 'the live orphan is not pruned');
+      assert.equal(fs.existsSync(orphanLog), true, 'its log is not deleted');
+      assert.equal(manager.jobs.has('bgexit0'), false);
+      assert.equal(manager.jobs.has('bgexit1'), false);
+      assert.equal(manager.jobs.has('bgexit2'), true, 'the newest settled job is kept');
+      assert.equal(manager.jobs.size, 2, 'settled jobs are pruned past maxJobs while the live orphan stays');
+      const saved = JSON.parse(fs.readFileSync(path.join(dir, 'index.json'), 'utf8'));
+      assert.ok(saved.jobs.some((job) => job.id === 'bgorphan'), 'the orphan stays in the saved index');
+    } finally {
+      manager.dispose();
+    }
+  } finally {
+    child.kill();
+    process.env.DSH_HOME = previousHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a job loaded as orphan is watched until its process exits', async () => {
+  const home = fs.mkdtempSync(path.join(tempHome, 'orphan-watch-'));
+  const previousHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
+  try {
+    const dir = path.join(home, 'shell-switch-jobs');
+    fs.mkdirSync(dir, { recursive: true });
+    const logPath = path.join(dir, 'bgorphanwatch.log');
+    fs.writeFileSync(logPath, 'orphan output\n');
+    fs.writeFileSync(path.join(dir, 'index.json'), JSON.stringify({
+      version: 1,
+      jobs: [{
+        id: 'bgorphanwatch', kind: 'bg', label: 'orphan', command: 'sleep', cwd: home,
+        sessionId: '', sessionCwd: home, ownerPid: process.pid, pid: child.pid,
+        logPath, startedAt: Date.now(), status: 'running', bytes: 14,
+      }],
+    }), 'utf8');
+
+    const manager = new BackgroundSessions({ debug: () => {}, autoCleanup: false });
+    try {
+      assert.equal(manager.jobs.get('bgorphanwatch')?.status, 'orphan');
+      assert.ok(manager.sweep !== undefined, 'a loaded live job starts the liveness sweep');
+      child.kill();
+      await waitFor(() => manager.jobs.get('bgorphanwatch')?.status === 'exited', {
+        timeout: 8000,
+        message: 'the orphan settles after its process exits',
+      });
+      assert.equal(manager.list().find((job) => job.id === 'bgorphanwatch')?.status, 'exited');
+    } finally {
+      manager.dispose();
+    }
+  } finally {
+    child.kill();
+    process.env.DSH_HOME = previousHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a disposed manager cannot overwrite a newer manager state', async () => {
+  const home = fs.mkdtempSync(path.join(tempHome, 'disposed-save-'));
+  const previousHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  const old = new BackgroundSessions({ debug: () => {}, autoCleanup: false });
+  let fresh;
+  let job;
+  try {
+    job = old.start({
+      argv: [process.execPath, '-e', 'setTimeout(()=>{process.stdout.write("bye\\n");process.exit(0)},600)'],
+      command: 'delayed exit',
+      cwd: home,
+      sessionId: 'session-disposed-manager',
+    });
+    old.dispose();
+
+    fresh = new BackgroundSessions({ debug: () => {}, autoCleanup: false });
+    const record = fresh.jobs.get(job.id);
+    assert.ok(record !== undefined, 'the new manager loads the running record');
+    assert.equal(record.status, 'orphan');
+    fresh.bindAlias('R-new', job.id);
+    const file = path.join(home, 'shell-switch-jobs', 'index.json');
+    const before = JSON.parse(fs.readFileSync(file, 'utf8')).jobs.find((entry) => entry.id === job.id);
+    assert.ok(before.registryIds.includes('R-new'));
+
+    // The old manager's detached child exits now; its exit handler must not
+    // save over the fresh manager's state and drop the new registry alias.
+    await pause(1200);
+    const after = JSON.parse(fs.readFileSync(file, 'utf8')).jobs.find((entry) => entry.id === job.id);
+    assert.ok(after !== undefined, 'the record remains in the index');
+    assert.ok(after.registryIds.includes('R-new'), 'the fresh manager alias is preserved');
+    assert.notEqual(after.status, 'exited', 'the disposed manager did not settle the new manager record');
+  } finally {
+    old.dispose();
+    if (job !== undefined) {
+      try {
+        fresh?.kill(job.id, 'cleanup', 'call');
+      } catch {
+        // already settled or gone
+      }
+    }
+    fresh?.dispose();
     process.env.DSH_HOME = previousHome;
     fs.rmSync(home, { recursive: true, force: true });
   }

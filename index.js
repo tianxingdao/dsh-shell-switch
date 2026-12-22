@@ -3248,8 +3248,8 @@ function attachAgent(ctx, config, agent) {
             // still brings any live jobs they start into the official panel.
             let alreadyRegistered = false;
             try {
-              alreadyRegistered = typeof inner.tools.registered === 'function'
-                && inner.tools.registered(def.name, agent) !== undefined;
+              alreadyRegistered = typeof inner.tools.get === 'function'
+                && inner.tools.get(def.name, agent) !== undefined;
             } catch {
               // An unavailable registry just falls through to register().
             }
@@ -3306,13 +3306,14 @@ function detachAgent(agent) {
   releasePwshPolicy(agent);
   liveAgents.delete(agent);
   const fiber = attached.get(agent);
-  if (fiber === undefined) return;
+  if (fiber === undefined) return undefined;
   attached.delete(agent);
   diagnostics.attached = Math.max(0, diagnostics.attached - 1);
   try {
-    fiber?.dispose?.();
+    return fiber?.dispose?.();
   } catch {
     // The Agent's own teardown already released it.
+    return undefined;
   }
 }
 
@@ -3491,9 +3492,11 @@ export function apply(ctx, config) {
       attachAgent(ctx, config, agent);
     });
     const offDisposed = ctx.on('agent/disposed', ({ agent }) => {
-      detachAgent(agent);
+      void Promise.resolve().then(() => detachAgent(agent)).catch((error) => {
+        debug('detach-failed', String(error?.stack ?? error));
+      });
     });
-    return () => {
+    return async () => {
       try {
         offCreated?.();
       } catch {
@@ -3504,7 +3507,17 @@ export function apply(ctx, config) {
       } catch {
         // already disposed
       }
-      for (const agent of [...attached.keys()]) detachAgent(agent);
+      // Tool registrations are released asynchronously by the agent fibers.
+      // Wait for them before this plugin instance finishes unloading, so a
+      // reload's new instance sees the names free and mounts fresh bg_* tools
+      // instead of skipping them while the old fibers tear down.
+      await Promise.all([...attached.keys()].map(async (agent) => {
+        try {
+          await detachAgent(agent);
+        } catch (error) {
+          debug('detach-failed', String(error?.stack ?? error));
+        }
+      }));
     };
   }, 'dsh-shell-switch: per-agent bash tool');
   ctx.effect(() => registerRoutes(ctx, config), 'dsh-shell-switch: settings API');

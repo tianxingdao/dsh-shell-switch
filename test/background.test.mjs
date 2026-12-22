@@ -483,6 +483,34 @@ test('decodeLogBuffer keeps split UTF-8 or mid-line chunks on the lossy UTF-8 pa
   assert.equal(decodeLogBuffer(Buffer.from([0x9e, 0x9c, 0x0a]), false), '\ufffd\ufffd\n');
 });
 
+test('read() resumes on complete UTF-8 characters across paging boundaries', () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const fake = fakeExecution();
+  try {
+    const job = sessions.adopt({ process: fake.handle, command: 'echo utf8', cwd: tempHome });
+    const record = sessions.jobs.get(job.id);
+    // 64 KiB boundaries land inside a 3-byte Chinese character here.
+    const body = `开头${'中文日志'.repeat(20000)}\n结尾\n`;
+    fs.writeFileSync(record.logPath, body, 'utf8');
+    record.bytes = Buffer.byteLength(body);
+    let offset = 0;
+    let text = '';
+    for (let i = 0; i < 20; i += 1) {
+      const read = sessions.read(job.id, offset);
+      assert.equal(read.ok, true);
+      assert.equal(read.text.includes('\uFFFD'), false, `chunk ${i} has no replacement character`);
+      text += read.text;
+      assert.ok(read.offset > offset || read.offset >= read.size, `chunk ${i} advances the offset`);
+      offset = read.offset;
+      if (offset >= read.size) break;
+    }
+    assert.equal(text, body, 'concatenated pages reproduce the log exactly');
+  } finally {
+    fake.exit(0);
+    sessions.dispose();
+  }
+});
+
 test('read() returns a real job log with GBK cmd.exe output decoded', async () => {
   const sessions = new BackgroundSessions({ debug: () => {} });
   try {

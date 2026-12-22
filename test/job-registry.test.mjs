@@ -150,7 +150,11 @@ class FakeJobs {
         status: record.status,
         startedAt: record.startedAt,
         ...record.finishedAt === undefined ? {} : { finishedAt: record.finishedAt },
-        output: { total: record.outputTotal ?? 0, earliest: 0 },
+        output: {
+          total: record.outputTotal ?? 0,
+          earliest: 0,
+          ...Array.isArray(record.spillPaths) && record.spillPaths.length > 0 ? { spillPaths: record.spillPaths } : {},
+        },
       }));
   }
 
@@ -770,6 +774,135 @@ test('re-adopting a running job removes its stale terminal registry rows', async
     bridge1.dispose();
     sessions2?.dispose();
     sessions1.dispose();
+  }
+});
+
+test('removing a stale official row keeps the settled manager record and its log', async () => {
+  const jobs = new FakeJobs();
+  const owner = 'session-stale-terminal';
+  let pid;
+  let jobId;
+  const sessions1 = new BackgroundSessions({ debug: () => {} });
+  const bridge1 = new BackgroundJobBridge({ sessions: sessions1, jobs, debug: () => {} });
+  let sessions2;
+  let bridge2;
+  try {
+    const first = bridge1.start({ kind: 'bash', owner, input: { ...longRunningNode('stale-terminal'), sessionId: owner } });
+    jobId = first.id;
+    await waitFor(() => {
+      const current = sessions1.jobs.get(first.id);
+      return current?.status === 'running' && Number.isInteger(current.pid) ? current : undefined;
+    }, { message: 'running job' });
+    pid = sessions1.jobs.get(first.id).pid;
+
+    bridge1.dispose();
+    sessions1.dispose();
+    await waitFor(() => jobs.records.get(first.id)?.status === 'killed', { message: 'old registry row settled' });
+
+    sessions2 = new BackgroundSessions({ debug: () => {} });
+    bridge2 = new BackgroundJobBridge({ sessions: sessions2, jobs, debug: () => {} });
+    assert.equal(bridge2.adoptOwner({ id: owner }), 1, 'the surviving job is registered under a fresh id');
+    // Stop the automatic pass so the stale row is still present when the job
+    // becomes terminal, which is the order that used to delete the live record.
+    if (bridge2.cleanupTimer !== undefined) {
+      clearTimeout(bridge2.cleanupTimer);
+      bridge2.cleanupTimer = undefined;
+    }
+    bridge2.cleanupOwners.clear();
+
+    sessions2.kill(jobId, 'stop', 'call');
+    await waitFor(() => {
+      const status = sessions2.jobs.get(jobId)?.status;
+      return status !== undefined && status !== 'running' && status !== 'stopping' && status !== 'orphan';
+    }, { message: 'job terminal before stale row cleanup' });
+    await waitFor(() => !pidAlive(pid), { message: 'process exit' });
+    pid = undefined;
+
+    if (bridge2.cleanupTimer !== undefined) {
+      clearTimeout(bridge2.cleanupTimer);
+      bridge2.cleanupTimer = undefined;
+    }
+    bridge2.cleanupOwners.clear();
+    bridge2.cleanupOwner(owner);
+    await waitFor(() => jobs.records.get(first.id)?.removed === true, {
+      message: 'the stale terminal row is removed',
+    });
+
+    const current = [...jobs.records.values()].find((record) => record.owner === owner && record.removed === false);
+    assert.ok(current !== undefined, 'the current official row is still there');
+    assert.notEqual(current.id, first.id);
+    const record = sessions2.jobs.get(jobId);
+    assert.ok(record !== undefined, 'the manager record survives stale-row cleanup');
+    assert.equal(fs.existsSync(record.logPath), true, 'the full log survives stale-row cleanup');
+    assert.ok(sessions2.list(owner).some((job) => sessions2.resolveId(job.id) === jobId), 'the sidebar still sees the job');
+  } finally {
+    if (pid !== undefined && pidAlive(pid)) {
+      try {
+        (sessions2 ?? sessions1).kill(jobId, 'cleanup', 'call');
+      } catch {
+        // The manager was already disposed; the temp profile is discarded.
+      }
+    }
+    bridge2?.dispose();
+    bridge1.dispose();
+    sessions2?.dispose();
+    sessions1.dispose();
+  }
+});
+
+test('cleanup drops a stale official row by spill path when the id history is gone', async () => {
+  const jobs = new FakeJobs();
+  const owner = 'session-lost-alias';
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const bridge = new BackgroundJobBridge({ sessions, jobs, debug: () => {} });
+  let pid;
+  let jobId;
+  try {
+    const job = sessions.start({
+      argv: [process.execPath, '-e', 'setInterval(()=>{},1000)'],
+      command: 'spill probe',
+      cwd: process.cwd(),
+      sessionId: owner,
+    });
+    jobId = job.id;
+    await waitFor(() => {
+      const record = sessions.jobs.get(jobId);
+      return record?.status === 'running' && Number.isInteger(record.pid) ? record : undefined;
+    }, { message: 'running job' });
+    pid = sessions.jobs.get(jobId).pid;
+    const logPath = sessions.jobs.get(jobId).logPath;
+    sessions.bindAlias('R-current', jobId);
+
+    const base = {
+      owner,
+      spec: { kind: 'bash', label: 'spill probe', owner },
+      startedAt: Date.now(),
+      finishedAt: Date.now(),
+      outputTotal: 10,
+      spillPaths: [logPath],
+      settled: true,
+      removed: false,
+      hooks: { done: Promise.resolve({ status: 'killed' }) },
+    };
+    jobs.records.set('R-current', { ...base, id: 'R-current', status: 'running', finishedAt: undefined });
+    jobs.records.set('old-stale-row', { ...base, id: 'old-stale-row', status: 'killed' });
+
+    const result = bridge.cleanupOwner(owner);
+    assert.equal(result.removed, 1, 'the stale row is removed');
+    assert.equal(jobs.records.get('old-stale-row')?.removed, true);
+    assert.equal(jobs.records.get('R-current')?.removed, false, 'the current official row stays');
+    assert.ok(sessions.jobs.has(jobId), 'the manager record is untouched');
+    assert.equal(fs.existsSync(logPath), true, 'the manager log is untouched');
+  } finally {
+    if (pid !== undefined && pidAlive(pid)) {
+      try {
+        sessions.kill(jobId, 'cleanup', 'call');
+      } catch {
+        // already gone
+      }
+    }
+    bridge.dispose();
+    sessions.dispose();
   }
 });
 
