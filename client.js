@@ -4038,10 +4038,25 @@ window.__ModuleLoader__.load({
         for (const row of section.querySelectorAll('[data-activity-row]')) {
           const id = row.getAttribute('data-activity-row');
           const existing = row.querySelector(`[${VIEW_ATTR}]`);
-          if (id === null || (!managed.has(id) && !officialHistoryLookup.has(id))) {
+          const job = id === null
+            ? undefined
+            : (managed.get(id) ?? officialHistoryLookup.get(id)?.job);
+          if (job === undefined) {
             row.removeAttribute('data-dsh-sw-job-row');
             if (existing !== null) existing.remove();
             continue;
+          }
+          // Re-registering a live job after a plugin reload gives the official
+          // registry a fresh startedAt, so its running timer would restart from
+          // the reload while the sidebar keeps the real start time. Use the
+          // manager's start time for live rows so both views agree.
+          if (Number.isFinite(job.startedAt)
+            && (job.status === 'running' || job.status === 'stopping' || job.status === 'orphan')) {
+            const time = row.querySelector('[data-activity-time]');
+            if (time !== null) {
+              const text = elapsed(job.startedAt, job.endedAt);
+              if (time.textContent !== text) time.textContent = text;
+            }
           }
           if (!row.hasAttribute('data-dsh-sw-job-row')) row.setAttribute('data-dsh-sw-job-row', '');
           let button = existing;
@@ -4765,14 +4780,14 @@ window.__ModuleLoader__.load({
         const neutralParts = [];
         if (job.pid) neutralParts.push(`pid ${job.pid}`);
         if (job.promoted) neutralParts.push(t('bgPromoted'));
-        if (job.sandbox?.enforcement === 'bg-unconfined-approved') neutralParts.push(t('bgApprovedUnconfined'));
         const neutral = neutralParts.join(' · ');
+        const approved = job.sandbox?.enforcement === 'bg-unconfined-approved' ? t('bgApprovedUnconfined') : '';
         const commandText = typeof job.command === 'string' ? job.command.trim() : '';
         const showCommand = commandText.length > 0 && commandText !== String(job.label ?? '').trim();
         const status = statusLabel(job);
         const duration = elapsed(job.startedAt, job.endedAt);
         const tone = statusTone(job);
-        const meta = [neutral, status, duration].filter(Boolean).join(' · ');
+        const meta = [neutral, status, approved, duration].filter(Boolean).join(' · ');
         return h('div', { key: job.id },
           h('div', { style: { ...jobStyles.job, ...(options.border === true ? jobStyles.jobBorder : null) } },
             h('span', { style: jobStyles.dot(tone), title: status }),
@@ -4782,6 +4797,7 @@ window.__ModuleLoader__.load({
               h('span', { style: jobStyles.meta, title: meta },
                 neutral ? h('span', { style: jobStyles.metaParts }, neutral) : null,
                 h('span', { style: { ...jobStyles.metaStatus, color: tone } }, status),
+                approved ? h('span', { style: jobStyles.metaParts }, approved) : null,
                 h('span', { style: jobStyles.metaTime }, duration))),
             h('div', { style: jobStyles.jobActions },
               h('button', { type: 'button', className: 'dsh-sw-copy', style: jobStyles.btnLog, title: job.command || job.label, onClick: () => copyCommand(job) }, copiedJob === job.id ? t('bgCopied') : t('bgCopyCommand')),
