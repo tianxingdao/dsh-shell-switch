@@ -23,6 +23,12 @@ window.__ModuleLoader__.load({
     let betterSidebarPresent = false;
     /** The optional dsh-better-sidebar service once it is mounted. */
     let betterSidebarService = null;
+    /**
+     * Finished background jobs fed into the official session panel. Keyed by
+     * every registry id the job used, so the panel enhancement recognizes rows
+     * from earlier registrations too. Values are `{ sessionId, job }`.
+     */
+    const officialHistoryLookup = new Map();
     const presenceListeners = new Set();
     let terminalService;
     const setBetterSidebarPresent = (value) => {
@@ -2547,6 +2553,19 @@ window.__ModuleLoader__.load({
       };
     }
 
+    /**
+     * Remove terminal control sequences from captured command output, so the
+     * card's <pre> shows the text a terminal would show instead of raw color
+     * codes such as `[32mVITE[39m`. Handles SGR colors, other CSI sequences,
+     * OSC sequences (titles, hyperlinks), and two-character escapes.
+     */
+    function stripAnsi(text) {
+      return String(text ?? '').replace(
+        /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g,
+        '',
+      );
+    }
+
     const toolCardStyles = {
       root: { padding: '3px 0', color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', lineHeight: '20px' },
       row: { display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0, cursor: 'pointer', userSelect: 'none' },
@@ -2636,6 +2655,8 @@ window.__ModuleLoader__.load({
         };
       }, [settled, open, liveCallId]);
       const liveText = live === null ? '' : String(live.output ?? '');
+      const outputText = stripAnsi(tail.output);
+      const liveOutputText = stripAnsi(liveText);
       const actionButton = (key, label, text) => h('button', {
         key, type: 'button', style: toolCardStyles.action,
         onClick: (event) => copy(key, text, event),
@@ -2670,19 +2691,19 @@ window.__ModuleLoader__.load({
             settled ? h('div', { style: toolCardStyles.output },
               h('div', { style: toolCardStyles.sectionLabel }, t('cardOutput')),
               h('pre', { style: { ...toolCardStyles.pre, ...(isError ? { color: 'var(--dsw-alias-state-error-primary)' } : {}) } },
-                tail.output.trim() === '' ? t('cardNoOutput') : tail.output.replace(/\n+$/, '')))
+                outputText.trim() === '' ? t('cardNoOutput') : outputText.replace(/\n+$/, '')))
               : live === null ? null : h('div', { style: toolCardStyles.output },
                 h('div', { style: toolCardStyles.sectionLabel }, t('cardLiveOutput')),
                 h('pre', { style: toolCardStyles.pre },
-                  liveText.trim() === '' ? t('cardNoLiveOutput') : liveText.replace(/\n+$/, '')),
+                  liveOutputText.trim() === '' ? t('cardNoLiveOutput') : liveOutputText.replace(/\n+$/, '')),
                 live.truncated === true
                   ? h('div', { style: { ...toolCardStyles.sectionLabel, paddingTop: 0 } }, t('cardLiveTruncated'))
                   : null),
             h('div', { style: toolCardStyles.actions },
               command ? actionButton('command', t('bgCopyCommand'), command) : null,
               settled
-                ? actionButton('output', t('bgCopyLog'), tail.output)
-                : liveText !== '' ? actionButton('live-output', t('bgCopyLog'), liveText) : null,
+                ? actionButton('output', t('bgCopyLog'), outputText)
+                : liveOutputText !== '' ? actionButton('live-output', t('bgCopyLog'), liveOutputText) : null,
               typeof props.inspect === 'function' ? h('button', {
                 type: 'button', style: toolCardStyles.action,
                 onClick: (event) => { event.stopPropagation(); props.inspect(); },
@@ -3050,6 +3071,7 @@ window.__ModuleLoader__.load({
       const emptyOutputText = running
         ? t('cardNoLiveOutput')
         : (job === null && jobGone ? t('cardJobMissing') : t('cardNoOutput'));
+      const outputText = stripAnsi(logText);
 
       return h('div', { style: toolCardStyles.root },
         h('div', {
@@ -3088,15 +3110,15 @@ window.__ModuleLoader__.load({
             hasJob ? h('div', { style: toolCardStyles.output },
               h('div', { style: toolCardStyles.sectionLabel }, running ? t('cardLiveOutput') : t('cardOutput')),
               h('pre', { style: { ...toolCardStyles.pre, ...(failed ? { color: 'var(--dsw-alias-state-error-primary)' } : {}) } },
-                logText.trim() === ''
+                outputText.trim() === ''
                   ? emptyOutputText
-                  : logText.replace(/\n+$/, '')),
+                  : outputText.replace(/\n+$/, '')),
               logTruncated
                 ? h('div', { style: { ...toolCardStyles.sectionLabel, paddingTop: 0 } }, t('cardBgTruncated'))
                 : null) : null,
             h('div', { style: toolCardStyles.actions },
               command ? actionButton('command', t('bgCopyCommand'), command) : null,
-              hasJob && logText !== '' ? actionButton('output', t('bgCopyLog'), logText) : null,
+              hasJob && outputText !== '' ? actionButton('output', t('bgCopyLog'), outputText) : null,
               typeof props.inspect === 'function' ? h('button', {
                 type: 'button', style: toolCardStyles.action,
                 onClick: (event) => { event.stopPropagation(); props.inspect(); },
@@ -3707,6 +3729,190 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Make the official session panel's background-jobs section include jobs
+     * that finished before this DSH process started. The official client only
+     * mirrors the host's in-memory job registry, while this plugin keeps its
+     * finished jobs in index.json. Without this bridge the official panel is
+     * empty after a restart even though the sidebar still shows the history.
+     *
+     * The wrapper only adds rows the live official roster does not already
+     * contain (matched by every registry id), so a running job is never
+     * listed twice and the official rows remain authoritative. It relies on
+     * the optional official jobs client service and does nothing when that
+     * service is absent or has a different shape.
+     */
+    function installOfficialJobHistory(serviceCtx) {
+      const service = serviceCtx.jobs ?? (typeof serviceCtx.get === 'function' ? serviceCtx.get('jobs') : undefined);
+      const state = service?.state;
+      if (service === undefined || state === undefined
+        || typeof state.getSnapshot !== 'function'
+        || typeof service.watchRows !== 'function') {
+        return () => {};
+      }
+      const originalGetSnapshot = state.getSnapshot;
+      const originalWatchRows = service.watchRows;
+      const sessions = new Map();
+      let version = 0;
+      let cache = null;
+
+      const isTerminal = (status) => status === 'exited' || status === 'killed' || status === 'failed';
+      /** Project one manager record into the official live-row shape. */
+      const toOfficialView = (job) => {
+        const view = {
+          id: String(job.id),
+          kind: /powershell|\bpwsh\b/i.test(String(job.shellLabel ?? '')) ? 'pwsh' : 'bash',
+          label: String(job.command ?? job.label ?? 'background job'),
+          ...(typeof job.sessionId === 'string' && job.sessionId.length > 0 ? { owner: job.sessionId } : {}),
+          status: job.status === 'killed' ? 'killed' : job.status === 'failed' ? 'failed' : 'completed',
+          startedAt: Number.isFinite(job.startedAt) ? job.startedAt : 0,
+          finishedAt: Number.isFinite(job.endedAt) ? job.endedAt : (Number.isFinite(job.startedAt) ? job.startedAt : 0),
+          output: {
+            total: Number.isFinite(job.bytes) && job.bytes > 0 ? job.bytes : 0,
+            earliest: 0,
+          },
+        };
+        if (job.status === 'failed') {
+          const detail = String(job.error ?? '').trim();
+          if (detail.length > 0) view.detail = detail;
+        } else if (job.status === 'killed') {
+          const detail = String(job.killReason ?? '').trim();
+          if (detail.length > 0) view.detail = detail;
+        }
+        if (Number.isInteger(job.exitCode)) view.exitCode = job.exitCode;
+        return view;
+      };
+      /** Let the official jobs consumers re-read the merged roster. */
+      const publish = () => {
+        version += 1;
+        try { state.changed?.(); } catch { /* the next poll retries */ }
+      };
+      /** Load one conversation's saved finished jobs while its panel is open. */
+      const refresh = async (sessionId, entry) => {
+        if (entry.loading || entry.disposed) return;
+        entry.loading = true;
+        try {
+          const data = await request(`/jobs?session=${encodeURIComponent(sessionId)}`);
+          if (entry.disposed) return;
+          const rawLimit = Number(data?.officialRetain);
+          const limit = Number.isFinite(rawLimit) ? Math.max(0, Math.floor(rawLimit)) : 20;
+          const jobs = (Array.isArray(data?.active) ? data.active : [])
+            .filter((job) => job !== null && typeof job === 'object'
+              && typeof job.id === 'string' && job.id.length > 0
+              && isTerminal(job.status)
+              && job.quickSuccess !== true
+              && Number(job.bytes ?? 0) > 0)
+            .sort((left, right) => (Number(right.endedAt) || 0) - (Number(left.endedAt) || 0))
+            .slice(0, limit);
+          const signature = `${limit}:` + jobs
+            .map((job) => `${job.id}:${job.status}:${job.endedAt ?? ''}:${job.bytes ?? 0}`)
+            .join('|');
+          if (entry.signature === signature) return;
+          entry.signature = signature;
+          entry.jobs = jobs;
+          for (const [id, value] of [...officialHistoryLookup]) {
+            if (value.sessionId === sessionId) officialHistoryLookup.delete(id);
+          }
+          for (const job of jobs) {
+            const ids = [job.id, ...(Array.isArray(job.registryIds) ? job.registryIds : [])];
+            for (const id of ids) {
+              if (typeof id === 'string' && id.length > 0) officialHistoryLookup.set(id, { sessionId, job });
+            }
+          }
+          publish();
+        } catch {
+          // Keep the last snapshot; the next poll retries.
+        } finally {
+          entry.loading = false;
+        }
+      };
+      /**
+       * Merge saved finished rows into the official roster snapshot. Live
+       * official rows always win, and a job whose current alias is already
+       * listed is skipped so a restart cannot produce duplicate rows.
+       */
+      const getSnapshotWrapper = function () {
+        const base = originalGetSnapshot.call(state);
+        if (cache !== null && cache.base === base && cache.version === version) return cache.snapshot;
+        const rows = { ...(base.rows ?? {}) };
+        for (const [sessionId, entry] of sessions) {
+          if (entry.jobs.length === 0) continue;
+          const live = Array.isArray(rows[sessionId]) ? rows[sessionId] : [];
+          const liveIds = new Set();
+          for (const row of live) {
+            if (row !== null && typeof row === 'object' && row.id !== undefined) liveIds.add(String(row.id));
+          }
+          const additions = [];
+          for (const job of entry.jobs) {
+            const ids = [job.id, ...(Array.isArray(job.registryIds) ? job.registryIds : [])]
+              .filter((id) => typeof id === 'string' && id.length > 0)
+              .map(String);
+            if (ids.some((id) => liveIds.has(id))) continue;
+            const view = toOfficialView(job);
+            if (additions.some((item) => item.id === view.id)) continue;
+            additions.push(view);
+          }
+          if (additions.length > 0) rows[sessionId] = [...live, ...additions];
+        }
+        const snapshot = { ...base, rows };
+        cache = { base, version, snapshot };
+        return snapshot;
+      };
+      /**
+       * Follow the live roster exactly as before, and keep saved history alive
+       * for the same lifetime. Reference-counting matches the official
+       * service: closing the last panel for a conversation stops its polling
+       * and drops that conversation's history rows.
+       */
+      const watchRowsWrapper = function (sessionId) {
+        const sid = String(sessionId);
+        let entry = sessions.get(sid);
+        if (entry === undefined) {
+          entry = { refs: 0, jobs: [], loading: false, disposed: false, signature: null, timer: null };
+          sessions.set(sid, entry);
+        }
+        entry.refs += 1;
+        if (entry.timer === null) {
+          void refresh(sid, entry);
+          entry.timer = setInterval(() => { void refresh(sid, entry); }, 3000);
+        }
+        const releaseLive = originalWatchRows.call(service, sessionId);
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          try { releaseLive(); } catch { /* already released */ }
+          entry.refs -= 1;
+          if (entry.refs > 0) return;
+          entry.disposed = true;
+          if (entry.timer !== null) {
+            clearInterval(entry.timer);
+            entry.timer = null;
+          }
+          sessions.delete(sid);
+          for (const [id, value] of [...officialHistoryLookup]) {
+            if (value.sessionId === sid) officialHistoryLookup.delete(id);
+          }
+          publish();
+        };
+      };
+      state.getSnapshot = getSnapshotWrapper;
+      service.watchRows = watchRowsWrapper;
+      return () => {
+        for (const entry of sessions.values()) {
+          entry.disposed = true;
+          if (entry.timer !== null) clearInterval(entry.timer);
+          entry.timer = null;
+        }
+        sessions.clear();
+        for (const [id, value] of [...officialHistoryLookup]) {
+          if (value.sessionId !== undefined) officialHistoryLookup.delete(id);
+        }
+        if (state.getSnapshot === getSnapshotWrapper) state.getSnapshot = originalGetSnapshot;
+        if (service.watchRows === watchRowsWrapper) service.watchRows = originalWatchRows;
+      };
+    }
+
+    /**
      * Enhance the official session panel's background-jobs section:
      *  - its automatic fold starts expanded, so jobs are visible without a click;
      *  - clicking one of this plugin's rows opens the sidebar's fullscreen log
@@ -3803,7 +4009,7 @@ window.__ModuleLoader__.load({
         for (const row of section.querySelectorAll('[data-activity-row]')) {
           const id = row.getAttribute('data-activity-row');
           const existing = row.querySelector(`[${VIEW_ATTR}]`);
-          if (id === null || !managed.has(id)) {
+          if (id === null || (!managed.has(id) && !officialHistoryLookup.has(id))) {
             row.removeAttribute('data-dsh-sw-job-row');
             if (existing !== null) existing.remove();
             continue;
@@ -4031,7 +4237,7 @@ window.__ModuleLoader__.load({
         const row = target.closest('[data-session-panel-activities="background-jobs"] [data-activity-row]');
         if (row === null) return;
         const id = row.getAttribute('data-activity-row');
-        const job = id === null ? undefined : managed.get(id);
+        const job = id === null ? undefined : (managed.get(id) ?? officialHistoryLookup.get(id)?.job);
         if (job === undefined) return;
         // Keep the official row from opening its small inline drawer.
         event.preventDefault();
@@ -4823,6 +5029,12 @@ window.__ModuleLoader__.load({
         // plugin's rows in the sidebar's fullscreen log instead of the inline
         // drawer. Guarded so an older/incompatible panel markup is untouched.
         ctx.effect(() => installOfficialPanelEnhancement(t), 'dsh-shell-switch: official panel enhancements');
+        // The official background-jobs section only reads the live registry;
+        // merge this plugin's saved finished jobs so reopening a conversation
+        // shows the same history there as in the sidebar.
+        ctx.inject(['jobs'], (jobsCtx) => {
+          jobsCtx.effect(() => installOfficialJobHistory(jobsCtx), 'dsh-shell-switch: official job history');
+        });
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
           id: 'shell-switch',

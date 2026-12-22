@@ -2800,8 +2800,21 @@ function registerRoutes(ctx, config) {
           const active = url.searchParams.get('session') ?? '';
           const all = url.searchParams.get('all') === '1';
           const auto = { enabled: backgroundSessions.autoCleanup, keep: backgroundSessions.autoCleanupKeep };
-          if (all) return json(res, 200, await withSessionTitles(ctx, { ok: true, jobs: backgroundSessions.list(), autoCleanup: auto }));
-          return json(res, 200, await withSessionTitles(ctx, { ok: true, ...backgroundSessions.grouped(active), autoCleanup: auto }));
+          const officialRetain = backgroundJobBridge?.retain ?? backgroundConfig(config).officialRetain;
+          if (all) {
+            return json(res, 200, await withSessionTitles(ctx, {
+              ok: true,
+              jobs: backgroundSessions.list(),
+              autoCleanup: auto,
+              officialRetain,
+            }));
+          }
+          return json(res, 200, await withSessionTitles(ctx, {
+            ok: true,
+            ...backgroundSessions.grouped(active),
+            autoCleanup: auto,
+            officialRetain,
+          }));
         }
         const logMatch = /^\/jobs\/([^/]+)\/log$/.exec(tail);
         if (req.method === 'GET' && logMatch !== null) {
