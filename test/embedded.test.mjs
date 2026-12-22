@@ -69,7 +69,7 @@ const VDIR = 'C:\\Users\\u\\.dsh\\embedded-niubash\\v1.5.1';
 
 test('the shipped Windows bsdtar is used by absolute path', () => {
   const plan = tarPlan(ARCHIVE, VDIR, { platform: 'win32', systemRoot: 'C:\\Windows', existsSync: () => true });
-  assert.equal(plan.file, path.join('C:\\Windows', 'System32', 'tar.exe'));
+  assert.equal(plan.file, path.win32.join('C:\\Windows', 'System32', 'tar.exe'));
   assert.deepEqual(plan.args, ['-xzf', ARCHIVE, '-C', VDIR]);
   assert.equal(plan.cwd, undefined, 'bsdtar takes the absolute paths as they are');
 });

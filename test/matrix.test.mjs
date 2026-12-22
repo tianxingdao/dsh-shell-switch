@@ -282,7 +282,7 @@ test('environment and PATH prefixes reach the shell, on both paths', () => {
   assert.ok(wslArgv.join(' ').includes('-e env A=1 bash'), 'wsl goes through env(1)');
 });
 
-test('the foreground env keeps the ambient PATH and adds Windows bash coreutils directories', () => {
+test('the foreground env keeps the ambient PATH and adds Windows bash coreutils directories', { skip: process.platform !== 'win32' }, () => {
   const bash = { path: 'C:\\Program Files\\Git\\usr\\bin\\bash.exe', kind: 'bash' };
   const env = shellRunEnv(bash, {
     env: { DSH_MATRIX: 'from-advanced' },
@@ -303,7 +303,7 @@ test('the foreground env keeps the ambient PATH and adds Windows bash coreutils 
   assert.ok(Object.keys(niu).some((key) => key.toLowerCase() === 'path'));
 });
 
-test('the detached background env mirrors the foreground shell env and DSH_* snapshot', () => {
+test('the detached background env mirrors the foreground shell env and DSH_* snapshot', { skip: process.platform !== 'win32' }, () => {
   const niu = { path: 'C:\\niubash\\niu.exe', kind: 'bash' };
   const env = backgroundShellEnv(niu, {
     env: { DSH_HOME: 'from-advanced', SHELL_JOB_FLAG: '1' },

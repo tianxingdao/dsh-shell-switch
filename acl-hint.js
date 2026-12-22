@@ -97,7 +97,10 @@ export function augmentAclFailure(error, fallbackPath) {
   const message = error.message;
   // Idempotent: a hint that reached the user once is not repeated.
   if (message.includes('diagnose-windows-sandbox-acl') || message.includes('[hint]')) return error;
-  const hint = aclFailureHint(aclFailureTarget(error, fallbackPath), message);
+  // The error is already proven to be the Windows ACL failure by
+  // isAclPreparationFailure(), so the hint is useful even when this module is
+  // exercised on another host.
+  const hint = aclFailureHint(aclFailureTarget(error, fallbackPath), message, true);
   if (hint === '') return error;
   try {
     error.message = `${message}\n${hint}`;

@@ -90,9 +90,12 @@ export function bashExtraPath(bashPath) {
   const normalized = String(bashPath ?? '');
   const match = /^(.*)[\\/]usr[\\/]bin[\\/]bash\.exe$/i.exec(normalized);
   if (match === null) return undefined;
-  const binDir = path.dirname(normalized);
-  const root = path.dirname(path.dirname(binDir)); // <root>
-  return [binDir, path.join(root, 'mingw64', 'bin')];
+  // A Windows bash path can be inspected on any host (tests and cross-host
+  // tooling); use the matching path flavour instead of the host's.
+  const p = /^[A-Za-z]:[\\/]/.test(normalized) ? path.win32 : path;
+  const binDir = p.dirname(normalized);
+  const root = p.dirname(p.dirname(binDir)); // <root>
+  return [binDir, p.join(root, 'mingw64', 'bin')];
 }
 
 /** The key one shell's advanced config is stored under (`path#distro`). */
@@ -240,7 +243,8 @@ export function backgroundShellEnv(shell, config, dshEnv = {}) {
 export function shellSwitchEnvFacts(shell) {
   const shellPath = typeof shell?.path === 'string' ? shell.path : '';
   if (shellPath.length === 0) return {};
-  const label = typeof shell?.label === 'string' && shell.label.length > 0 ? shell.label : path.basename(shellPath);
+  const p = /^[A-Za-z]:[\\/]/.test(shellPath) ? path.win32 : path;
+  const label = typeof shell?.label === 'string' && shell.label.length > 0 ? shell.label : p.basename(shellPath);
   return { DSH_SHELL_SWITCH_SHELL: label, DSH_SHELL_SWITCH_SHELL_PATH: shellPath };
 }
 

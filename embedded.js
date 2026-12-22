@@ -387,21 +387,22 @@ export function tarPlan(archive, destDir, options = {}) {
   if (platform !== 'win32') {
     return { file: 'tar', args: ['-xzf', archive, '-C', destDir] };
   }
+  const p = path.win32;
   const exists = options.existsSync ?? fs.existsSync;
   const systemRoot = options.systemRoot ?? process.env.SystemRoot ?? process.env.windir ?? 'C:\\Windows';
-  const systemTar = path.join(systemRoot, 'System32', 'tar.exe');
+  const systemTar = p.join(systemRoot, 'System32', 'tar.exe');
   if (exists(systemTar)) {
     // bsdtar: drive-letter paths are plain paths, and it restores the hardlinks
     // the official archive relies on.
     return { file: systemTar, args: ['-xzf', archive, '-C', destDir] };
   }
-  const base = path.dirname(archive);
-  const rel = path.relative(base, destDir);
-  const inside = rel.length > 0 && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+  const base = p.dirname(archive);
+  const rel = p.relative(base, destDir);
+  const inside = rel.length > 0 && rel !== '..' && !rel.startsWith('..' + p.sep) && !p.isAbsolute(rel);
   if (inside) {
     // Same volume: name the archive and the target relative to it. Nothing in
     // argv can then look like `host:path` to any tar flavour.
-    return { file: 'tar', args: ['-xzf', path.basename(archive), '-C', rel], cwd: base };
+    return { file: 'tar', args: ['-xzf', p.basename(archive), '-C', rel], cwd: base };
   }
   // Cross-volume: absolute paths are unavoidable, so tell GNU tar to stop
   // treating `C:` as a remote host.

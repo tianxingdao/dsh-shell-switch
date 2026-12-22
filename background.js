@@ -1323,11 +1323,11 @@ export class BackgroundSessions {
     if (this.sweep !== undefined) return;
     this.sweep = setInterval(() => {
       let changed = false;
-      let running = 0;
+      let live = 0;
       for (const job of this.jobs.values()) {
         if (this.trimLogToCap(job)) changed = true;
-        if (job.status === 'running') {
-          running += 1;
+        if (job.status === 'running' || job.status === 'stopping') {
+          live += 1;
           try {
             job.bytes = fs.statSync(job.logPath).size;
           } catch {
@@ -1349,22 +1349,28 @@ export class BackgroundSessions {
           // count fresh.
           if (job.promoted === true) continue;
           if (!pidAlive(job.pid)) {
+            // A stop requested while this manager was not watching the child
+            // (an adopted/orphan record has no child handler) settles here
+            // once the process is gone.
+            job.status = job.status === 'stopping' ? 'killed' : 'exited';
+            job.endedAt = job.endedAt ?? Date.now();
+            changed = true;
+            this.settleLog(job);
+          }
+        } else if (job.status === 'orphan') {
+          live += 1;
+          if (!pidAlive(job.pid)) {
             job.status = 'exited';
             job.endedAt = job.endedAt ?? Date.now();
             changed = true;
             this.settleLog(job);
           }
-        } else if (job.status === 'orphan' && !pidAlive(job.pid)) {
-          job.status = 'exited';
-          job.endedAt = job.endedAt ?? Date.now();
-          changed = true;
-          this.settleLog(job);
         }
       }
       if (changed) this.save();
       // Reap stopped jobs per the auto-cleanup policy while we are already here.
       this.applyAutoCleanup();
-      if (running === 0 && ![...this.jobs.values()].some((job) => job.status === 'orphan')) {
+      if (live === 0) {
         // Nothing to watch; let the interval idle out. It restarts on the next
         // `start`/`kill`.
         clearInterval(this.sweep);
@@ -1858,6 +1864,10 @@ export class BackgroundSessions {
       // A process that already exited makes taskkill fail; treat that as done.
       this.debug(`kill ${id} failed: ${String(error)}`);
     }
+    // An adopted/orphan job has no child exit handler in this manager; the
+    // sweep is what turns its `stopping` state into `killed` after the process
+    // is really gone (SIGTERM is asynchronous on POSIX).
+    this.ensureSweep();
     // The exit handler flips the status; if it already fired, reflect it now.
     const after = this.jobs.get(resolved);
     if (after !== undefined && after.status === 'stopping' && !pidAlive(after.pid)) {

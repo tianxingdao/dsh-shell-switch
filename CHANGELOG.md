@@ -45,8 +45,9 @@ All notable changes to this project are documented here. The format follows
   up duplicate terminal rows left by earlier registrations; stale terminal rows no
   longer delete the current manager record or its log.
 - Startup pruning no longer removes a still-live adopted/orphan job, an orphaned
-  job is watched after a restart, and a disposed plugin instance no longer
-  overwrites the shared job index.
+  job is watched after a restart, stopping an adopted job settles once its
+  process exits, and a disposed plugin instance no longer overwrites the shared
+  job index.
 - Running logs are not truncated while the shell still writes to them; finished
   logs are trimmed to the 8MB cap, and orphan cleanup protects files referenced by
   another live host.
