@@ -411,6 +411,15 @@ window.__ModuleLoader__.load({
       cardExit: 'exit',
       cardInspect: 'Inspect',
       cardNoOutput: '(no output)',
+      cardJobMissing: 'Job record cleared',
+      cardLiveOutput: 'Live output',
+      cardNoLiveOutput: '(no output yet)',
+      cardLiveTruncated: 'Output is long; only the buffered part is shown.',
+      cardBackground: 'Background job',
+      cardStartFailed: 'Start failed',
+      cardError: 'Error',
+      cardJobId: 'Job ID',
+      cardBgTruncated: 'Output is long; only the latest part is shown.',
       bgHideQuick: 'Hide quick-finishing jobs',
       bgQuickSettings: 'Open Shell settings',
       bgQuickCount: ' ({n})',
@@ -628,6 +637,15 @@ window.__ModuleLoader__.load({
       cardExit: '退出码',
       cardInspect: '检查调用',
       cardNoOutput: '（无输出）',
+      cardJobMissing: '任务记录已清理',
+      cardLiveOutput: '实时输出',
+      cardNoLiveOutput: '（暂无输出）',
+      cardLiveTruncated: '输出较长，只显示已缓存的部分。',
+      cardBackground: '后台任务',
+      cardStartFailed: '启动失败',
+      cardError: '错误',
+      cardJobId: '任务 ID',
+      cardBgTruncated: '输出较长，只显示最后一部分。',
       bgHideQuick: '隐藏快速结束的命令',
       bgQuickSettings: '打开 Shell 设置',
       bgQuickCount: '（{n}条）',
@@ -2499,6 +2517,36 @@ window.__ModuleLoader__.load({
       return `${sessionCwd.replace(/[/\\]+$/, '')}${sessionCwd.includes('\\') ? '\\' : '/'}${workdir}`;
     }
 
+    /**
+     * Read the fields of one shell tool call from the argument view DSH hands
+     * to tool rows. Current DSH versions pass a lazy PartialArguments reader
+     * (`text()` / `value()`) that is also readable while the tool is still
+     * preparing or running; older payloads and stored results may be plain
+     * objects. Accepting both lets the card show the command and its
+     * description during execution instead of only after the result lands.
+     */
+    function shellToolArgs(args) {
+      const read = (key) => {
+        if (args === null || typeof args !== 'object') return undefined;
+        if (typeof args.text === 'function') {
+          const text = args.text(key);
+          if (typeof text === 'string') return text;
+        }
+        if (typeof args.value === 'function') {
+          const value = args.value(key);
+          if (value !== undefined) return value;
+        }
+        return args[key];
+      };
+      const asString = (value) => (typeof value === 'string' ? value : '');
+      return {
+        command: asString(read('command')),
+        description: asString(read('description')),
+        label: asString(read('label')),
+        workdir: asString(read('workdir')),
+      };
+    }
+
     const toolCardStyles = {
       root: { padding: '3px 0', color: 'var(--dsw-alias-label-secondary)', fontSize: '12px', lineHeight: '20px' },
       row: { display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0, cursor: 'pointer', userSelect: 'none' },
@@ -2534,13 +2582,14 @@ window.__ModuleLoader__.load({
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed;
         } catch { /* preparing args may be incomplete */ }
       }
-      const command = typeof args?.command === 'string' ? args.command : '';
-      const description = typeof args?.description === 'string' ? args.description : '';
+      const argView = shellToolArgs(args);
+      const command = argView.command;
+      const description = argView.description;
       const raw = (block.content ?? []).map((part) => part.type === 'text' ? part.text : '').filter(Boolean).join('\n');
       const facts = executionFacts(raw);
       const isError = block.isError === true || block.error !== undefined;
       const tail = executionExit(stripExecutionFacts(raw), settled, isError);
-      const cwd = cardDisplayCwd(args?.workdir, props.cwd);
+      const cwd = cardDisplayCwd(argView.workdir, props.cwd);
       const disclosure = props.useDisclosure();
       const [fallbackOpen, setFallbackOpen] = React.useState(false);
       const expanded = disclosure?.expanded ?? fallbackOpen;
@@ -2553,13 +2602,40 @@ window.__ModuleLoader__.load({
           setCopied(key);
         } catch { /* clipboard may be unavailable */ }
       };
-      const expandable = command !== '' || raw !== '';
+      const expandable = command !== '' || description !== '' || raw !== '';
       const open = expanded && expandable;
       const failed = isError || tail.signal !== undefined || (tail.exitCode !== undefined && tail.exitCode !== 0);
       const exitLabel = tail.signal !== undefined ? tail.signal : tail.exitCode !== undefined ? `${t('cardExit')} ${tail.exitCode}` : '';
       const shellBadge = facts.label
         ? h('span', { key: 'shell', style: toolCardStyles.badge, title: facts.path || facts.label }, facts.label)
         : null;
+      // While the command runs and the card is open, poll the plugin's own
+      // mirror of the captured output so the reader can see progress before
+      // the settled result arrives.
+      const liveCallId = typeof props.callId === 'string' ? props.callId : '';
+      const [live, setLive] = React.useState(null);
+      React.useEffect(() => {
+        if (settled || !open || liveCallId === '') {
+          setLive(null);
+          return undefined;
+        }
+        let cancelled = false;
+        const poll = async () => {
+          try {
+            const data = await request(`/live?callId=${encodeURIComponent(liveCallId)}`);
+            if (!cancelled) setLive(data);
+          } catch {
+            // The command may have finished between polls; the settled card takes over.
+          }
+        };
+        void poll();
+        const timer = setInterval(poll, 400);
+        return () => {
+          cancelled = true;
+          clearInterval(timer);
+        };
+      }, [settled, open, liveCallId]);
+      const liveText = live === null ? '' : String(live.output ?? '');
       const actionButton = (key, label, text) => h('button', {
         key, type: 'button', style: toolCardStyles.action,
         onClick: (event) => copy(key, text, event),
@@ -2594,10 +2670,433 @@ window.__ModuleLoader__.load({
             settled ? h('div', { style: toolCardStyles.output },
               h('div', { style: toolCardStyles.sectionLabel }, t('cardOutput')),
               h('pre', { style: { ...toolCardStyles.pre, ...(isError ? { color: 'var(--dsw-alias-state-error-primary)' } : {}) } },
-                tail.output.trim() === '' ? t('cardNoOutput') : tail.output.replace(/\n+$/, ''))) : null,
+                tail.output.trim() === '' ? t('cardNoOutput') : tail.output.replace(/\n+$/, '')))
+              : live === null ? null : h('div', { style: toolCardStyles.output },
+                h('div', { style: toolCardStyles.sectionLabel }, t('cardLiveOutput')),
+                h('pre', { style: toolCardStyles.pre },
+                  liveText.trim() === '' ? t('cardNoLiveOutput') : liveText.replace(/\n+$/, '')),
+                live.truncated === true
+                  ? h('div', { style: { ...toolCardStyles.sectionLabel, paddingTop: 0 } }, t('cardLiveTruncated'))
+                  : null),
             h('div', { style: toolCardStyles.actions },
               command ? actionButton('command', t('bgCopyCommand'), command) : null,
-              settled ? actionButton('output', t('bgCopyLog'), tail.output) : null,
+              settled
+                ? actionButton('output', t('bgCopyLog'), tail.output)
+                : liveText !== '' ? actionButton('live-output', t('bgCopyLog'), liveText) : null,
+              typeof props.inspect === 'function' ? h('button', {
+                type: 'button', style: toolCardStyles.action,
+                onClick: (event) => { event.stopPropagation(); props.inspect(); },
+              }, t('cardInspect')) : null))
+          : null);
+    }
+
+    /** Parse the stable result line written by the bg_start tool. */
+    function backgroundStartOutcome(raw) {
+      const source = String(raw ?? '');
+      const failed = /(?:^|\n)bg_start failed: ([^\n]*)/.exec(source);
+      if (failed !== null) {
+        return { jobId: '', pid: '', shellLabel: '', cwd: '', failed: true, error: failed[1] };
+      }
+      const started = /(?:^|\n)started background job (\S+) \(pid ([^,]+), ([^)]+)\) in ([^\n]*)/.exec(source);
+      if (started === null) {
+        return { jobId: '', pid: '', shellLabel: '', cwd: '', failed: false, error: '' };
+      }
+      return {
+        jobId: started[1],
+        pid: started[2],
+        shellLabel: started[3],
+        cwd: started[4],
+        failed: false,
+        error: '',
+      };
+    }
+
+    const BACKGROUND_TERMINAL_STATUSES = new Set(['exited', 'killed', 'failed']);
+    const BACKGROUND_CARD_LOG_LIMIT = 64 * 1024;
+    const BACKGROUND_CARD_CACHE_PREFIX = 'dsh-shell-switch.bgcard.v1:';
+    const BACKGROUND_CARD_CACHE_INDEX = 'dsh-shell-switch.bgcard.v1.index';
+    const BACKGROUND_CARD_CACHE_MAX_ENTRIES = 60;
+    const BACKGROUND_CARD_CACHE_MAX_CHARS = 600000;
+
+    /** One compact status label and failure flag for a background job row. */
+    function backgroundJobRowState(job, t) {
+      if (job === null || job === undefined) return { label: '', failed: false };
+      if (job.status === 'running' || job.status === 'orphan') return { label: t('cardRunning'), failed: false };
+      if (job.status === 'stopping') return { label: t('bgStopping'), failed: false };
+      if (job.status === 'failed') {
+        return {
+          label: Number.isFinite(job.exitCode) ? `${t('cardExit')} ${job.exitCode}` : t('bgEndFailed'),
+          failed: true,
+        };
+      }
+      if (Number.isFinite(job.exitCode)) {
+        return { label: `${t('cardExit')} ${job.exitCode}`, failed: job.exitCode !== 0 };
+      }
+      return { label: t('bgEnded'), failed: false };
+    }
+
+    /** One browser-cache key per tool call; the final snapshot outlives the job list. */
+    function backgroundCardCacheKey(sessionId, callId, jobId) {
+      return `${BACKGROUND_CARD_CACHE_PREFIX}${String(sessionId ?? '')}:${String(callId ?? '')}:${String(jobId ?? '')}`;
+    }
+
+    /** Restore a finalized card from this browser's cache, when present. */
+    function readBackgroundCardCache(key, jobId) {
+      try {
+        if (typeof localStorage === 'undefined') return null;
+        const raw = localStorage.getItem(key);
+        if (raw === null) return null;
+        const parsed = JSON.parse(raw);
+        if (parsed === null || parsed.v !== 1 || parsed.jobId !== jobId
+          || parsed.job === null || typeof parsed.job !== 'object') return null;
+        return {
+          job: parsed.job,
+          text: typeof parsed.text === 'string' ? parsed.text : '',
+          truncated: parsed.truncated === true,
+        };
+      } catch {
+        return null;
+      }
+    }
+
+    /**
+     * Save a finalized card, keeping a bounded number/size of entries so this
+     * browser cache can never grow without limit. Storage failures are ignored:
+     * the server-side archive still covers the current page.
+     */
+    function writeBackgroundCardCache(key, jobId, job, text, truncated) {
+      try {
+        if (typeof localStorage === 'undefined' || job === null || typeof job !== 'object') return;
+        const snapshot = {
+          v: 1,
+          jobId,
+          job: {
+            id: job.id,
+            label: job.label,
+            shellLabel: job.shellLabel,
+            cwd: job.cwd,
+            pid: job.pid,
+            status: job.status,
+            exitCode: job.exitCode,
+            endedAt: job.endedAt,
+            startedAt: job.startedAt,
+            error: job.error,
+          },
+          text: typeof text === 'string' ? text.slice(-BACKGROUND_CARD_LOG_LIMIT) : '',
+          truncated: truncated === true,
+          savedAt: Date.now(),
+        };
+        const serialized = JSON.stringify(snapshot);
+        let index = [];
+        try {
+          const raw = localStorage.getItem(BACKGROUND_CARD_CACHE_INDEX);
+          const parsed = raw === null ? [] : JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            index = parsed.filter((entry) => entry !== null && typeof entry === 'object'
+              && typeof entry.key === 'string' && entry.key !== key);
+          }
+        } catch {
+          index = [];
+        }
+        const totalChars = () => index.reduce((sum, entry) => sum + (Number(entry.chars) || 0), 0);
+        while (index.length > 0 && (index.length >= BACKGROUND_CARD_CACHE_MAX_ENTRIES
+          || totalChars() + serialized.length > BACKGROUND_CARD_CACHE_MAX_CHARS)) {
+          const oldest = index.shift();
+          try { localStorage.removeItem(oldest.key); } catch { /* ignore */ }
+        }
+        localStorage.setItem(key, serialized);
+        index.push({ key, chars: serialized.length, at: snapshot.savedAt });
+        localStorage.setItem(BACKGROUND_CARD_CACHE_INDEX, JSON.stringify(index));
+      } catch {
+        // Storage may be unavailable or full; keep the server archive as fallback.
+      }
+    }
+
+    /**
+     * A bg_start call rendered like the shell cards. The start tool returns as
+     * soon as the process is detached, so the card keeps following the job's
+     * status and streams its log through the same /jobs endpoints as the
+     * background-jobs panel until the job ends.
+     */
+    function BackgroundStartCard(props) {
+      const t = props.t;
+      const block = props.block ?? {};
+      const settled = props.phase === 'result';
+      const call = block.call ?? block;
+      let args = call.args && typeof call.args === 'object' ? call.args : null;
+      if (args === null && typeof call.argsRaw === 'string') {
+        try {
+          const parsed = JSON.parse(call.argsRaw);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed;
+        } catch { /* preparing args may be incomplete */ }
+      }
+      const argView = shellToolArgs(args);
+      const command = argView.command;
+      const label = argView.label;
+      const raw = (block.content ?? []).map((part) => part.type === 'text' ? part.text : '').filter(Boolean).join('\n');
+      const start = backgroundStartOutcome(raw);
+      const hasJob = start.jobId !== '';
+      const callError = block.isError === true || block.error !== undefined;
+      const errorText = start.failed
+        ? start.error
+        : callError
+          ? (raw.trim() !== '' ? raw.trim() : [block.error?.name, block.error?.code].filter(Boolean).join(': ') || t('cardStartFailed'))
+          : '';
+
+      const disclosure = props.useDisclosure();
+      const [fallbackOpen, setFallbackOpen] = React.useState(false);
+      const expanded = disclosure?.expanded ?? fallbackOpen;
+      const toggle = disclosure?.toggle ?? (() => setFallbackOpen((value) => !value));
+      const [copied, setCopied] = React.useState('');
+      const copy = async (key, text, event) => {
+        event.stopPropagation();
+        try {
+          await navigator.clipboard.writeText(text);
+          setCopied(key);
+        } catch { /* clipboard may be unavailable */ }
+      };
+
+      const sessionId = typeof props.sessionId === 'string' ? props.sessionId : '';
+      const callId = typeof props.callId === 'string' ? props.callId : '';
+      const cacheKey = hasJob ? backgroundCardCacheKey(sessionId, callId, start.jobId) : '';
+      const [job, setJob] = React.useState(null);
+      const [jobGone, setJobGone] = React.useState(false);
+      const [cacheChecked, setCacheChecked] = React.useState(false);
+      const [hasFinal, setHasFinal] = React.useState(false);
+      const [logText, setLogText] = React.useState('');
+      const [logTruncated, setLogTruncated] = React.useState(false);
+      const logRef = React.useRef('');
+      const truncatedRef = React.useRef(false);
+      const offsetRef = React.useRef(0);
+      const epochRef = React.useRef(-1);
+      const jobTerminal = job !== null && BACKGROUND_TERMINAL_STATUSES.has(job.status);
+
+      // Once the job settles, its final state and output are kept by this card
+      // itself (browser cache + the plugin's bounded card archive). Clearing
+      // the sidebar list can therefore no longer take the card's output away.
+      React.useEffect(() => {
+        if (!hasJob) return undefined;
+        let alive = true;
+        setCacheChecked(false);
+        setHasFinal(false);
+        setJobGone(false);
+        setJob(null);
+        setLogText('');
+        setLogTruncated(false);
+        logRef.current = '';
+        truncatedRef.current = false;
+        offsetRef.current = 0;
+        epochRef.current = -1;
+        const cached = readBackgroundCardCache(cacheKey, start.jobId);
+        if (cached !== null) {
+          logRef.current = cached.text;
+          truncatedRef.current = cached.truncated;
+          setJob(cached.job);
+          setLogText(cached.text);
+          setLogTruncated(cached.truncated);
+          setHasFinal(true);
+        }
+        setCacheChecked(true);
+        return () => { alive = false; };
+      }, [hasJob, cacheKey, start.jobId]);
+
+      // Follow the job even while the card is collapsed. The per-job card
+      // endpoint answers for quick/silent jobs and for jobs already removed
+      // from the sidebar, so this never depends on the sidebar list.
+      React.useEffect(() => {
+        if (!hasJob || !cacheChecked || hasFinal || jobTerminal) return undefined;
+        let cancelled = false;
+        let timer = null;
+        let failures = 0;
+        const tick = async () => {
+          try {
+            const data = await request(`/jobs/${encodeURIComponent(start.jobId)}/card?state=1`);
+            if (cancelled) return;
+            if (!data || data.ok !== true || !data.job) {
+              setJobGone(true);
+              return;
+            }
+            failures = 0;
+            setJobGone(false);
+            setJob(data.job);
+            if (BACKGROUND_TERMINAL_STATUSES.has(data.job.status)) return;
+          } catch {
+            if (cancelled) return;
+            failures += 1;
+            if (failures >= 3) {
+              setJobGone(true);
+              return;
+            }
+          }
+          if (!cancelled) timer = setTimeout(tick, 1500);
+        };
+        void tick();
+        return () => {
+          cancelled = true;
+          if (timer !== null) clearTimeout(timer);
+        };
+      }, [hasJob, cacheChecked, hasFinal, jobTerminal, start.jobId]);
+
+      const expandable = command !== '' || label !== '' || raw !== '';
+      const open = expanded && expandable;
+      const running = !settled || (hasJob && !hasFinal && !jobGone && (job === null || !jobTerminal));
+
+      // Stream the live log while expanded. Offset + epoch keep each chunk
+      // once; a head-trim resets the local text instead of duplicating it.
+      React.useEffect(() => {
+        if (!open || !hasJob || !cacheChecked || hasFinal || jobTerminal) return undefined;
+        let cancelled = false;
+        let timer = null;
+        const tick = async () => {
+          try {
+            const query = new URLSearchParams();
+            query.set('offset', String(offsetRef.current));
+            if (epochRef.current >= 0) query.set('epoch', String(epochRef.current));
+            const read = await request(`/jobs/${encodeURIComponent(start.jobId)}/card?${query.toString()}`);
+            if (cancelled) return;
+            if (read.job) setJob(read.job);
+            if (Number.isFinite(read.epoch)) epochRef.current = read.epoch;
+            const chunk = typeof read.text === 'string' ? read.text : '';
+            if (read.reset === true) logRef.current = chunk;
+            else if (chunk.length > 0) logRef.current += chunk;
+            let next = logRef.current;
+            let truncated = truncatedRef.current;
+            if (next.length > BACKGROUND_CARD_LOG_LIMIT) {
+              next = next.slice(next.length - BACKGROUND_CARD_LOG_LIMIT);
+              truncated = true;
+              logRef.current = next;
+            }
+            truncatedRef.current = truncated;
+            setLogText(next);
+            if (Number.isFinite(read.offset)) offsetRef.current = read.offset;
+            if (read.eof === true) return;
+            if (read.job && BACKGROUND_TERMINAL_STATUSES.has(read.job.status)) return;
+          } catch {
+            return;
+          }
+          if (!cancelled) timer = setTimeout(tick, 1000);
+        };
+        void tick();
+        return () => {
+          cancelled = true;
+          if (timer !== null) clearTimeout(timer);
+        };
+      }, [open, hasJob, cacheChecked, hasFinal, jobTerminal, start.jobId]);
+
+      // On settlement replace the live text with the complete final tail and
+      // keep it for future renders, reloads and sidebar cleanups.
+      React.useEffect(() => {
+        if (!hasJob || !cacheChecked || hasFinal || !jobTerminal) return undefined;
+        let cancelled = false;
+        const finalize = async () => {
+          let finalJob = job;
+          let text = logRef.current;
+          let truncated = truncatedRef.current;
+          try {
+            const read = await request(`/jobs/${encodeURIComponent(start.jobId)}/card?tail=1&limit=${BACKGROUND_CARD_LOG_LIMIT}`);
+            if (!cancelled && read && read.ok === true) {
+              if (read.job) finalJob = read.job;
+              if (typeof read.text === 'string') {
+                text = read.text;
+                truncated = read.truncated === true;
+              }
+            }
+          } catch { /* keep whatever live text we already have */ }
+          if (cancelled) return;
+          if (text.length > BACKGROUND_CARD_LOG_LIMIT) {
+            text = text.slice(text.length - BACKGROUND_CARD_LOG_LIMIT);
+            truncated = true;
+          }
+          logRef.current = text;
+          truncatedRef.current = truncated;
+          setJob(finalJob);
+          setLogText(text);
+          setLogTruncated(truncated);
+          writeBackgroundCardCache(cacheKey, start.jobId, finalJob, text, truncated);
+          setHasFinal(true);
+        };
+        void finalize();
+        return () => { cancelled = true; };
+      }, [hasJob, cacheChecked, hasFinal, jobTerminal, job, start.jobId, cacheKey]);
+
+      const rowState = backgroundJobRowState(job, t);
+      let statusLabel = '';
+      let statusFailed = false;
+      if (!settled) {
+        statusLabel = t('cardRunning');
+      } else if (start.failed || callError) {
+        statusLabel = t('cardStartFailed');
+        statusFailed = true;
+      } else if (job !== null) {
+        statusLabel = rowState.label;
+        statusFailed = rowState.failed;
+      } else if (hasJob && jobGone) {
+        statusLabel = t('cardJobMissing');
+      } else if (hasJob) {
+        statusLabel = t('cardRunning');
+      }
+      const failed = statusFailed;
+      const shellLabel = job?.shellLabel || start.shellLabel || '';
+      const shellBadge = shellLabel !== ''
+        ? h('span', { key: 'shell', style: toolCardStyles.badge, title: shellLabel }, shellLabel)
+        : null;
+      const cwd = job?.cwd || start.cwd || cardDisplayCwd(argView.workdir, props.cwd);
+      const pid = job?.pid !== undefined && job?.pid !== null ? String(job.pid) : start.pid;
+      const summary = label || command || (hasJob ? start.jobId : '');
+      const actionButton = (key, actionLabel, text) => h('button', {
+        key, type: 'button', style: toolCardStyles.action,
+        onClick: (event) => copy(key, text, event),
+      }, copied === key ? t('bgCopied') : actionLabel);
+      const emptyOutputText = running
+        ? t('cardNoLiveOutput')
+        : (job === null && jobGone ? t('cardJobMissing') : t('cardNoOutput'));
+
+      return h('div', { style: toolCardStyles.root },
+        h('div', {
+          style: toolCardStyles.row,
+          role: expandable ? 'button' : undefined,
+          tabIndex: expandable ? 0 : undefined,
+          'aria-expanded': expandable ? open : undefined,
+          onClick: expandable ? toggle : undefined,
+          onKeyDown: expandable ? (event) => {
+            if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle(); }
+          } : undefined,
+        },
+          h('span', { style: toolCardStyles.chevron }, expandable ? (open ? '▾' : '▸') : '›'),
+          h('span', { style: toolCardStyles.tool, title: props.toolName }, t('cardBackground')),
+          shellBadge,
+          h('span', { style: { ...toolCardStyles.summary, ...(failed ? { color: 'var(--dsw-alias-state-error-primary)' } : {}) } }, summary),
+          statusLabel !== '' ? h('span', {
+            style: {
+              ...toolCardStyles.exit,
+              color: failed ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-label-secondary)',
+            },
+          }, statusLabel) : null),
+        open
+          ? h('div', { style: toolCardStyles.body },
+            h('div', { style: toolCardStyles.meta },
+              shellBadge,
+              cwd ? h('span', { style: toolCardStyles.mono, title: cwd }, cwd) : null,
+              pid !== '' && pid !== '?' ? h('span', { style: toolCardStyles.mono }, `pid ${pid}`) : null,
+              hasJob ? h('span', { style: toolCardStyles.mono, title: t('cardJobId') }, start.jobId) : null),
+            command ? h('div', null,
+              h('div', { style: toolCardStyles.sectionLabel }, t('cardCommand')),
+              h('pre', { style: toolCardStyles.pre }, command)) : null,
+            errorText !== '' ? h('div', null,
+              h('div', { style: toolCardStyles.sectionLabel }, t('cardError')),
+              h('pre', { style: { ...toolCardStyles.pre, color: 'var(--dsw-alias-state-error-primary)' } }, errorText)) : null,
+            hasJob ? h('div', { style: toolCardStyles.output },
+              h('div', { style: toolCardStyles.sectionLabel }, running ? t('cardLiveOutput') : t('cardOutput')),
+              h('pre', { style: { ...toolCardStyles.pre, ...(failed ? { color: 'var(--dsw-alias-state-error-primary)' } : {}) } },
+                logText.trim() === ''
+                  ? emptyOutputText
+                  : logText.replace(/\n+$/, '')),
+              logTruncated
+                ? h('div', { style: { ...toolCardStyles.sectionLabel, paddingTop: 0 } }, t('cardBgTruncated'))
+                : null) : null,
+            h('div', { style: toolCardStyles.actions },
+              command ? actionButton('command', t('bgCopyCommand'), command) : null,
+              hasJob && logText !== '' ? actionButton('output', t('bgCopyLog'), logText) : null,
               typeof props.inspect === 'function' ? h('button', {
                 type: 'button', style: toolCardStyles.action,
                 onClick: (event) => { event.stopPropagation(); props.inspect(); },
@@ -3161,6 +3660,7 @@ window.__ModuleLoader__.load({
       // and the single in-flight read across that re-mount so the same bytes
       // are never appended twice.
       const offsetRef = React.useRef(0);
+      const epochRef = React.useRef(-1);
       const inFlight = React.useRef(false);
       React.useEffect(() => {
         let cancelled = false;
@@ -3169,13 +3669,17 @@ window.__ModuleLoader__.load({
           if (inFlight.current) return;
           inFlight.current = true;
           try {
-            const read = await request(`/jobs/${encodeURIComponent(job.id)}/log?offset=${offsetRef.current}`);
+            const query = new URLSearchParams();
+            query.set('offset', String(offsetRef.current));
+            if (epochRef.current >= 0) query.set('epoch', String(epochRef.current));
+            const read = await request(`/jobs/${encodeURIComponent(job.id)}/log?${query.toString()}`);
             if (cancelled) return;
-            if (typeof read.text === 'string' && read.text.length > 0) {
-              setText((previous) => previous + read.text);
-            }
+            const chunk = typeof read.text === 'string' ? read.text : '';
+            if (read.reset === true) setText(chunk);
+            else if (chunk.length > 0) setText((previous) => previous + chunk);
             setLoading(false);
             if (Number.isFinite(read.offset)) offsetRef.current = read.offset;
+            if (Number.isFinite(read.epoch)) epochRef.current = read.epoch;
           } catch {
             if (!cancelled) setLoading(false);
           } finally {
@@ -3787,6 +4291,7 @@ window.__ModuleLoader__.load({
       // not re-run the polling effect (which state would, causing tight refetch
       // loops). The effect reads/writes this ref only.
       const logOffsetRef = React.useRef({});
+      const logEpochRef = React.useRef({});
 
       const load = React.useCallback(async () => {
         try {
@@ -3825,15 +4330,20 @@ window.__ModuleLoader__.load({
         const tick = async () => {
           try {
             const offset = logOffsetRef.current[jobId] ?? 0;
-            const read = await request(`/jobs/${encodeURIComponent(jobId)}/log?offset=${offset}`);
+            const epoch = logEpochRef.current[jobId];
+            const query = new URLSearchParams();
+            query.set('offset', String(offset));
+            if (Number.isFinite(epoch) && epoch >= 0) query.set('epoch', String(epoch));
+            const read = await request(`/jobs/${encodeURIComponent(jobId)}/log?${query.toString()}`);
             if (cancelled) return;
-            if (typeof read.text === 'string' && read.text.length > 0) {
-              setLogText((prev) => ({ ...prev, [jobId]: (prev[jobId] ?? '') + read.text }));
-            }
+            const chunk = typeof read.text === 'string' ? read.text : '';
+            if (read.reset === true) setLogText((prev) => ({ ...prev, [jobId]: chunk }));
+            else if (chunk.length > 0) setLogText((prev) => ({ ...prev, [jobId]: (prev[jobId] ?? '') + chunk }));
             // A successful empty read is a completed load, not perpetual
             // "Loading…": stopped commands often legitimately produce no log.
             setLogLoaded((prev) => ({ ...prev, [jobId]: true }));
             logOffsetRef.current[jobId] = typeof read.offset === 'number' ? read.offset : offset;
+            if (Number.isFinite(read.epoch)) logEpochRef.current[jobId] = read.epoch;
           } catch {
             // A missing log file (just started) is not an error worth surfacing.
           }
@@ -3872,6 +4382,7 @@ window.__ModuleLoader__.load({
           setLogText((prev) => { const copy = { ...prev }; delete copy[jobId]; return copy; });
           setLogLoaded((prev) => { const copy = { ...prev }; delete copy[jobId]; return copy; });
           delete logOffsetRef.current[jobId];
+          delete logEpochRef.current[jobId];
           await load();
         } catch (failure) {
           setError(`${t('bgCleanupFailed')}：${failure.message}`);
@@ -4349,6 +4860,14 @@ window.__ModuleLoader__.load({
             (slotProps) => h(ShellToolCard, { ...slotProps, t }),
           ));
         }
+        // A background job call gets the same expandable shell-card treatment:
+        // its label and job state in the row, the command and the job's live
+        // log in the body. bg_start returns as soon as the process is detached,
+        // so the card itself follows the job until it ends.
+        ctx.slots.inject('tool.call.toolview', () => ctx.slots.register(
+          { name: 'tool.call.toolview', key: 'bg_start' },
+          (slotProps) => h(BackgroundStartCard, { ...slotProps, t }),
+        ));
         // Register the background-jobs page into dsh-better-sidebar. That
         // plugin is OPTIONAL, so `betterSidebar` is not declared in this
         // plugin's module-level `inject` (a missing service would block the

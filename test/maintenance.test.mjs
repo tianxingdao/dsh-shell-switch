@@ -1,0 +1,241 @@
+/**
+ * Runtime housekeeping: bounded debug log, orphan/sidecar cleanup, log cap
+ * rotation, final card snapshots surviving cleanup, and old embedded versions.
+ *
+ * Every path is redirected to a throwaway DSH_HOME so the real profile is not
+ * touched.
+ */
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test, { after } from 'node:test';
+
+const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-shell-switch-maint-'));
+process.env.DSH_HOME = tempHome;
+
+const { BackgroundSessions } = await import('../background.js');
+const { appendDebugLog } = await import('../debug-log.js');
+const { cleanupOldEmbeddedVersions } = await import('../embedded.js');
+
+after(() => {
+  try { fs.rmSync(tempHome, { recursive: true, force: true }); } catch { /* ignore */ }
+});
+
+/** A settled-free fake execution handle with no output of its own. */
+function fakeExecution() {
+  let settle;
+  let fail;
+  const done = new Promise((resolve, reject) => {
+    settle = resolve;
+    fail = reject;
+  });
+  const handle = {
+    status: 'running',
+    exitCode: null,
+    signal: null,
+    observed: {},
+    done,
+    kill: () => true,
+  };
+  return {
+    handle,
+    exit: (exitCode = 0) => {
+      handle.status = 'exited';
+      settle({ exitCode, signal: null });
+    },
+    fail: (error) => fail(error),
+  };
+}
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('the debug log trims itself and keeps only the newest lines', () => {
+  const file = path.join(tempHome, 'debug-trim.log');
+  for (let i = 0; i < 300; i += 1) {
+    appendDebugLog(`line-${i} ${'x'.repeat(60)}\n`, { file, maxBytes: 2048, keepBytes: 512 });
+  }
+  const stat = fs.statSync(file);
+  const text = fs.readFileSync(file, 'utf8');
+  assert.ok(stat.size <= 2048 + 256, `log stayed bounded (size ${stat.size})`);
+  assert.match(text, /debug log trimmed/);
+  assert.ok(!text.includes('line-0 '), 'oldest lines were dropped');
+  assert.ok(text.includes('line-299 '), 'newest line survived');
+});
+
+test('orphan job artifacts are removed while live artifacts stay', () => {
+  const manager = new BackgroundSessions({ debug: () => {}, maxLogBytes: 4096 });
+  const fake = fakeExecution();
+  const job = manager.adopt({ process: fake.handle, command: 'echo live', cwd: tempHome });
+  const logPath = manager.jobs.get(job.id).logPath;
+  const base = logPath.replace(/\.log$/i, '');
+  for (const ext of ['.ps1', '.cmd', '.pid', '.sh']) fs.writeFileSync(`${base}${ext}`, 'sidecar');
+
+  const orphan = path.join(tempHome, 'shell-switch-jobs', 'orphan-job');
+  for (const ext of ['.log', '.ps1', '.cmd', '.pid', '.sh']) fs.writeFileSync(`${orphan}${ext}`, 'orphan');
+  fs.writeFileSync(path.join(tempHome, 'shell-switch-jobs', 'keep.txt'), 'not a job artifact');
+  const removed = manager.cleanupOrphanArtifacts({ minAgeMs: 0 });
+  assert.equal(removed, 5);
+  for (const ext of ['.log', '.ps1', '.cmd', '.pid', '.sh']) {
+    assert.equal(fs.existsSync(`${orphan}${ext}`), false);
+  }
+  assert.equal(fs.existsSync(path.join(tempHome, 'shell-switch-jobs', 'keep.txt')), true);
+  assert.equal(fs.existsSync(logPath), true, 'live log kept');
+  for (const ext of ['.ps1', '.cmd', '.pid', '.sh']) assert.equal(fs.existsSync(`${base}${ext}`), true);
+
+  fake.exit(0);
+  return pause(20).then(() => {
+    const removedJob = manager.remove(job.id);
+    assert.equal(removedJob.ok, true);
+    assert.equal(fs.existsSync(logPath), false, 'removed job deletes its log');
+    for (const ext of ['.ps1', '.cmd', '.pid', '.sh']) {
+      assert.equal(fs.existsSync(`${base}${ext}`), false, `removed job deletes ${ext}`);
+    }
+    manager.dispose();
+  });
+});
+
+test('oversized job logs are trimmed and stale readers are told to reset', () => {
+  const manager = new BackgroundSessions({ debug: () => {}, maxLogBytes: 1024 });
+  const fake = fakeExecution();
+  const job = manager.adopt({ process: fake.handle, command: 'echo noisy', cwd: tempHome });
+  const record = manager.jobs.get(job.id);
+  fs.writeFileSync(record.logPath, `${'old-line\n'.repeat(400)}last-line\n`, 'utf8');
+  assert.equal(manager.trimLogToCap(record), true);
+  const size = fs.statSync(record.logPath).size;
+  assert.ok(size <= manager.maxLogBytes, `log capped (size ${size})`);
+  assert.match(fs.readFileSync(record.logPath, 'utf8'), /last-line/);
+  assert.ok(Number.isFinite(record.logEpoch) && record.logEpoch >= 1);
+
+  const fresh = manager.card(job.id, { offset: 0, limit: 512 });
+  assert.equal(fresh.ok, true);
+  const stale = manager.card(job.id, { offset: 100, epoch: 0, limit: 1024 });
+  assert.equal(stale.ok, true);
+  assert.equal(stale.reset, true, 'a stale epoch resets instead of appending garbage');
+  assert.match(stale.text, /last-line/);
+
+  fake.exit(0);
+  manager.dispose();
+});
+
+test('the card snapshot survives sidebar cleanup and keeps the final output', async () => {
+  const manager = new BackgroundSessions({ debug: () => {}, maxLogBytes: 4096 });
+  const fake = fakeExecution();
+  const job = manager.adopt({ process: fake.handle, command: 'echo final', cwd: tempHome });
+  const record = manager.jobs.get(job.id);
+  manager.bindAlias('alias-for-card', job.id);
+  fs.appendFileSync(record.logPath, 'hello from the job\n', 'utf8');
+  fake.exit(0);
+  await pause(20);
+  assert.equal(manager.remove(job.id).ok, true);
+
+  const byManagerId = manager.card(job.id, { tail: true, limit: 1024 });
+  assert.equal(byManagerId.ok, true);
+  assert.equal(byManagerId.job.status, 'exited');
+  assert.equal(byManagerId.job.exitCode, 0);
+  assert.match(byManagerId.text, /hello from the job/);
+
+  const byAlias = manager.card('alias-for-card', { tail: true, limit: 1024 });
+  assert.equal(byAlias.ok, true);
+  assert.match(byAlias.text, /hello from the job/);
+  manager.dispose();
+});
+
+test('a silent job leaves the sidebar list but its card still answers', async () => {
+  const manager = new BackgroundSessions({ debug: () => {}, maxLogBytes: 4096 });
+  const fake = fakeExecution();
+  const job = manager.adopt({ process: fake.handle, command: 'true', cwd: tempHome });
+  fake.exit(0);
+  await pause(20);
+  assert.equal(manager.list().some((item) => item.id === job.id), false, 'silent job not listed');
+  const card = manager.card(job.id, { stateOnly: true });
+  assert.equal(card.ok, true);
+  assert.equal(card.job.status, 'exited');
+  manager.dispose();
+});
+
+test('two managers sharing a jobs directory do not erase each other records', async () => {
+  const home = fs.mkdtempSync(path.join(tempHome, 'shared-index-'));
+  const previousHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  const a = new BackgroundSessions({ debug: () => {}, maxLogBytes: 4096 });
+  const b = new BackgroundSessions({ debug: () => {}, maxLogBytes: 4096 });
+  try {
+    // b loaded the index before a created anything, exactly the race between
+    // two DSH hosts (or an agent runtime and the Web host).
+    const first = fakeExecution();
+    const second = fakeExecution();
+    const jobA = a.adopt({ process: first.handle, command: 'echo a', cwd: home });
+    assert.ok(b.list().some((job) => job.id === jobA.id), 'a row added by another manager becomes visible');
+    const jobB = b.adopt({ process: second.handle, command: 'echo b', cwd: home });
+    const file = path.join(home, 'shell-switch-jobs', 'index.json');
+    let ids = JSON.parse(fs.readFileSync(file, 'utf8')).jobs.map((job) => job.id);
+    assert.ok(ids.includes(jobA.id), 'first manager record is kept');
+    assert.ok(ids.includes(jobB.id), 'second manager record is added');
+
+    // The first manager finishes and drops its silent job. The second manager
+    // still has a stale copy of that row; its next save must not resurrect it.
+    first.exit(0);
+    await pause(20);
+    assert.equal(a.remove(jobA.id).ok, true);
+    b.save();
+    ids = JSON.parse(fs.readFileSync(file, 'utf8')).jobs.map((job) => job.id);
+    assert.equal(ids.includes(jobA.id), false, 'removed row is not resurrected');
+    assert.ok(ids.includes(jobB.id));
+    second.exit(0);
+    await pause(20);
+    b.dispose();
+  } finally {
+    a.dispose();
+    process.env.DSH_HOME = previousHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a live job owned by another host is not rewritten as orphan', async () => {
+  const home = fs.mkdtempSync(path.join(tempHome, 'foreign-owner-'));
+  const previousHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  const owner = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
+  try {
+    const dir = path.join(home, 'shell-switch-jobs');
+    fs.mkdirSync(dir, { recursive: true });
+    const logPath = path.join(dir, 'bg-foreign.log');
+    fs.writeFileSync(logPath, 'running\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'index.json'), JSON.stringify({
+      version: 1,
+      jobs: [{
+        id: 'bg-foreign', kind: 'bg', label: 'foreign', command: 'echo foreign',
+        cwd: home, sessionId: '', sessionCwd: home, ownerPid: owner.pid, pid: process.pid,
+        logPath, startedAt: Date.now(), status: 'running', bytes: 8,
+      }],
+    }), 'utf8');
+    const manager = new BackgroundSessions({ debug: () => {}, maxLogBytes: 4096 });
+    try {
+      assert.equal(manager.jobs.get('bg-foreign')?.status, 'running');
+    } finally {
+      manager.dispose();
+    }
+  } finally {
+    owner.kill();
+    process.env.DSH_HOME = previousHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('old embedded versions are pruned while active and rollback copies stay', () => {
+  const root = path.join(tempHome, 'embedded-niubash');
+  const exe = process.platform === 'win32' ? 'niu.exe' : 'niu';
+  for (const version of ['1.0.0', '1.1.0', '1.2.0']) {
+    const dir = path.join(root, `v${version}`);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, exe), '');
+  }
+  fs.writeFileSync(path.join(root, 'current'), '1.2.0');
+  const removed = cleanupOldEmbeddedVersions(1);
+  assert.equal(removed, 1);
+  assert.equal(fs.existsSync(path.join(root, 'v1.0.0')), false);
+  assert.equal(fs.existsSync(path.join(root, 'v1.1.0')), true);
+  assert.equal(fs.existsSync(path.join(root, 'v1.2.0')), true);
+});

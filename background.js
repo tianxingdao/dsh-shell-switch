@@ -55,6 +55,26 @@ const SWEEP_MS = 4000;
  */
 const RETIRED_LIMIT = 200;
 /**
+ * Final-output snapshot kept for a conversation card after its job leaves the
+ * sidebar list (quick/silent jobs or an explicit cleanup). Bounded in memory;
+ * the browser keeps a copy too, so sidebar cleanup cannot erase the card.
+ */
+const CARD_SNAPSHOT_BYTES = 64 * 1024;
+const CARD_ARCHIVE_LIMIT = 128;
+const CARD_ARCHIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/**
+ * Age before an unreferenced artifact in the jobs directory is treated as
+ * junk. A whole hour protects a live job from another host sharing the same
+ * DSH_HOME while its record is briefly missing from index.json.
+ */
+const ORPHAN_ARTIFACT_MIN_AGE_MS = 60 * 60 * 1000;
+/** How often an idle manager revisits the jobs directory for old junk. */
+const ORPHAN_SCAN_INTERVAL_MS = 30 * 60 * 1000;
+const JOB_ARTIFACT_RE = /\.(?:log|sh|ps1|cmd|pid)$/i;
+/** Cross-process guard for the shared jobs index (saves read-merge-write). */
+const INDEX_LOCK_STALE_MS = 5_000;
+const INDEX_LOCK_WAIT_MS = 10_000;
+/**
  * How often an adopted (promoted) job copies its process's output ring into the
  * job log. A foreground call's output is served from memory by the subprocess
  * service, and the panel and `bg_output` read the log file, so the two are
@@ -66,6 +86,29 @@ const MIRROR_MS = 500;
 function jobsDir() {
   const home = process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
   return path.join(home, 'shell-switch-jobs');
+}
+
+/** The files owned by one job: its log and shell launcher companions. */
+function jobArtifactPaths(logPath) {
+  if (typeof logPath !== 'string' || logPath.length === 0) return [];
+  const base = logPath.replace(/\.log$/i, '');
+  return [logPath, `${base}.sh`, `${base}.ps1`, `${base}.cmd`, `${base}.pid`];
+}
+
+/** Delete one job's log and launcher companions; missing files are ignored. */
+function removeJobArtifacts(logPath) {
+  for (const artifact of jobArtifactPaths(logPath)) {
+    try { fs.unlinkSync(artifact); } catch { /* already gone */ }
+  }
+}
+
+/** Remove only the shell launcher scripts/pid, keeping the log itself. */
+function removeJobSidecars(logPath) {
+  if (typeof logPath !== 'string' || logPath.length === 0) return;
+  const base = logPath.replace(/\.log$/i, '');
+  for (const ext of ['.sh', '.ps1', '.cmd', '.pid']) {
+    try { fs.unlinkSync(`${base}${ext}`); } catch { /* already gone */ }
+  }
 }
 
 /** The index file backing the manager. */
@@ -92,6 +135,52 @@ function pidAlive(pid) {
     return true;
   } catch (error) {
     return error?.code === 'EPERM';
+  }
+}
+
+/**
+ * Another DSH host (a second profile/agent runtime) shares the same jobs
+ * directory. A cross-process lock keeps its read-merge-write of index.json
+ * from racing ours; the critical section is one synchronous file read/write.
+ * @template T
+ * @param {() => T} fn - the critical section.
+ * @returns {T} its result.
+ */
+function withIndexLock(fn) {
+  const lock = `${indexFile()}.lock`;
+  const startedAt = Date.now();
+  let fd;
+  for (;;) {
+    try {
+      fd = fs.openSync(lock, 'wx');
+      break;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs > INDEX_LOCK_STALE_MS) {
+          fs.unlinkSync(lock);
+          continue;
+        }
+      } catch { /* owner released it between the two calls */ }
+      if (Date.now() - startedAt > INDEX_LOCK_WAIT_MS) throw new Error('jobs index lock wait timed out');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { fs.closeSync(fd); } catch { /* already closed */ }
+    try { fs.unlinkSync(lock); } catch { /* already released */ }
+  }
+}
+
+/** Parse index.json into its valid list, tolerating a missing/corrupt file. */
+function readIndexList() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(indexFile(), 'utf8'));
+    return Array.isArray(parsed?.jobs) ? parsed.jobs : [];
+  } catch {
+    return [];
   }
 }
 
@@ -381,6 +470,25 @@ function readLogAt(file, offset, limit) {
   }
 }
 
+/** Read the newest tail of one log, capped at `limit` bytes. */
+function readLogTailAt(file, limit) {
+  let stat;
+  try {
+    stat = fs.statSync(file);
+  } catch {
+    return { text: '', offset: 0, size: 0, eof: true, truncated: false };
+  }
+  const want = Math.max(1, Math.min(Number.isFinite(limit) ? limit : 64 * 1024, 256 * 1024));
+  const start = Math.max(0, stat.size - want);
+  const read = readLogAt(file, start, want);
+  let text = read.text;
+  if (start > 0) {
+    const newline = text.indexOf('\n');
+    if (newline >= 0) text = text.slice(newline + 1);
+  }
+  return { ...read, text, truncated: start > 0 };
+}
+
 /**
  * The detached-process manager.
  *
@@ -410,6 +518,13 @@ export class BackgroundSessions {
     this.debug = options.debug ?? (() => {});
     /** @type {Map<string, object>} jobId → record */
     this.jobs = new Map();
+    /**
+     * The index as this manager last saw it (id → serialized record). A save
+     * compares against this snapshot so only our own changes are written:
+     * rows added by another DSH host are preserved, and rows it removed are
+     * not resurrected by our stale copy.
+     */
+    this.lastSaved = new Map();
     /** @type {Map<string, ReturnType<typeof setInterval>>} adopted jobId → log mirror timer */
     this.mirrors = new Map();
     /**
@@ -436,7 +551,16 @@ export class BackgroundSessions {
      * exists only so an id still held by a model or a UI can be answered.
      */
     this.retired = new Map();
+    /**
+     * Conversation-card snapshots of jobs that left the job list. Bounded in
+     * memory, keyed by manager job id, with aliases for every public id.
+     * @type {Map<string, {job: object, text: string, truncated: boolean, epoch: number, at: number}>}
+     */
+    this.cardArchive = new Map();
+    /** @type {Map<string, string>} public id → manager id in cardArchive */
+    this.cardAliases = new Map();
     this.sweep = undefined;
+    this.orphanTimer = undefined;
     this.load();
   }
 
@@ -463,12 +587,27 @@ export class BackgroundSessions {
       return;
     }
     const list = Array.isArray(parsed?.jobs) ? parsed.jobs : [];
+    // Snapshot the disk state before reconciling it; save() merges only the
+    // records that changed during this load (or were added/removed locally).
+    this.lastSaved = new Map();
+    for (const raw of list) {
+      if (raw !== null && typeof raw === 'object' && typeof raw.id === 'string') {
+        this.lastSaved.set(raw.id, JSON.stringify(raw));
+      }
+    }
     let changed = false;
     for (const raw of list) {
       if (raw === null || typeof raw !== 'object' || typeof raw.id !== 'string') continue;
       const record = { ...raw };
       if (record.status === 'running' || record.status === 'stopping') {
-        if (record.promoted === true) {
+        // A record owned by another live DSH host is that host's to reconcile.
+        // Marking it `orphan` here would overwrite its live status on save.
+        const foreignOwnerAlive = Number.isInteger(record.ownerPid)
+          && record.ownerPid !== process.pid
+          && pidAlive(record.ownerPid);
+        if (foreignOwnerAlive) {
+          // keep the owner's status as-is; it will update the index itself
+        } else if (record.promoted === true) {
           // A promoted job rides on a process owned by DSH's managed subprocess
           // service, and that service terminates everything it owns when the
           // host exits. Nothing is left to watch after a restart, and there is
@@ -509,7 +648,22 @@ export class BackgroundSessions {
     }
     this.syncLogSizes();
     this.prune();
+    for (const record of this.jobs.values()) {
+      if (this.trimLogToCap(record)) changed = true;
+    }
+    this.cleanupOrphanArtifacts();
     if (changed) this.save();
+    this.ensureOrphanTimer();
+  }
+
+  /** Periodically remove old unreferenced job artifacts on an idle manager. */
+  ensureOrphanTimer() {
+    if (this.orphanTimer !== undefined) return;
+    this.orphanTimer = setInterval(() => {
+      this.cleanupOrphanArtifacts();
+      this.pruneCardArchive();
+    }, ORPHAN_SCAN_INTERVAL_MS);
+    this.orphanTimer.unref?.();
   }
 
   /**
@@ -544,6 +698,45 @@ export class BackgroundSessions {
     }
   }
 
+  /**
+   * Pull in rows another DSH host added or changed since our last snapshot,
+   * without touching our own unsaved changes. Read APIs call this first so a
+   * job started by another host is visible to the panel and its card even
+   * before this manager writes the index again.
+   */
+  refreshFromDisk() {
+    const disk = new Map();
+    for (const record of readIndexList()) {
+      if (record !== null && typeof record === 'object' && typeof record.id === 'string') {
+        disk.set(record.id, record);
+      }
+    }
+    for (const [id, record] of [...this.jobs]) {
+      const last = this.lastSaved.get(id);
+      if (!disk.has(id) && last !== undefined && last === JSON.stringify(record)) {
+        // Another host removed this unchanged row (cleanup/retention).
+        this.jobs.delete(id);
+        this.forgetAliases(id);
+      }
+    }
+    for (const [id, record] of disk) {
+      const current = this.jobs.get(id);
+      const diskJson = JSON.stringify(record);
+      if (current === undefined) {
+        const copy = { ...record };
+        this.jobs.set(id, copy);
+        this.restoreRegistryIds(copy);
+        this.lastSaved.set(id, diskJson);
+      } else if (this.lastSaved.get(id) === JSON.stringify(current)
+        && this.lastSaved.get(id) !== diskJson) {
+        const copy = { ...record };
+        this.jobs.set(id, copy);
+        this.restoreRegistryIds(copy);
+        this.lastSaved.set(id, JSON.stringify(copy));
+      }
+    }
+  }
+
   /** Size of one job's log file on disk; a missing file counts as zero. */
   logSize(record) {
     try {
@@ -566,11 +759,8 @@ export class BackgroundSessions {
     const size = this.logSize(record);
     record.bytes = size;
     if (size > 0) return false;
-    try {
-      fs.unlinkSync(record.logPath);
-    } catch {
-      // already gone
-    }
+    this.rememberCard(record);
+    removeJobArtifacts(record.logPath);
     const snapshot = this.public(record);
     snapshot.logPath = '';
     this.jobs.delete(record.id);
@@ -589,10 +779,53 @@ export class BackgroundSessions {
     this.ensureDir();
     const file = indexFile();
     const tmp = `${file}.tmp`;
-    const payload = { version: 1, jobs: [...this.jobs.values()] };
     try {
-      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
-      fs.renameSync(tmp, file);
+      withIndexLock(() => {
+        const disk = new Map();
+        for (const record of readIndexList()) {
+          if (record !== null && typeof record === 'object' && typeof record.id === 'string') {
+            disk.set(record.id, record);
+          }
+        }
+        const merged = new Map(disk);
+        const local = this.jobs;
+        const last = this.lastSaved;
+        // Records this manager deliberately removed (cleanup, prune, forget).
+        for (const id of last.keys()) {
+          if (!local.has(id)) merged.delete(id);
+        }
+        // Records this manager created or changed since its last snapshot.
+        for (const [id, record] of local) {
+          const now = JSON.stringify(record);
+          if (!last.has(id) || last.get(id) !== now) {
+            merged.set(id, record);
+          } else if (!merged.has(id)) {
+            // Another host removed this unchanged record; converge instead of
+            // resurrecting it from our stale in-memory copy.
+            local.delete(id);
+            this.forgetAliases(id);
+          }
+        }
+        // Bring in rows another host added or updated (for the panel/tools).
+        for (const [id, record] of merged) {
+          const current = local.get(id);
+          if (current === undefined) {
+            local.set(id, record);
+            this.restoreRegistryIds(record);
+          } else if (JSON.stringify(current) === last.get(id)
+            && JSON.stringify(current) !== JSON.stringify(record)) {
+            local.set(id, record);
+            this.restoreRegistryIds(record);
+          }
+        }
+        // Snapshot precisely what was written.
+        const nextLast = new Map();
+        for (const [id, record] of merged) nextLast.set(id, JSON.stringify(record));
+        const payload = { version: 1, jobs: [...merged.values()] };
+        fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
+        fs.renameSync(tmp, file);
+        this.lastSaved = nextLast;
+      });
     } catch (error) {
       this.debug(`save failed: ${String(error)}`);
     }
@@ -605,11 +838,8 @@ export class BackgroundSessions {
       .sort((a, b) => (a.endedAt ?? a.startedAt ?? 0) - (b.endedAt ?? b.startedAt ?? 0));
     while (this.jobs.size > this.maxJobs && settled.length > 0) {
       const victim = settled.shift();
-      try {
-        fs.unlinkSync(victim.logPath);
-      } catch {
-        // already gone
-      }
+      this.rememberCard(victim);
+      removeJobArtifacts(victim.logPath);
       this.jobs.delete(victim.id);
       this.forgetAliases(victim.id);
     }
@@ -622,17 +852,15 @@ export class BackgroundSessions {
    * @returns {number} how many jobs were deleted.
    */
   applyAutoCleanup() {
+    this.refreshFromDisk();
     if (!this.autoCleanup) return 0;
     const stopped = [...this.jobs.values()]
       .filter((job) => job.status !== 'running' && job.status !== 'stopping' && job.status !== 'orphan')
       .sort((a, b) => (b.endedAt ?? b.startedAt ?? 0) - (a.endedAt ?? a.startedAt ?? 0));
     let removed = 0;
     for (const victim of stopped.slice(this.autoCleanupKeep)) {
-      try {
-        fs.unlinkSync(victim.logPath);
-      } catch {
-        // already gone
-      }
+      this.rememberCard(victim);
+      removeJobArtifacts(victim.logPath);
       this.jobs.delete(victim.id);
       this.forgetAliases(victim.id);
       removed += 1;
@@ -648,15 +876,13 @@ export class BackgroundSessions {
    * @returns {number} how many jobs were deleted.
    */
   removeStopped(sessionId) {
+    this.refreshFromDisk();
     let removed = 0;
     for (const [id, job] of [...this.jobs.entries()]) {
       if (job.status === 'running' || job.status === 'stopping' || job.status === 'orphan') continue;
       if (sessionId !== undefined && job.sessionId !== sessionId) continue;
-      try {
-        fs.unlinkSync(job.logPath);
-      } catch {
-        // already gone
-      }
+      this.rememberCard(job);
+      removeJobArtifacts(job.logPath);
       this.jobs.delete(id);
       this.forgetAliases(id);
       removed += 1;
@@ -810,6 +1036,9 @@ export class BackgroundSessions {
     const record = {
       id,
       kind: 'bg',
+      // Which DSH host owns this live job. A manager in another host reads it
+      // for the shared panel but must not overwrite its live status.
+      ownerPid: process.pid,
       // A job label is one line: a promoted command can be multi-line, and the
       // panel (and a model reading bg_list) should not get a paragraph.
       label: String(input.label ?? input.command ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) || id,
@@ -862,7 +1091,7 @@ export class BackgroundSessions {
       job.status = 'failed';
       job.error = String(error?.message ?? error);
       job.endedAt = Date.now();
-      if (!this.retireSilent(job)) job.bytes = this.logSize(job);
+      this.settleLog(job);
       this.save();
     });
     // For PowerShell the launcher cmd exits almost immediately with 0 — that is
@@ -887,7 +1116,7 @@ export class BackgroundSessions {
         // A command that stopped without producing any output is not kept:
         // it is retired from the index/list right here (the panel must not
         // accumulate silent one-shot commands).
-        if (!this.retireSilent(job)) job.bytes = this.logSize(job);
+        this.settleLog(job);
         this.save();
       });
     }
@@ -936,6 +1165,7 @@ export class BackgroundSessions {
     const record = {
       id,
       kind: 'bg',
+      ownerPid: process.pid,
       // `promoted` marks a job this manager did not spawn. `adopted` in the
       // public view already means "survived a restart", so the two are kept
       // apart on purpose.
@@ -990,6 +1220,7 @@ export class BackgroundSessions {
       try {
         fs.appendFileSync(job.logPath, text, 'utf8');
         job.bytes = (job.bytes ?? 0) + Buffer.byteLength(text);
+        if (job.bytes > this.maxLogBytes) this.trimLogToCap(job);
       } catch (error) {
         this.debug(`adopt ${id}: log append failed: ${String(error)}`);
       }
@@ -1019,7 +1250,7 @@ export class BackgroundSessions {
       job.signal = signal ?? job.signal ?? null;
       if (error !== undefined) job.error = error;
       job.endedAt = job.endedAt ?? Date.now();
-      if (!this.retireSilent(job)) job.bytes = this.logSize(job);
+      this.settleLog(job);
       this.save();
     };
     Promise.resolve(input.process?.done).then(
@@ -1037,6 +1268,7 @@ export class BackgroundSessions {
       let changed = false;
       let running = 0;
       for (const job of this.jobs.values()) {
+        if (this.trimLogToCap(job)) changed = true;
         if (job.status === 'running') {
           running += 1;
           try {
@@ -1063,13 +1295,13 @@ export class BackgroundSessions {
             job.status = 'exited';
             job.endedAt = job.endedAt ?? Date.now();
             changed = true;
-            if (!this.retireSilent(job)) job.bytes = this.logSize(job);
+            this.settleLog(job);
           }
         } else if (job.status === 'orphan' && !pidAlive(job.pid)) {
           job.status = 'exited';
           job.endedAt = job.endedAt ?? Date.now();
           changed = true;
-          if (!this.retireSilent(job)) job.bytes = this.logSize(job);
+          this.settleLog(job);
         }
       }
       if (changed) this.save();
@@ -1152,12 +1384,222 @@ export class BackgroundSessions {
 
   /** One job's public snapshot, or undefined. */
   get(id) {
+    this.refreshFromDisk();
     const resolved = this.resolveId(id);
     const record = this.jobs.get(resolved);
     if (record !== undefined) return this.public(record);
     // A silent job retired on settlement is still answerable for a short while,
     // so `bg_output` on the id it handed out says "finished", not "no such job".
     return this.retired.get(resolved);
+  }
+
+  /**
+   * Finalize a job's log: retire it when it produced nothing, otherwise cap
+   * the file and refresh its byte count. Launcher scripts are no longer
+   * needed once the process settled.
+   * @param {object} record - the job record.
+   */
+  settleLog(record) {
+    if (this.retireSilent(record)) return;
+    this.trimLogToCap(record);
+    removeJobSidecars(record.logPath);
+    record.bytes = this.logSize(record);
+  }
+
+  /**
+   * Keep a log under `maxLogBytes` by rewriting it in place with its newest
+   * half. In-place rewriting keeps the detached child's append handle valid on
+   * Windows; the epoch lets readers notice the retained head moved.
+   * @param {object} record - a job record with a logPath.
+   * @returns {boolean} true when the log was trimmed.
+   */
+  trimLogToCap(record) {
+    if (record === null || typeof record !== 'object' || typeof record.logPath !== 'string') return false;
+    let size;
+    try {
+      size = fs.statSync(record.logPath).size;
+    } catch {
+      return false;
+    }
+    if (size <= this.maxLogBytes) return false;
+    const keep = Math.max(1024, Math.min(Math.floor(this.maxLogBytes / 2), size));
+    try {
+      const src = fs.openSync(record.logPath, 'r');
+      const buf = Buffer.alloc(keep);
+      try {
+        fs.readSync(src, buf, 0, keep, size - keep);
+      } finally {
+        fs.closeSync(src);
+      }
+      let text = decodeLogBuffer(buf, false);
+      const newline = text.indexOf('\n');
+      if (newline >= 0) text = text.slice(newline + 1);
+      const data = Buffer.from(text, 'utf8');
+      const dst = fs.openSync(record.logPath, 'r+');
+      try {
+        fs.writeSync(dst, data, 0, data.length, 0);
+        fs.ftruncateSync(dst, data.length);
+      } finally {
+        fs.closeSync(dst);
+      }
+      record.logEpoch = (Number.isFinite(record.logEpoch) ? record.logEpoch : 0) + 1;
+      record.bytes = data.length;
+      return true;
+    } catch (error) {
+      this.debug(`trim ${record.id ?? ''} failed: ${String(error)}`);
+      return false;
+    }
+  }
+
+  /**
+   * Delete job artifacts in the jobs directory that no current record owns:
+   * logs left by older versions or removed records, plus launcher sidecars.
+   * Recent files are spared so a concurrently starting host is not disturbed.
+   * @param {{minAgeMs?: number, now?: number}} [options] - age guard and clock.
+   * @returns {number} how many files were removed.
+   */
+  cleanupOrphanArtifacts(options = {}) {
+    const minAgeMs = Number.isFinite(options.minAgeMs) ? Math.max(0, options.minAgeMs) : ORPHAN_ARTIFACT_MIN_AGE_MS;
+    const now = Number.isFinite(options.now) ? options.now : Date.now();
+    this.ensureDir();
+    const referenced = new Set();
+    for (const record of this.jobs.values()) {
+      for (const artifact of jobArtifactPaths(record.logPath)) {
+        referenced.add(path.resolve(artifact));
+      }
+    }
+    let entries;
+    try {
+      entries = fs.readdirSync(jobsDir(), { withFileTypes: true });
+    } catch {
+      return 0;
+    }
+    let removed = 0;
+    for (const entry of entries) {
+      if (!entry.isFile() || !JOB_ARTIFACT_RE.test(entry.name)) continue;
+      const file = path.join(jobsDir(), entry.name);
+      if (referenced.has(path.resolve(file))) continue;
+      try {
+        if (minAgeMs > 0 && now - fs.statSync(file).mtimeMs < minAgeMs) continue;
+        fs.unlinkSync(file);
+        removed += 1;
+      } catch {
+        // raced with another cleanup or the file vanished; ignore
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * Remember a settled job's metadata and final output tail for its
+   * conversation card, before the job leaves the list or its log is deleted.
+   * @param {object} record - any job record with a public view.
+   */
+  rememberCard(record) {
+    if (record === null || typeof record !== 'object') return;
+    const jobId = typeof record.id === 'string' ? record.id : '';
+    if (jobId === '') return;
+    let job;
+    try {
+      job = this.public(record);
+    } catch {
+      return;
+    }
+    const tail = readLogTailAt(record.logPath, CARD_SNAPSHOT_BYTES);
+    const snapshot = {
+      job,
+      text: tail.text,
+      truncated: tail.truncated === true,
+      epoch: Number.isFinite(record.logEpoch) ? record.logEpoch : 0,
+      at: Date.now(),
+    };
+    this.cardArchive.delete(jobId);
+    this.cardArchive.set(jobId, snapshot);
+    const ids = new Set([jobId, ...(Array.isArray(record.registryIds) ? record.registryIds : [])]);
+    if (typeof job.id === 'string') ids.add(job.id);
+    for (const id of ids) {
+      if (typeof id === 'string' && id.length > 0 && id !== jobId) this.cardAliases.set(id, jobId);
+    }
+    this.pruneCardArchive();
+  }
+
+  /** Drop expired/excess card snapshots and aliases whose target is gone. */
+  pruneCardArchive(now = Date.now()) {
+    for (const [key, snapshot] of this.cardArchive) {
+      if (now - snapshot.at > CARD_ARCHIVE_TTL_MS) this.cardArchive.delete(key);
+    }
+    if (this.cardArchive.size > CARD_ARCHIVE_LIMIT) {
+      const oldest = [...this.cardArchive.entries()]
+        .sort((a, b) => a[1].at - b[1].at)
+        .slice(0, this.cardArchive.size - CARD_ARCHIVE_LIMIT);
+      for (const [key] of oldest) this.cardArchive.delete(key);
+    }
+    if (this.cardAliases.size > 0) {
+      for (const [alias, primary] of this.cardAliases) {
+        if (!this.cardArchive.has(primary)) this.cardAliases.delete(alias);
+      }
+    }
+  }
+
+  /**
+   * Read one conversation card's job state and log. Unlike {@link list}, this
+   * also answers for silent jobs and for jobs removed from the sidebar (as
+   * long as their bounded card snapshot is still remembered).
+   * @param {string} id - job id the card was given.
+   * @param {{offset?: number, limit?: number, epoch?: number, tail?: boolean, stateOnly?: boolean}} [options] - read options.
+   * @returns {object} `{ok, job, text, offset, size, eof, epoch, reset, truncated}` or an error.
+   */
+  card(id, options = {}) {
+    this.pruneCardArchive();
+    this.refreshFromDisk();
+    const rawId = String(id ?? '');
+    if (rawId.length === 0) return { ok: false, error: 'no such job' };
+    const resolved = this.resolveId(rawId);
+    const record = this.jobs.get(resolved);
+    if (record !== undefined) {
+      this.trimLogToCap(record);
+      const job = this.public(record);
+      if (options.stateOnly === true) return { ok: true, job };
+      const epoch = Number.isFinite(record.logEpoch) ? record.logEpoch : 0;
+      if (options.tail === true) {
+        const read = readLogTailAt(record.logPath, Math.min(Number(options.limit) || 64 * 1024, 64 * 1024));
+        return { ok: true, job, ...read, epoch, reset: false };
+      }
+      const size = this.logSize(record);
+      let offset = Number.isFinite(options.offset) ? Math.max(0, options.offset) : 0;
+      let reset = false;
+      if (Number.isFinite(options.epoch) && options.epoch !== epoch) { offset = 0; reset = true; }
+      if (offset > size) { offset = 0; reset = true; }
+      const read = readLogAt(record.logPath, offset, Math.min(Number(options.limit) || 64 * 1024, 64 * 1024));
+      const running = record.status === 'running' || record.status === 'stopping' || record.status === 'orphan';
+      return { ok: true, job, ...read, eof: read.eof && !running, epoch, reset, truncated: false };
+    }
+    const silent = this.retired.get(resolved) ?? this.retired.get(rawId);
+    if (silent !== undefined) {
+      if (options.stateOnly === true) return { ok: true, job: silent };
+      return { ok: true, job: silent, text: '', offset: 0, size: 0, eof: true, epoch: 0, reset: false, truncated: false };
+    }
+    const archiveKey = [rawId, resolved, this.cardAliases.get(rawId), this.cardAliases.get(resolved)]
+      .find((key) => typeof key === 'string' && this.cardArchive.has(key));
+    const snapshot = archiveKey === undefined ? undefined : this.cardArchive.get(archiveKey);
+    if (snapshot !== undefined) {
+      if (options.stateOnly === true) return { ok: true, job: snapshot.job };
+      const size = Buffer.byteLength(snapshot.text ?? '', 'utf8');
+      const epochChanged = Number.isFinite(options.epoch) && options.epoch !== snapshot.epoch;
+      const reset = (Number.isFinite(options.offset) && options.offset > 0) || epochChanged;
+      return {
+        ok: true,
+        job: snapshot.job,
+        text: snapshot.text ?? '',
+        offset: size,
+        size,
+        eof: true,
+        epoch: snapshot.epoch,
+        reset,
+        truncated: snapshot.truncated === true,
+      };
+    }
+    return { ok: false, error: `no such job: ${rawId}` };
   }
 
   /**
@@ -1215,6 +1657,7 @@ export class BackgroundSessions {
    * @returns {object[]} public snapshots.
    */
   list(sessionId) {
+    this.refreshFromDisk();
     const all = [...this.jobs.values()]
       .filter((job) => sessionId === undefined || job.sessionId === sessionId)
       .map((job) => this.public(job));
@@ -1255,7 +1698,8 @@ export class BackgroundSessions {
    * @param {number} [limit] - max bytes this read.
    * @returns {{ok: boolean, error?: string, status?: string, text?: string, offset?: number, size?: number, eof?: boolean}} read result.
    */
-  read(id, offset, limit) {
+  read(id, offset, limit, epoch) {
+    this.refreshFromDisk();
     const resolved = this.resolveId(id);
     const record = this.jobs.get(resolved);
     if (record === undefined) {
@@ -1263,17 +1707,26 @@ export class BackgroundSessions {
       if (silent === undefined) return { ok: false, error: `no such job: ${id}` };
       // The job stopped without a single log byte. There is nothing left to
       // read, and it is certainly at EOF.
-      return { ok: true, status: silent.status, text: '', offset: 0, size: 0, eof: true };
+      return { ok: true, status: silent.status, text: '', offset: 0, size: 0, eof: true, epoch: 0, reset: false };
     }
     // Promoted jobs are mirrored on an interval; flush before reading so a read
     // reflects everything the process has produced by now.
     this.flushes.get(resolved)?.();
-    const read = readLogAt(record.logPath, offset, limit);
+    this.trimLogToCap(record);
+    const currentEpoch = Number.isFinite(record.logEpoch) ? record.logEpoch : 0;
+    const size = this.logSize(record);
+    let from = Number.isFinite(offset) ? Math.max(0, offset) : 0;
+    let reset = false;
+    if (Number.isFinite(epoch) && epoch !== currentEpoch) { from = 0; reset = true; }
+    if (from > size) { from = 0; reset = true; }
+    const read = readLogAt(record.logPath, from, limit);
     const running = record.status === 'running' || record.status === 'stopping' || record.status === 'orphan';
     return {
       ok: true,
       status: record.status,
       ...read,
+      epoch: currentEpoch,
+      reset,
       // "eof" means no more output is expected: the read caught the file end
       // AND the process is no longer producing.
       eof: read.eof && !running,
@@ -1290,6 +1743,7 @@ export class BackgroundSessions {
    * @returns {{ok: boolean, error?: string, job?: object, alreadyFinished?: boolean}} kill result.
    */
   kill(id, reason, source) {
+    this.refreshFromDisk();
     const resolved = this.resolveId(id);
     const live = this.jobs.get(resolved);
     if (live === undefined) {
@@ -1334,7 +1788,7 @@ export class BackgroundSessions {
     if (after !== undefined && after.status === 'stopping' && !pidAlive(after.pid)) {
       after.status = 'killed';
       after.endedAt = after.endedAt ?? Date.now();
-      if (!this.retireSilent(after)) after.bytes = this.logSize(after);
+      this.settleLog(after);
       this.save();
     }
     const current = this.jobs.get(resolved);
@@ -1343,6 +1797,7 @@ export class BackgroundSessions {
 
   /** Remove a settled job entirely (log file too). */
   remove(id) {
+    this.refreshFromDisk();
     const resolved = this.resolveId(id);
     const record = this.jobs.get(resolved);
     if (record === undefined) {
@@ -1355,11 +1810,8 @@ export class BackgroundSessions {
     if (record.status === 'running' || record.status === 'stopping' || record.status === 'orphan') {
       return { ok: false, error: 'job is still live; kill it first' };
     }
-    try {
-      fs.unlinkSync(record.logPath);
-    } catch {
-      // ignore
-    }
+    this.rememberCard(record);
+    removeJobArtifacts(record.logPath);
     this.jobs.delete(resolved);
     this.forgetAliases(resolved);
     this.save();
@@ -1405,37 +1857,40 @@ export class BackgroundSessions {
       if (text.length > 0) wanted.add(text);
     }
     if (wanted.size === 0) return 0;
-    let parsed;
-    try {
-      parsed = JSON.parse(fs.readFileSync(indexFile(), 'utf8'));
-    } catch {
-      return 0;
-    }
-    const list = Array.isArray(parsed?.jobs) ? parsed.jobs : [];
-    const kept = [];
     let removed = 0;
-    for (const record of list) {
-      const recordIds = [record?.id, ...Array.isArray(record?.registryIds) ? record.registryIds : []]
-        .map((id) => String(id ?? ''));
-      const live = record?.status === 'running' || record?.status === 'stopping' || record?.status === 'orphan';
-      if (!live && recordIds.some((id) => id.length > 0 && wanted.has(id))) {
-        try {
-          if (typeof record.logPath === 'string') fs.unlinkSync(record.logPath);
-        } catch {
-          // already gone
-        }
-        removed += 1;
-      } else {
-        kept.push(record);
-      }
-    }
-    if (removed === 0) return 0;
     try {
       this.ensureDir();
-      const file = indexFile();
-      const tmp = `${file}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ version: 1, jobs: kept }, null, 2), 'utf8');
-      fs.renameSync(tmp, file);
+      withIndexLock(() => {
+        let parsed;
+        try {
+          parsed = JSON.parse(fs.readFileSync(indexFile(), 'utf8'));
+        } catch {
+          return;
+        }
+        const list = Array.isArray(parsed?.jobs) ? parsed.jobs : [];
+        const kept = [];
+        for (const record of list) {
+          const recordIds = [record?.id, ...Array.isArray(record?.registryIds) ? record.registryIds : []]
+            .map((id) => String(id ?? ''));
+          const live = record?.status === 'running' || record?.status === 'stopping' || record?.status === 'orphan';
+          if (!live && recordIds.some((id) => id.length > 0 && wanted.has(id))) {
+            this.rememberCard(record);
+            removeJobArtifacts(record.logPath);
+            if (typeof record?.id === 'string') {
+              this.jobs.delete(record.id);
+              this.forgetAliases(record.id);
+            }
+            removed += 1;
+          } else {
+            kept.push(record);
+          }
+        }
+        if (removed === 0) return;
+        const file = indexFile();
+        const tmp = `${file}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify({ version: 1, jobs: kept }, null, 2), 'utf8');
+        fs.renameSync(tmp, file);
+      });
     } catch (error) {
       this.debug(`forget stored failed: ${String(error)}`);
     }
@@ -1450,11 +1905,17 @@ export class BackgroundSessions {
     }
     for (const timer of this.mirrors.values()) clearInterval(timer);
     this.mirrors.clear();
+    if (this.orphanTimer !== undefined) {
+      clearInterval(this.orphanTimer);
+      this.orphanTimer = undefined;
+    }
     this.flushes.clear();
     // The handles themselves are owned by the subprocess service, which
     // terminates its own on host exit; this only drops our references.
     this.handles.clear();
     this.retired.clear();
+    this.cardArchive.clear();
+    this.cardAliases.clear();
     this.aliases.clear();
     this.externalIds.clear();
   }

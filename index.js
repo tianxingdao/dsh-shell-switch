@@ -43,6 +43,8 @@ import { BackgroundSessions, DEFAULT_MAX_JOBS, DEFAULT_MAX_LOG_BYTES, DEFAULT_AU
 import { buildBackgroundTools } from './background-tools.js';
 import { BackgroundJobBridge, DEFAULT_OFFICIAL_RETAIN, normalizeOfficialRetain } from './background-jobs.js';
 import { augmentAclFailure } from './acl-hint.js';
+import { appendDebugLog } from './debug-log.js';
+import { ForegroundLive } from './foreground-live.js';
 import { installTerminalIntegration, terminalPathForShell } from './terminal.js';
 import {
   assetFor as embeddedAssetFor,
@@ -63,6 +65,7 @@ import {
   EMBEDDED_SOURCES,
   embeddedSourceEndpoints,
   normalizeEmbeddedSource,
+  cleanupOldEmbeddedVersions,
 } from './embedded.js';
 
 const API = '/api/dsh-shell-switch';
@@ -268,14 +271,10 @@ export const Config = z.object({
 
 /** Append one line to a debug log; diagnostics must never break activation. */
 function debug(...parts) {
-  try {
-    const line = `${new Date().toISOString()} [${process.pid}] ${parts
-      .map((part) => (typeof part === 'string' ? part : JSON.stringify(part)))
-      .join(' ')}\n`;
-    fs.appendFileSync(path.join(os.tmpdir(), 'dsh-shell-switch-debug.log'), line, 'utf8');
-  } catch {
-    // ignore
-  }
+  const line = `${new Date().toISOString()} [${process.pid}] ${parts
+    .map((part) => (typeof part === 'string' ? part : JSON.stringify(part)))
+    .join(' ')}\n`;
+  appendDebugLog(line);
 }
 
 /** Read a config value that may be a plain value or a schemastery Volatile cell. */
@@ -1737,6 +1736,13 @@ async function resolveShellArgv(config, command, workdir, dshEnv = {}) {
  */
 let ShellSwitchExecutor = null;
 
+/**
+ * Live output of running foreground bash calls, keyed by the chat row's tool
+ * call id. The card polls `/live?callId=…` while the command runs; entries are
+ * removed as soon as the execution settles or is promoted.
+ */
+const foregroundLive = new ForegroundLive();
+
 /** Sentinel the preparation race resolves with when the deadline passes first. */
 const EXPIRED_BEFORE_START = Symbol('dsh-shell-switch:expired-before-start');
 
@@ -2036,6 +2042,22 @@ async function shellSwitchExecutor() {
             forward: promote.detach,
           })
           : started.execution;
+      // Mirror the observed output while the command runs, keyed by the tool
+      // call the card shows. A call that cannot be matched (for example a
+      // synthetic execution) simply gets no live preview.
+      if (started.expired !== true) {
+        try {
+          foregroundLive.attach({
+            owner: String(this.ownerAgent?.id ?? ''),
+            command: spec.command,
+            cwd: spec.workdir,
+            shellLabel: String(shell?.label ?? ''),
+            handle,
+          });
+        } catch (error) {
+          debug('live-output-failed', String(error?.message ?? error));
+        }
+      }
       return SandboxBashExecutor.decorateResult(handle, map, mapError);
     }
 
@@ -2766,6 +2788,11 @@ function registerRoutes(ctx, config) {
           if (patch.embeddedSource !== undefined) embeddedUpdateState = { status: 'unknown', at: Date.now() };
           return json(res, 200, await statePayload(ctx, config, false, false, true));
         }
+        if (req.method === 'GET' && tail === '/live') {
+          const live = foregroundLive.snapshot(url.searchParams.get('callId') ?? '');
+          if (live === undefined) return json(res, 404, { ok: false, error: 'no live output for this call' });
+          return json(res, 200, { ok: true, ...live });
+        }
         if (backgroundSessions === null) {
           return json(res, 404, { ok: false, error: 'background sessions are disabled' });
         }
@@ -2780,9 +2807,36 @@ function registerRoutes(ctx, config) {
         if (req.method === 'GET' && logMatch !== null) {
           const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10) || 0;
           const limit = Number.parseInt(url.searchParams.get('limit') ?? '', 10) || undefined;
-          const result = backgroundSessions.read(decodeURIComponent(logMatch[1]), offset, limit);
+          const epochRaw = url.searchParams.get('epoch');
+          const epoch = epochRaw === null || epochRaw === '' ? undefined : Number.parseInt(epochRaw, 10);
+          const result = backgroundSessions.read(
+            decodeURIComponent(logMatch[1]),
+            offset,
+            limit,
+            Number.isFinite(epoch) ? epoch : undefined,
+          );
           if (!result.ok) return json(res, 404, result);
           return json(res, 200, { ok: true, ...result });
+        }
+        // Conversation-card view: also answers for quick/silent jobs and for
+        // jobs removed from the sidebar, keeping card data independent.
+        const cardMatch = /^\/jobs\/([^/]+)\/card$/.exec(tail);
+        if (req.method === 'GET' && cardMatch !== null) {
+          const offsetRaw = url.searchParams.get('offset');
+          const limitRaw = url.searchParams.get('limit');
+          const epochRaw = url.searchParams.get('epoch');
+          const offset = offsetRaw === null || offsetRaw === '' ? undefined : Number.parseInt(offsetRaw, 10);
+          const limit = limitRaw === null || limitRaw === '' ? undefined : Number.parseInt(limitRaw, 10);
+          const epoch = epochRaw === null || epochRaw === '' ? undefined : Number.parseInt(epochRaw, 10);
+          const result = backgroundSessions.card(decodeURIComponent(cardMatch[1]), {
+            offset: Number.isFinite(offset) ? offset : undefined,
+            limit: Number.isFinite(limit) ? limit : undefined,
+            epoch: Number.isFinite(epoch) ? epoch : undefined,
+            tail: url.searchParams.get('tail') === '1',
+            stateOnly: url.searchParams.get('state') === '1',
+          });
+          if (!result.ok) return json(res, 404, result);
+          return json(res, 200, result);
         }
         const killMatch = /^\/jobs\/([^/]+)\/kill$/.exec(tail);
         if (req.method === 'POST' && killMatch !== null) {
@@ -3068,6 +3122,29 @@ function attachAgent(ctx, config, agent) {
         // PowerShell selection. Mounting the unused one and hiding it would
         // need a deny filter, which cannot mask scope-local tools.
         const wantPwsh = wantPowerShellTool();
+        // Mirror the running command's output for the chat card. Only this
+        // plugin's own bash executor is ours to observe; the official pwsh
+        // tool runs on its own executor and is left alone.
+        if (!wantPwsh && typeof inner.on === 'function') {
+          const liveOwner = String(agent.id ?? '');
+          inner.on('tools/pre-execute', (exec, next) => {
+            try {
+              if (exec?.name === 'bash' && typeof exec.arguments?.command === 'string') {
+                foregroundLive.noteCall(liveOwner, exec.callId, exec.arguments.command);
+              }
+            } catch {
+              // Observation only: never disturb a tool call.
+            }
+            return next();
+          });
+          inner.on('tools/result', (exec) => {
+            try {
+              foregroundLive.dropCall(exec?.callId);
+            } catch {
+              // Observation only.
+            }
+          });
+        }
         // `run_in_background` is disabled: background work is provided by this
         // plugin's detached `bg_*` tools (see below), which register with the
         // DSH job registry when the host has one. The shipped shell tool's
@@ -3247,6 +3324,17 @@ export function apply(ctx, config) {
       checkOnStartup: valueOf(inner.checkOnStartup, true) !== false,
     };
     const anyInstalled = embeddedInstalled();
+    if (anyInstalled) {
+      const cleanupTimer = setTimeout(() => {
+        try {
+          const removed = cleanupOldEmbeddedVersions(1);
+          if (removed > 0) debug('embedded-cleanup', `removed ${removed} old version(s)`);
+        } catch (error) {
+          debug('embedded-cleanup-failed', String(error?.message ?? error));
+        }
+      }, 1500);
+      cleanupTimer.unref?.();
+    }
     if (embeddedOptions.enabled && embeddedOptions.autoInstall && !anyInstalled && embeddedAssetFor() !== undefined) {
       const timer = setTimeout(() => {
         const job = beginEmbeddedJob('install');

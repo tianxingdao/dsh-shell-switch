@@ -926,6 +926,23 @@ function pruneOldVersions(activeTag, previousTag, keep = 1) {
 }
 
 /**
+ * Prune extra embedded-Niubash versions at startup: keep the active version
+ * and the newest other installed version (one rollback copy), plus drop
+ * stray download archives. Older leftovers from previous app versions would
+ * otherwise sit in `$DSH_HOME/embedded-niubash` forever.
+ * @param {number} [keep] - how many non-active versions to retain (default 1).
+ * @returns {number} how many version directories were removed.
+ */
+export function cleanupOldEmbeddedVersions(keep = 1) {
+  const active = activeVersion();
+  if (active === undefined) return 0;
+  const before = installedVersions();
+  pruneOldVersions(active, undefined, keep);
+  const after = new Set(installedVersions());
+  return before.filter((version) => !after.has(version)).length;
+}
+
+/**
  * Roll back to a previously installed version by moving the `current` pointer.
  * @param {string} [tag] - target version; defaults to the newest installed
  *   version that is not the active one.
