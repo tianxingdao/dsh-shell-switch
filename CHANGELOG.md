@@ -4,6 +4,60 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] — 2026-12-22
+
+### Added
+
+- Foreground `bash` calls show live output in the tool card while running, and
+  `bg_start` calls render as expandable job cards with streaming logs and a final
+  output snapshot. A conversation card keeps its snapshot after the sidebar clears
+  the job.
+- Sidebar job rows have a **Log** button that opens the detail modal directly, with
+  a fullscreen toggle and job metadata (status, pid, elapsed time, working
+  directory, start time).
+- The Shell settings page adds a **Quick finish threshold** setting (default 15
+  seconds, 0 disables it); the background-jobs tab has a gear button that opens
+  Shell settings.
+- In a restricted sandbox, `bg_start` can request a one-shot approval with
+  `sandbox_permissions: "danger-full-access"` and `justification`; nothing starts
+  without approval, each call is approved separately and nothing is persisted.
+  Approved jobs are marked as running outside the sandbox.
+- Embedded Niubash downloads and updates can be stopped midway, and the built-in
+  card can be hidden after removing the embedded bash and restored later.
+
+### Changed
+
+- Official-panel and sidebar job records stay in sync: clearing finished jobs or
+  letting retention drop them removes the matching sidebar records and log files;
+  reopening a conversation merges finished history back in.
+- Running jobs in the official panel use the manager's start time, so both views
+  show the same elapsed time; the approved-outside-sandbox marker in sidebar rows
+  now follows the running status.
+- Built-in Niubash below 1.5.7 shows an upgrade advisory; 1.5.8 remains the default
+  for fresh installs.
+- Log details are cleaned of color codes, hyperlinks, titles and other control
+  sequences before display, copy or download; paged log reads stop on complete
+  UTF-8 character boundaries.
+
+### Fixed
+
+- Plugin reloads re-register still-running jobs in the official registry and clean
+  up duplicate terminal rows left by earlier registrations; stale terminal rows no
+  longer delete the current manager record or its log.
+- Startup pruning no longer removes a still-live adopted/orphan job, an orphaned
+  job is watched after a restart, and a disposed plugin instance no longer
+  overwrites the shared job index.
+- Running logs are not truncated while the shell still writes to them; finished
+  logs are trimmed to the 8MB cap, and orphan cleanup protects files referenced by
+  another live host.
+- Background-job list requests discard stale replies after switching sessions or
+  views, log polling waits for the previous request, card polling retries transient
+  failures, and the official-panel enhancer applies refresh results in order.
+- Fixed Shell settings opening from the account menu or shortcuts on DSH 0.3, Git
+  Bash coreutils PATH not reaching foreground commands, hidden shells not being
+  configurable, a removed shell lingering in the picker draft, and Collapse all not
+  including the current conversation.
+
 ## [0.5.0] — 2026-12-18
 
 ### Added
