@@ -666,6 +666,23 @@ export class BackgroundJobBridge {
     let removed = 0;
     for (const view of finished) {
       const snapshot = this.sessions.get(view.id);
+      // A job may be registered again with a fresh registry id after a
+      // plugin reload or owner rebuild. Its previous official record is
+      // still terminal, but keeping it would duplicate the row and consume
+      // the retention budget, pushing real history out of the panel. Drop
+      // such stale ids without touching the current manager record.
+      if (snapshot !== undefined && typeof snapshot.id === 'string' && snapshot.id !== view.id) {
+        try {
+          this.jobs.remove(view.id, key);
+          ids.delete(view.id);
+          removed += 1;
+        } catch (error) {
+          const message = String(error?.message ?? error);
+          if (/no such job/i.test(message)) ids.delete(view.id);
+          else this.debug(`retention remove stale ${view.id} failed: ${message}`);
+        }
+        continue;
+      }
       const silent = snapshot === undefined
         ? (view.output?.total ?? 0) === 0
         : (snapshot.bytes ?? 0) === 0;

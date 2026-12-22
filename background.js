@@ -647,7 +647,7 @@ export class BackgroundSessions {
       if (this.restoreRegistryIds(record)) changed = true;
     }
     this.syncLogSizes();
-    this.prune();
+    if (this.prune() > 0) changed = true;
     for (const record of this.jobs.values()) {
       if (this.trimLogToCap(record)) changed = true;
     }
@@ -831,18 +831,24 @@ export class BackgroundSessions {
     }
   }
 
-  /** Drop the oldest settled jobs past `maxJobs`; running jobs are never pruned. */
+  /**
+   * Drop the oldest settled jobs past `maxJobs`; running jobs are never pruned.
+   * @returns {number} how many jobs were removed (the caller must persist it).
+   */
   prune() {
     const settled = [...this.jobs.values()]
       .filter((job) => job.status !== 'running' && job.status !== 'stopping')
       .sort((a, b) => (a.endedAt ?? a.startedAt ?? 0) - (b.endedAt ?? b.startedAt ?? 0));
+    let removed = 0;
     while (this.jobs.size > this.maxJobs && settled.length > 0) {
       const victim = settled.shift();
       this.rememberCard(victim);
       removeJobArtifacts(victim.logPath);
       this.jobs.delete(victim.id);
       this.forgetAliases(victim.id);
+      removed += 1;
     }
+    return removed;
   }
 
   /**
@@ -1407,14 +1413,21 @@ export class BackgroundSessions {
   }
 
   /**
-   * Keep a log under `maxLogBytes` by rewriting it in place with its newest
-   * half. In-place rewriting keeps the detached child's append handle valid on
-   * Windows; the epoch lets readers notice the retained head moved.
+   * Keep a settled log under `maxLogBytes` by rewriting it in place with its
+   * newest half. The epoch lets readers notice the retained head moved.
+   *
+   * A live job is deliberately left alone: its shell may still hold a write
+   * handle at the old end of the file (WSL/PowerShell/Git Bash redirect the
+   * log themselves), so truncating underneath it makes the next write land at
+   * the old offset and leaves a hole of NUL bytes. A job's log is trimmed by
+   * settleLog once the process has ended.
    * @param {object} record - a job record with a logPath.
    * @returns {boolean} true when the log was trimmed.
    */
   trimLogToCap(record) {
     if (record === null || typeof record !== 'object' || typeof record.logPath !== 'string') return false;
+    const status = record.status;
+    if (status === 'running' || status === 'stopping' || status === 'orphan') return false;
     let size;
     try {
       size = fs.statSync(record.logPath).size;
@@ -1463,10 +1476,18 @@ export class BackgroundSessions {
     const now = Number.isFinite(options.now) ? options.now : Date.now();
     this.ensureDir();
     const referenced = new Set();
-    for (const record of this.jobs.values()) {
+    const protect = (record) => {
+      if (record === null || typeof record !== 'object' || typeof record.logPath !== 'string') return;
       for (const artifact of jobArtifactPaths(record.logPath)) {
         referenced.add(path.resolve(artifact));
       }
+    };
+    for (const record of this.jobs.values()) protect(record);
+    // This manager may not have read the index since another DSH host saved a
+    // job, and its own cleanup timer never refreshes. Protect everything the
+    // latest on-disk index references before deleting anything.
+    for (const record of readIndexList()) {
+      protect(record);
     }
     let entries;
     try {

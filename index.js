@@ -2426,6 +2426,27 @@ async function withSessionTitles(ctx, payload) {
   return payload;
 }
 
+/**
+ * Re-file a conversation's still-running jobs in the official registry.
+ *
+ * The bg_* tools are mounted per Agent, so an Agent that was already alive
+ * before a plugin reload can keep calling tools from the previous plugin
+ * lifetime. Such a tool can start a job in the shared manager without using
+ * the current official bridge. Reading the jobs API for the active
+ * conversation gives the live bridge another chance to adopt those records,
+ * so the official panel shows the same running jobs as the sidebar.
+ */
+function adoptRunningJobsForSession(ctx, sessionId) {
+  if (typeof sessionId !== 'string' || sessionId.length === 0 || backgroundJobBridge === null) return;
+  try {
+    const agents = ctx.get?.('agents');
+    const agent = agents?.get?.(sessionId);
+    if (agent !== undefined) backgroundJobBridge.adoptOwner(agent);
+  } catch (error) {
+    debug('job-adopt-on-read-failed', String(error?.stack ?? error));
+  }
+}
+
 function registerRoutes(ctx, config) {
   const dispose = ctx.webServer.register({
     kind: 'prefix',
@@ -2799,6 +2820,7 @@ function registerRoutes(ctx, config) {
         if (req.method === 'GET' && tail === '/jobs') {
           const active = url.searchParams.get('session') ?? '';
           const all = url.searchParams.get('all') === '1';
+          adoptRunningJobsForSession(ctx, active);
           const auto = { enabled: backgroundSessions.autoCleanup, keep: backgroundSessions.autoCleanupKeep };
           const officialRetain = backgroundJobBridge?.retain ?? backgroundConfig(config).officialRetain;
           if (all) {
@@ -3219,11 +3241,28 @@ function attachAgent(ctx, config, agent) {
             ToolArgsError: kit.ToolArgsError,
           });
           for (const def of bgDefs) {
-            const reg = inner.tools.register(def);
-            mounted.push(Promise.resolve(reg).then(
-              () => debug('bg-tool-active', def.name, agent.id ?? 'unknown'),
-              (error) => debug('bg-tool-failed', def.name, String(error?.stack ?? error)),
-            ));
+            // A plugin reload can attach a new fiber before the old agent
+            // fiber's tool registrations finish disposing. Keep the tools the
+            // scope already has rather than throwing "already registered" and
+            // aborting the rest of this attach; the jobs API's adoption pass
+            // still brings any live jobs they start into the official panel.
+            let alreadyRegistered = false;
+            try {
+              alreadyRegistered = typeof inner.tools.registered === 'function'
+                && inner.tools.registered(def.name, agent) !== undefined;
+            } catch {
+              // An unavailable registry just falls through to register().
+            }
+            if (alreadyRegistered) continue;
+            try {
+              const reg = inner.tools.register(def);
+              mounted.push(Promise.resolve(reg).then(
+                () => debug('bg-tool-active', def.name, agent.id ?? 'unknown'),
+                (error) => debug('bg-tool-failed', def.name, String(error?.stack ?? error)),
+              ));
+            } catch (error) {
+              debug('bg-tool-failed', def.name, String(error?.stack ?? error));
+            }
           }
         }
         // Only now can a filter name both tools, so the visible one is chosen

@@ -2561,7 +2561,18 @@ window.__ModuleLoader__.load({
      */
     function stripAnsi(text) {
       return String(text ?? '').replace(
-        /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g,
+        /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])/g,
+        '',
+      );
+    }
+
+    /**
+     * Remove terminal control sequences while keeping SGR color escapes, so a
+     * log detail view can drop OSC/private-CSI noise and still render colors.
+     */
+    function stripNonSgrAnsi(text) {
+      return String(text ?? '').replace(
+        /\x1b(?:\[(?![0-9;:]*m)[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_])/g,
         '',
       );
     }
@@ -3407,7 +3418,7 @@ window.__ModuleLoader__.load({
        */
       const parseAnsi = (line) => {
         const nodes = [];
-        const re = /\x1b\[([0-9;]*)m|\x1b\[[0-9;]*[A-Za-z]/g;
+        const re = /\x1b\[([0-9;:]*)m|\x1b\[[0-?]*[ -/]*[@-~]/g;
         let last = 0;
         let color;
         let key = 0;
@@ -3435,7 +3446,7 @@ window.__ModuleLoader__.load({
       };
 
       /** True when the raw text carries ANSI SGR escapes. */
-      const hasAnsi = /\x1b\[[0-9;]*m/.test(text);
+      const hasSgr = /\x1b\[[0-9;:]*m/.test(text);
 
       const tokenize = (line) => {
         const nodes = [];
@@ -3483,8 +3494,11 @@ window.__ModuleLoader__.load({
         const out = [];
         for (let i = 0; i < lines.length; i += 1) {
           const rawLine = lines[i];
-          // For matching/tinting, work on the ANSI-stripped text.
-          const line = hasAnsi ? rawLine.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '') : rawLine;
+          // Drop non-SGR control sequences (OSC titles/hyperlinks, private
+          // CSI, cursor moves, ...) first; SGR stays for the color parser.
+          const styledLine = stripNonSgrAnsi(rawLine);
+          // For matching/tinting, work on the fully ANSI-stripped text.
+          const line = stripAnsi(styledLine);
           let content;
           if (q.length > 0 && lc.length > 0) {
             // Search mode: plain text with <mark> on matches.
@@ -3504,9 +3518,9 @@ window.__ModuleLoader__.load({
             } else {
               content = line === '' ? '\u00a0' : line;
             }
-          } else if (hasAnsi) {
+          } else if (hasSgr) {
             // A colorized log renders in its own ANSI colors.
-            content = line === '' ? '\u00a0' : parseAnsi(rawLine);
+            content = line === '' ? '\u00a0' : parseAnsi(styledLine);
           } else {
             content = line === '' ? '\u00a0' : tokenize(line);
           }
@@ -4498,15 +4512,32 @@ window.__ModuleLoader__.load({
       // loops). The effect reads/writes this ref only.
       const logOffsetRef = React.useRef({});
       const logEpochRef = React.useRef({});
+      // Each list request gets a generation. Only the newest request for the
+      // view/session currently on screen may update the panel: an older reply
+      // arriving after a switch, refresh or cleanup must not overwrite it.
+      const loadSeqRef = React.useRef(0);
+      const currentViewRef = React.useRef(view);
+      currentViewRef.current = view;
+      const currentSessionRef = React.useRef(sessionId);
+      currentSessionRef.current = sessionId;
 
       const load = React.useCallback(async () => {
+        const seq = ++loadSeqRef.current;
+        const requestedView = view;
+        const requestedSession = sessionId;
         try {
           const query = view === 'all' ? '/jobs?all=1' : `/jobs?session=${encodeURIComponent(sessionId)}`;
           const next = await request(query);
+          if (seq !== loadSeqRef.current
+            || currentViewRef.current !== requestedView
+            || currentSessionRef.current !== requestedSession) return;
           setData(next);
           if (next && next.autoCleanup) setAutoCleanup(next.autoCleanup);
           setError(null);
         } catch (failure) {
+          if (seq !== loadSeqRef.current
+            || currentViewRef.current !== requestedView
+            || currentSessionRef.current !== requestedSession) return;
           setError(`${t('bgLoadFailed')}：${failure.message}`);
         }
       }, [view, sessionId, t]);
@@ -4533,6 +4564,7 @@ window.__ModuleLoader__.load({
         if (openLog === null || !visible) return undefined;
         const jobId = openLog;
         let cancelled = false;
+        let timer = null;
         const tick = async () => {
           try {
             const offset = logOffsetRef.current[jobId] ?? 0;
@@ -4552,11 +4584,17 @@ window.__ModuleLoader__.load({
             if (Number.isFinite(read.epoch)) logEpochRef.current[jobId] = read.epoch;
           } catch {
             // A missing log file (just started) is not an error worth surfacing.
+          } finally {
+            // Schedule the next poll only after this one finished, so slow
+            // responses cannot overlap and append the same offset twice.
+            if (!cancelled) timer = setTimeout(() => { void tick(); }, 1500);
           }
         };
         void tick();
-        const timer = setInterval(() => { void tick(); }, 1500);
-        return () => { cancelled = true; clearInterval(timer); };
+        return () => {
+          cancelled = true;
+          if (timer !== null) clearTimeout(timer);
+        };
       }, [openLog, visible]);
 
       const kill = async (jobId) => {

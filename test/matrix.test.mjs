@@ -388,6 +388,18 @@ function realShell(family) {
       return false;
     }
   };
+  // Windows Store app execution aliases (the usual pwsh.exe location under
+  // WindowsApps) make statSync throw EACCES even though the alias is runnable.
+  // Treat an executable as present when either check succeeds.
+  const isExecutable = (candidate) => {
+    if (isFile(candidate)) return true;
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   /** The first path `where`/`which` reports, if it can be run at all. */
   const onPath = (exe) => {
     try {
@@ -396,7 +408,7 @@ function realShell(family) {
         encoding: 'utf8',
         windowsHide: true,
       });
-      return out.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length > 0 && isFile(line));
+      return out.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length > 0 && isExecutable(line));
     } catch {
       return undefined;
     }
@@ -480,7 +492,10 @@ function runInvocation(invocation) {
     cwd: process.cwd(),
     env: { ...process.env },
   };
-  if (typeof invocation.stdin === 'string') options.input = Buffer.from(invocation.stdin, 'base64');
+  // PowerShell's argv bootstrap expects the base64 text itself on stdin; it
+  // decodes the source inside the child. Passing the decoded bytes here would
+  // feed the child a second time and fail inside FromBase64String.
+  if (typeof invocation.stdin === 'string') options.input = invocation.stdin;
   return execFileSync(invocation.argv[0], invocation.argv.slice(1), options);
 }
 

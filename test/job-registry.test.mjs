@@ -720,6 +720,59 @@ test('a registry id from an earlier plugin lifetime is still recognized after re
   }
 });
 
+test('re-adopting a running job removes its stale terminal registry rows', async () => {
+  const jobs = new FakeJobs();
+  const owner = 'session-duplicate-rows';
+  let pid;
+  let jobId;
+  const sessions1 = new BackgroundSessions({ debug: () => {} });
+  const bridge1 = new BackgroundJobBridge({ sessions: sessions1, jobs, debug: () => {} });
+  let sessions2;
+  let bridge2;
+  try {
+    const first = bridge1.start({ kind: 'bash', owner, input: { ...longRunningNode('duplicate'), sessionId: owner } });
+    jobId = first.id;
+    await waitFor(() => {
+      const current = sessions1.jobs.get(first.id);
+      return current?.status === 'running' && Number.isInteger(current.pid) ? current : undefined;
+    }, { message: 'running job' });
+    pid = sessions1.jobs.get(first.id).pid;
+
+    bridge1.dispose();
+    sessions1.dispose();
+    await waitFor(() => jobs.records.get(first.id)?.status === 'killed', { message: 'old registry row settled' });
+    assert.equal(jobs.records.get(first.id)?.removed, false, 'the stale row is initially left behind');
+
+    sessions2 = new BackgroundSessions({ debug: () => {} });
+    bridge2 = new BackgroundJobBridge({ sessions: sessions2, jobs, debug: () => {} });
+    assert.equal(bridge2.adoptOwner({ id: owner }), 1, 'the surviving one is registered under a fresh id');
+    await waitFor(() => jobs.records.get(first.id)?.removed === true, {
+      message: 'the stale terminal row is dropped after re-adoption',
+    });
+    const live = [...jobs.records.values()].filter(
+      (record) => record.owner === owner && record.removed === false,
+    );
+    assert.equal(live.length, 1, 'the official panel keeps only the fresh row');
+    assert.notEqual(live[0].id, first.id);
+    jobs.kill(live[0].id, owner, 'stop');
+    await jobs.settled(live[0].id);
+    await waitFor(() => !pidAlive(pid), { message: 'process exit' });
+    pid = undefined;
+  } finally {
+    if (pid !== undefined && pidAlive(pid)) {
+      try {
+        (sessions2 ?? sessions1).kill(jobId, 'cleanup', 'call');
+      } catch {
+        // The manager was already disposed; the temp profile is discarded.
+      }
+    }
+    bridge2?.dispose();
+    bridge1.dispose();
+    sessions2?.dispose();
+    sessions1.dispose();
+  }
+});
+
 test('clearing or trimming official rows also drops the matching manager records from index.json', async () => {
   const sessions = new BackgroundSessions({ debug: () => {} });
   const jobs = new FakeJobs();

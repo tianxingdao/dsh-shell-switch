@@ -96,13 +96,19 @@ test('orphan job artifacts are removed while live artifacts stay', () => {
   });
 });
 
-test('oversized job logs are trimmed and stale readers are told to reset', () => {
+test('oversized logs are not trimmed while live, then trimmed on settle', async () => {
   const manager = new BackgroundSessions({ debug: () => {}, maxLogBytes: 1024 });
   const fake = fakeExecution();
   const job = manager.adopt({ process: fake.handle, command: 'echo noisy', cwd: tempHome });
   const record = manager.jobs.get(job.id);
   fs.writeFileSync(record.logPath, `${'old-line\n'.repeat(400)}last-line\n`, 'utf8');
-  assert.equal(manager.trimLogToCap(record), true);
+  const liveSize = fs.statSync(record.logPath).size;
+  assert.equal(manager.trimLogToCap(record), false, 'a live shell may hold an append handle at the old offset');
+  assert.equal(fs.statSync(record.logPath).size, liveSize, 'the live log is not truncated underneath the writer');
+
+  fake.exit(0);
+  await pause(20);
+  assert.equal(record.status, 'exited');
   const size = fs.statSync(record.logPath).size;
   assert.ok(size <= manager.maxLogBytes, `log capped (size ${size})`);
   assert.match(fs.readFileSync(record.logPath, 'utf8'), /last-line/);
@@ -115,8 +121,79 @@ test('oversized job logs are trimmed and stale readers are told to reset', () =>
   assert.equal(stale.reset, true, 'a stale epoch resets instead of appending garbage');
   assert.match(stale.text, /last-line/);
 
-  fake.exit(0);
   manager.dispose();
+});
+
+test('orphan cleanup protects files referenced by the latest index from another host', () => {
+  const home = fs.mkdtempSync(path.join(tempHome, 'orphan-foreign-'));
+  const previousHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  const owner = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
+  try {
+    // This manager loads an empty index before the other host saves its job.
+    const manager = new BackgroundSessions({ debug: () => {}, maxLogBytes: 4096, autoCleanup: false });
+    try {
+      const dir = path.join(home, 'shell-switch-jobs');
+      const logPath = path.join(dir, 'bg-remote.log');
+      for (const ext of ['.log', '.sh', '.ps1', '.cmd', '.pid']) {
+        fs.writeFileSync(logPath.replace(/\.log$/i, ext), 'remote');
+      }
+      fs.writeFileSync(path.join(dir, 'index.json'), JSON.stringify({
+        version: 1,
+        jobs: [{
+          id: 'bg-remote', kind: 'bg', label: 'remote', command: 'echo remote',
+          cwd: home, sessionId: '', sessionCwd: home, ownerPid: owner.pid, pid: process.pid,
+          logPath, startedAt: Date.now(), status: 'running', bytes: 6,
+        }],
+      }), 'utf8');
+
+      const removed = manager.cleanupOrphanArtifacts({ minAgeMs: 0 });
+      assert.equal(removed, 0, 'the other host live artifacts are protected');
+      for (const ext of ['.log', '.sh', '.ps1', '.cmd', '.pid']) {
+        assert.equal(fs.existsSync(logPath.replace(/\.log$/i, ext)), true, `${ext} survived cleanup`);
+      }
+    } finally {
+      manager.dispose();
+    }
+  } finally {
+    owner.kill();
+    process.env.DSH_HOME = previousHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('pruning over maxJobs is persisted so old jobs do not come back on list', () => {
+  const home = fs.mkdtempSync(path.join(tempHome, 'prune-persist-'));
+  const previousHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  try {
+    const dir = path.join(home, 'shell-switch-jobs');
+    fs.mkdirSync(dir, { recursive: true });
+    const jobs = [];
+    for (let i = 0; i < 3; i += 1) {
+      const logPath = path.join(dir, `bgprune${i}.log`);
+      fs.writeFileSync(logPath, `job ${i} output\n`);
+      jobs.push({
+        id: `bgprune${i}`, kind: 'bg', label: `job ${i}`, command: 'echo', cwd: home,
+        sessionId: '', status: 'exited', startedAt: 100 + i, endedAt: 200 + i, logPath, bytes: 14,
+      });
+    }
+    fs.writeFileSync(path.join(dir, 'index.json'), JSON.stringify({ version: 1, jobs }), 'utf8');
+
+    const manager = new BackgroundSessions({ debug: () => {}, maxJobs: 1, autoCleanup: false });
+    try {
+      assert.deepEqual(manager.list().map((job) => job.id), ['bgprune2']);
+      const saved = JSON.parse(fs.readFileSync(path.join(dir, 'index.json'), 'utf8'));
+      assert.deepEqual(saved.jobs.map((job) => job.id), ['bgprune2'], 'the prune is saved to disk');
+      assert.equal(fs.existsSync(path.join(dir, 'bgprune0.log')), false);
+      assert.deepEqual(manager.list().map((job) => job.id), ['bgprune2'], 'a later list does not resurrect pruned jobs');
+    } finally {
+      manager.dispose();
+    }
+  } finally {
+    process.env.DSH_HOME = previousHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test('the card snapshot survives sidebar cleanup and keeps the final output', async () => {
