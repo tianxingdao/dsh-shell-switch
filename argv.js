@@ -67,6 +67,17 @@ export function isNiu(shell) {
 }
 
 /**
+ * Is this a Niubash shell — the bundled `--ec` launcher or a local Niubash
+ * install's bash? Both share Windows' ~32K command-line limit; the local one
+ * receives the command directly via `-c`, the bundled one as base64.
+ * @param {Record<string, unknown>} shell - the resolved shell.
+ * @returns {boolean} whether Niubash length preflight applies.
+ */
+export function isNiubashShell(shell) {
+  return isNiu(shell) || shell?.id === 'niubash';
+}
+
+/**
  * Translate a Windows path to its WSL form: `C:\a\b` becomes `/mnt/c/a/b`.
  * Already-POSIX paths, UNC paths and anything unparsable pass through unchanged.
  * @param {string} value - the Windows path.
@@ -384,4 +395,100 @@ export function shellArgv(shell, command, options = {}) {
     selfRedirect: true,
     extraPath: bashExtraPath(shell.path),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Windows command-line length preflight
+// ---------------------------------------------------------------------------
+
+/** Windows CreateProcess command-line maximum, including the terminating NUL. */
+export const WINDOWS_COMMAND_LINE_MAX = 32767;
+
+/**
+ * Safe preflight budget for a Niubash command before a sandbox runner prefix
+ * is added. The official Niubash guidance is a ~32K-character command line
+ * (~24K of script after base64 inflation); leave room for the runner prefix.
+ */
+export const NIUBASH_COMMAND_LINE_BUDGET = 32000;
+
+/**
+ * Length Windows will need for one argv, applying the standard MSVC/Node
+ * argument quoting. Used only for the preflight budget, never to build the
+ * command line itself.
+ * @param {unknown} argv - program and arguments.
+ * @returns {number} the estimated UTF-16 code-unit count (including separators).
+ */
+export function windowsCommandLineLength(argv) {
+  if (!Array.isArray(argv) || argv.length === 0) return 0;
+  let total = 0;
+  for (let index = 0; index < argv.length; index += 1) {
+    if (index > 0) total += 1;
+    const arg = String(argv[index] ?? '');
+    const needsQuote = arg.length === 0 || /[\s"]/.test(arg);
+    if (!needsQuote) {
+      total += arg.length;
+      continue;
+    }
+    let extra = 2; // wrapping quotes
+    let backslashes = 0;
+    for (const char of arg) {
+      if (char === '\\') {
+        backslashes += 1;
+      } else if (char === '"') {
+        extra += backslashes;
+        backslashes = 0;
+      } else {
+        backslashes = 0;
+      }
+    }
+    extra += backslashes; // trailing backslashes double before the closing quote
+    total += arg.length + extra;
+  }
+  return total;
+}
+
+/**
+ * Explain why a built Niubash argv cannot fit on a Windows command line.
+ *
+ * The `--ec` handoff keeps the script out of the quoting layer, but base64
+ * still inflates it by about a third; Windows caps the whole command line at
+ * ~32K characters. Checked before spawn so the model gets an actionable
+ * message (write a script file) instead of a cryptic Win32 failure.
+ * @param {Record<string, unknown>} shell - the resolved shell.
+ * @param {string[]} argv - the exact argv the shell would be spawned with.
+ * @param {string} command - the original command source.
+ * @param {{windows?: boolean, budget?: number}} [options] - platform/budget override.
+ * @returns {string | undefined} an actionable error, or undefined when it fits.
+ */
+export function niubashArgvLengthError(shell, argv, command, options = {}) {
+  const windows = options.windows ?? process.platform === 'win32';
+  if (!windows || !isNiubashShell(shell)) return undefined;
+  const budget = Number.isFinite(options.budget) ? Number(options.budget) : NIUBASH_COMMAND_LINE_BUDGET;
+  const lineLength = windowsCommandLineLength(argv);
+  if (lineLength <= budget) return undefined;
+  const scriptBytes = Buffer.byteLength(String(command ?? ''), 'utf8');
+  const encodedLength = Buffer.from(String(command ?? ''), 'utf8').toString('base64').length;
+  const scriptDetail = isNiu(shell)
+    ? `脚本 ${scriptBytes} 字节（Base64 后约 ${encodedLength} 字符），`
+    : `脚本 ${scriptBytes} 字节，`;
+  const hardLimit = budget < WINDOWS_COMMAND_LINE_MAX
+    ? `（硬上限 ${WINDOWS_COMMAND_LINE_MAX}，沙箱运行前缀还会占用额度）`
+    : '';
+  return `Niubash 命令过长：${scriptDetail}`
+    + `连同 shell 参数共约 ${lineLength} 字符，超过 Windows 命令行 ${budget} 字符的安全上限${hardLimit}。`
+    + '请先把命令写入脚本文件（例如用 bash 写一个临时 .sh），再用 bash 执行该脚本。';
+}
+
+/**
+ * Preflight one command for Niubash by building its argv without spawning.
+ * @param {Record<string, unknown>} shell - the resolved shell.
+ * @param {string} command - the command source.
+ * @param {object} [options] - shellArgv options plus `windows` / `budget`.
+ * @returns {string | undefined} an actionable error, or undefined when it fits.
+ */
+export function niubashCommandLengthError(shell, command, options = {}) {
+  const windows = options.windows ?? process.platform === 'win32';
+  if (!windows || !isNiubashShell(shell)) return undefined;
+  const invocation = shellArgv(shell, command, options);
+  return niubashArgvLengthError(shell, invocation.argv, command, options);
 }

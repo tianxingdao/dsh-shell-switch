@@ -19,6 +19,8 @@
  * @module dsh-shell-switch/background-tools
  */
 
+import path from 'node:path';
+
 import { formatJobLimitError, isJobLimitError, registryJobKind } from './background-jobs.js';
 
 /**
@@ -168,20 +170,26 @@ export function buildBackgroundTools(deps) {
           throw new ToolArgsError(['bg_start only supports sandbox_permissions: "danger-full-access"']);
         }
       }
-      const workdirArg = typeof args?.workdir === 'string' && args.workdir.length > 0 ? args.workdir : undefined;
+      const workdirArg = typeof args?.workdir === 'string' && args.workdir.trim().length > 0 ? args.workdir : undefined;
       let resolved;
       try {
-        // Resolve the working directory: an explicit `workdir` wins; otherwise
-        // the session workspace (like the `bash` tool), falling back to the
-        // process cwd when no Agent/workingDirectory service is available.
-        let cwd = workdirArg;
-        if (cwd === undefined && typeof sessionCwd === 'function' && exec?.agent !== undefined) {
+        // Resolve the working directory: an explicit absolute `workdir` wins;
+        // a relative one resolves against the session workspace, matching the
+        // tool description and the foreground `bash` tool. With no session
+        // workspace it falls back to the host process cwd.
+        let sessionBase;
+        const needsSessionBase = workdirArg === undefined || !path.isAbsolute(workdirArg);
+        if (needsSessionBase && typeof sessionCwd === 'function' && exec?.agent !== undefined) {
           try {
-            cwd = await sessionCwd(exec.agent, exec?.signal);
+            sessionBase = await sessionCwd(exec.agent, exec?.signal);
           } catch {
-            cwd = undefined;
+            sessionBase = undefined;
           }
         }
+        let cwd;
+        if (workdirArg === undefined) cwd = sessionBase;
+        else if (path.isAbsolute(workdirArg)) cwd = workdirArg;
+        else cwd = path.resolve(sessionBase ?? process.cwd(), workdirArg);
         resolved = await resolve({ cwd, command, agent: exec?.agent, exec });
       } catch (error) {
         return { ok: false, error: String(error?.message ?? error) };

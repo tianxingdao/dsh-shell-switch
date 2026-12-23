@@ -64,7 +64,7 @@ After installation, new conversations list `bash` (or `pwsh`), and **Settings �
 Open **Settings → Shell → Shell selector**, pick a shell and save. The next command uses it.
 
 - The dropdown groups entries as **Built-in bash**, **Manually added**, **Bash-compatible** (Niubash, Git Bash, MSYS2, Cygwin, WSL bash), **PowerShell series** (`pwsh.exe`, the Microsoft Store alias, Windows PowerShell 5.1), and **Detected but not selectable** (`cmd.exe`, Niubash's `winuxsh.exe`, WSL distributions without bash).
-- If a shell is not detected automatically, click **Add manually** and enter its path; once verified, it appears in the dropdown.
+- If a shell is not detected automatically, click **Add manually** and enter its path; once verified, it appears in the dropdown. A missing path, a directory, an unexpanded variable (such as `%USERPROFILE%`, `$HOME` or `~`), or a non-shell file is reported with the reason and every checked location; a manual entry that later stops working stays visible with its reason and a Remove button.
 - **Advanced** edits the settings for the shell currently shown in the dropdown: display name, hide from the list, extra arguments, environment variables and PATH prefix. Each shell keeps its own settings.
 - Choosing a PowerShell entry switches the model's available tool from `bash` to the official `pwsh`; commands must then use PowerShell syntax. Choosing bash switches it back.
 - The shell selector in the composer tool row shows the shell in use and switches it directly. You can hide it from that menu and re-enable it in Settings later.
@@ -96,8 +96,9 @@ Jobs started with `bg_start` are persistent background processes started by the 
 
 - **Runs detached**: the process is started detached and its output goes to `%DSH_HOME%\shell-switch-jobs\<id>.log`. It keeps running after the tool call and after a DSH restart; jobs still alive after a restart are marked as orphans and can still be stopped.
 - **Automatic cleanup**: at most the latest 50 finished jobs are kept across all conversations; a single job's log is capped at 8 MB and at most 50 jobs are kept. A job that is stopped while it still has no log is dropped and not listed.
+- **Preflight before start**: a working directory that is missing, is not a directory, or contains an unexpanded variable or `~` is reported by foreground `bash` and `bg_start` before anything starts (`bg_start` resolves relative paths against the session workspace). On Windows, Niubash commands are passed as base64 and grow by about a third; commands near the ~32K command-line cap are refused early with a suggestion to write the command to a script file and run that instead.
 - **Timeout to background**: when a foreground command runs past `timeoutMs` (default 120 s), it is moved to a background job instead of being killed, and the tool returns its job id; continue with `bg_output` or stop it with `bg_kill`. Disable this with `promoteOnTimeout`. A promoted process is managed by DSH and ends when DSH restarts; use `bg_start` directly if it must survive a restart.
-- **Sandbox and one-shot approval**: in a restricted mode (`read-only` / `workspace-write`), `bg_start` is refused because a detached process cannot be wrapped by the file sandbox. When a persistent background process is genuinely needed, the model may retry the same call with `sandbox_permissions: "danger-full-access"` and a `justification`; DSH then asks the user to approve. Only after approval does it start with the current user's privileges outside the sandbox, marked as an approved unconfined run in the `bg_start` result, `bg_list`, and the sidebar job row. A rejection, or a host without an approval channel, starts nothing. Each `bg_start` is approved separately and never persisted. Foreground `bash` commands and timeout-promoted processes still follow the session sandbox policy.
+- **Sandbox and one-shot approval**: in a restricted mode (`read-only` / `workspace-write`), `bg_start` is refused because a detached process cannot be wrapped by the file sandbox. When a persistent background process is genuinely needed, the model may retry the same call with `sandbox_permissions: "danger-full-access"` and a `justification`; DSH then asks the user to approve. Only after approval does it start with the current user's privileges outside the sandbox, marked as an approved unconfined run in the `bg_start` result, `bg_list`, and the sidebar job row. A rejection, or a host without an approval channel, starts nothing. Each `bg_start` is approved separately and never persisted. Foreground `bash` commands follow the session sandbox policy by default; if Windows folder permissions prevent sandbox preparation, the error explains why and, on hosts that can ask for approval, tells the model to retry the exact command once with `sandbox_permissions: "danger-full-access"` and a `justification`, so DSH can ask you to approve that one call. Timeout-promoted processes still follow the session sandbox policy.
 
 #### Official conversation panel
 
@@ -172,6 +173,8 @@ Selection priority: the choice saved in Settings → `shellPath` → `shell` →
 | After choosing PowerShell, `bash` is gone | Expected: the official `pwsh` is used and `bash` is hidden; choose a bash shell to switch back |
 | `pwsh` is still in the tool list | Wait for the next model request, or start a new conversation |
 | Plugin config changed but nothing happened | Host-side changes need a DSH restart (reload the bundle); client-only `client.js` changes need a page refresh |
+| It says the Niubash command is too long | Write the command to a temporary `.sh` script and run that script with `bash` |
+| It says the working directory is unavailable | Make sure the path exists and is a directory; replace unexpanded `%VAR%` / `$VAR` / `~`; for WSL, use a Windows host path |
 
 ### Windows: `Win32 5` / `SetNamedSecurityInfoW`
 
@@ -183,6 +186,8 @@ icacls "your workspace directory" /grant "%USERNAME%":(OI)(CI)F /T
 ```
 
 Alternatively, have the agent use DSH's built-in `diagnose-windows-sandbox-acl` skill. Switching the conversation to **Full access** / `danger-full-access` also avoids the ACL step, at the cost of sandbox isolation.
+
+If you prefer not to change folder permissions or switch the whole conversation to full access, let the model retry the same command with a reason: the error includes a `sandbox_permissions: "danger-full-access"` hint, DSH asks you to approve, and only that one call is allowed when you accept.
 
 ## Uninstalling
 

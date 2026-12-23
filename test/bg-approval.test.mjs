@@ -52,6 +52,8 @@ function makeTools({
   validateError,
   approvalService = fakeApprovalService(),
   sessionsList = [],
+  sessionCwd,
+  resolveError,
 } = {}) {
   const starts = [];
   const requests = [];
@@ -103,14 +105,16 @@ function makeTools({
     sessions,
     resolve: async (input) => {
       resolveCalls.push(input);
+      if (resolveError !== undefined) throw resolveError;
       return {
         argv: [process.execPath, '-e', 'setInterval(() => {}, 1000)'],
-        cwd: tempHome,
+        cwd: input.cwd ?? tempHome,
         shellLabel: 'Node',
         dialect: 'bash',
         env: {},
       };
     },
+    ...(typeof sessionCwd === 'function' ? { sessionCwd } : {}),
     defineTool: (definition) => definition,
     ToolArgsError,
     sandbox,
@@ -157,6 +161,59 @@ test('bg_start starts without approval under danger-full-access and records the 
   assert.equal(requests.length, 0);
   assert.equal(starts.length, 1);
   assert.deepEqual(starts[0].sandbox, result.sandbox);
+});
+
+test('bg_start resolves a relative workdir against the session workspace', async () => {
+  let sessionCalls = 0;
+  const { tools, starts, resolveCalls } = makeTools({
+    policy: { mode: 'danger-full-access' },
+    sessionCwd: async () => {
+      sessionCalls += 1;
+      return tempHome;
+    },
+  });
+  const expected = path.resolve(tempHome, 'sub', 'dir');
+  const result = await tools.bg_start.execute(
+    { command: 'node server.js', workdir: 'sub/dir' },
+    execFor(),
+  );
+  assert.equal(result.ok, true);
+  assert.equal(sessionCalls, 1, 'the session workspace is the anchor for a relative workdir');
+  assert.equal(resolveCalls[0].cwd, expected);
+  assert.equal(starts[0].cwd, expected);
+  assert.equal(result.cwd, expected);
+});
+
+test('bg_start defaults its workdir to the session workspace when omitted', async () => {
+  let sessionCalls = 0;
+  const { tools, starts, resolveCalls } = makeTools({
+    policy: { mode: 'danger-full-access' },
+    sessionCwd: async () => {
+      sessionCalls += 1;
+      return tempHome;
+    },
+  });
+  const result = await tools.bg_start.execute({ command: 'node server.js' }, execFor());
+  assert.equal(result.ok, true);
+  assert.equal(sessionCalls, 1);
+  assert.equal(resolveCalls[0].cwd, tempHome);
+  assert.equal(starts[0].cwd, tempHome);
+});
+
+test('a resolver preflight failure returns before any restricted-mode approval or spawn', async () => {
+  const { tools, starts, requests } = makeTools({
+    policy: { mode: 'workspace-write' },
+    resolveError: new Error('工作目录不可用（当前 shell：Node）：目录不存在：D:\\work\\missing'),
+  });
+  const result = await tools.bg_start.execute(
+    { command: 'node server.js', workdir: tempHome },
+    execFor(),
+  );
+  assert.equal(result.ok, false);
+  assert.match(result.error, /工作目录不可用/);
+  assert.match(result.error, /目录不存在/);
+  assert.equal(starts.length, 0, 'no process is started');
+  assert.equal(requests.length, 0, 'no approval prompt is shown for a command that cannot start');
 });
 
 test('bg_start keeps the legacy no-policy path free of sandbox approval or metadata', async () => {

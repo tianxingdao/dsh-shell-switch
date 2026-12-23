@@ -229,6 +229,7 @@ window.__ModuleLoader__.load({
       effective: 'In effect now',
       selected: 'Saved choice',
       path: 'path',
+      reason: 'Reason',
       sandboxHint: 'Commands still run under the session file policy and this page never changes the sandbox;',
       refresh: 'Rescan',
       advTitle: 'Advanced settings for this shell',
@@ -455,6 +456,7 @@ window.__ModuleLoader__.load({
       effective: '当前生效',
       selected: '已保存的选择',
       path: '路径',
+      reason: '原因',
       sandboxHint: '命令仍受会话文件策略约束、本页不改动沙箱，',
       refresh: '重新扫描',
       advTitle: '此 shell 的高级配置',
@@ -1737,6 +1739,7 @@ window.__ModuleLoader__.load({
       // in the generic "can runs bash" group — only the plugin's OWN embedded
       // bash gets a separate group. Manually-added paths get their own group.
       const manual = shells.filter((shell) => isManual(shell) && shell.compatible === true);
+      const manualIssues = Array.isArray(state?.customPathDiagnostics) ? state.customPathDiagnostics : [];
       const compatible = shells.filter((shell) => shell.compatible === true && !isPs(shell) && !isEmbedded(shell) && !isManual(shell));
       const powershell = shells.filter((shell) => shell.compatible === true && isPs(shell) && !isManual(shell));
       const others = shells.filter((shell) => shell.compatible !== true);
@@ -1983,22 +1986,53 @@ window.__ModuleLoader__.load({
               onClick: () => { setManualPath(''); setManualAddOpen(false); },
             }, t('manualCancel'))))
           : null,
-        manual.length > 0
-          ? card(manual.map((shell, index) => h('div', {
-            key: shell.path,
-            style: index === 0 ? styles.inlineRow : { ...styles.inlineRow, ...styles.srowBorder },
-          },
-            h('span', {
-              style: { ...styles.mono, flex: '1 1 auto', fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' },
-              title: shell.path,
-            }, shell.path),
-            h('button', {
-              type: 'button',
-              style: styles.pill,
-              disabled: busy,
-              title: t('manualRemove'),
-              onClick: () => removeManual(shell.path),
-            }, t('manualRemove')))))
+        manual.length > 0 || manualIssues.length > 0
+          ? card([
+            ...manual.map((shell, index) => h('div', {
+              key: shell.path,
+              style: index === 0 ? styles.inlineRow : { ...styles.inlineRow, ...styles.srowBorder },
+            },
+              h('span', {
+                style: { ...styles.mono, flex: '1 1 auto', fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' },
+                title: shell.path,
+              }, shell.path),
+              h('button', {
+                type: 'button',
+                style: styles.pill,
+                disabled: busy,
+                title: t('manualRemove'),
+                onClick: () => removeManual(shell.path),
+              }, t('manualRemove')))),
+            // A manual path that disappeared or is no longer a shell stays
+            // visible with the reason (and checked locations) plus Remove.
+            ...manualIssues.map((issue, index) => {
+              const rowIndex = manual.length + index;
+              return h('div', {
+                key: `manual-issue-${issue.path}-${index}`,
+                style: {
+                  ...styles.inlineRow,
+                  ...(rowIndex === 0 ? {} : styles.srowBorder),
+                  alignItems: 'flex-start',
+                },
+              },
+                h('div', { style: { flex: '1 1 auto', minWidth: 0 } },
+                  h('span', {
+                    style: { ...styles.mono, display: 'block', fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' },
+                    title: issue.path,
+                  }, issue.path),
+                  h('span', {
+                    role: 'status',
+                    style: { ...styles.statusBad, display: 'block', fontSize: '12px', lineHeight: 1.5, marginTop: '2px', wordBreak: 'break-word' },
+                  }, issue.message ?? '')),
+                h('button', {
+                  type: 'button',
+                  style: styles.pill,
+                  disabled: busy,
+                  title: t('manualRemove'),
+                  onClick: () => removeManual(issue.path),
+                }, t('manualRemove')));
+            }),
+          ])
           : null);
 
       const behaviorRows = [];
@@ -2091,17 +2125,27 @@ window.__ModuleLoader__.load({
       // the selection fell back to another one. When saved and effective agree
       // (or nothing is saved) the dropdown already says what runs, so a card
       // repeating it is noise — the whole group stays out of the page.
+      const diagnostic = state?.diagnostic ?? null;
       const fellBack = savedChoice !== null && state.effective !== null
         && savedChoice !== state.effective.path;
-      const statusSection = fellBack
+      const statusItems = [];
+      if (savedChoice !== null) statusItems.push({ label: t('selected'), value: savedChoice });
+      if (diagnostic !== null && typeof diagnostic.path === 'string' && diagnostic.path.length > 0
+        && diagnostic.path !== savedChoice) {
+        statusItems.push({ label: t('path'), value: diagnostic.path });
+      }
+      if (state.effective !== null) {
+        statusItems.push({ label: t('effective'), value: state.effective.label });
+        statusItems.push({ label: t('path'), value: state.effective.path });
+      }
+      if (diagnostic !== null && typeof diagnostic.message === 'string' && diagnostic.message.length > 0) {
+        statusItems.push({ label: t('reason'), value: diagnostic.message });
+      }
+      const statusSection = (fellBack || diagnostic !== null) && statusItems.length > 0
         ? h('div', { style: styles.stack },
           h('h3', { style: styles.groupTitle }, t('detailsTitle')),
-          card([
-            { label: t('selected'), value: savedChoice },
-            { label: t('effective'), value: state.effective.label },
-            { label: t('path'), value: state.effective.path },
-          ].map((item, index) => h(InfoRow, {
-            key: item.label,
+          card(statusItems.map((item, index) => h(InfoRow, {
+            key: `${item.label}-${index}`,
             first: index === 0,
             label: item.label,
             value: item.value,
@@ -2285,7 +2329,9 @@ window.__ModuleLoader__.load({
         embeddedSection,
         behaviorSection,
         notesSection,
-        state.warning ? h('p', { style: { ...styles.statusLine, ...styles.statusBad }, role: 'alert' }, state.warning) : null);
+        state.warning && diagnostic === null
+          ? h('p', { style: { ...styles.statusLine, ...styles.statusBad }, role: 'alert' }, state.warning)
+          : null);
     }
 
     /**

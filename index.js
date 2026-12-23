@@ -33,11 +33,14 @@ import {
   isWslLauncher,
   isEmptyShellConfig,
   normalizeShellConfig,
+  NIUBASH_COMMAND_LINE_BUDGET,
+  niubashArgvLengthError,
   POWERSHELL_UTF8_PREFACE,
   shellArgv,
   shellConfigKey,
   shellRunEnv,
   shellSwitchEnvFacts,
+  WINDOWS_COMMAND_LINE_MAX,
 } from './argv.js';
 import { BackgroundSessions, DEFAULT_MAX_JOBS, DEFAULT_MAX_LOG_BYTES, DEFAULT_AUTO_CLEANUP_KEEP } from './background.js';
 import { buildBackgroundTools } from './background-tools.js';
@@ -46,6 +49,7 @@ import { augmentAclFailure } from './acl-hint.js';
 import { appendDebugLog } from './debug-log.js';
 import { ForegroundLive } from './foreground-live.js';
 import { installTerminalIntegration, terminalPathForShell } from './terminal.js';
+import { diagnoseShellPath, diagnoseWorkdir, formatCheckedPaths } from './preflight.js';
 import {
   assetFor as embeddedAssetFor,
   embeddedInstalled,
@@ -1034,7 +1038,7 @@ function pathShells() {
   return entries;
 }
 
-let discovery = { at: 0, shells: [] };
+let discovery = { at: 0, shells: [], customPathDiagnostics: [] };
 /** Last non-empty discovery, kept after the cache is dropped for a re-scan. */
 let lastDiscoveredShells = [];
 
@@ -1270,14 +1274,35 @@ async function discoverShells(refresh = false) {
   }
   // Append manually-added shell paths (from the Settings "add path" field) so
   // they show up in the picker as normal, selectable options. A path already
-  // detected (same real path) is skipped to avoid a duplicate row.
+  // detected (same real path) is skipped to avoid a duplicate row. Paths that
+  // disappeared or stopped being a shell stay visible as diagnostics instead
+  // of vanishing silently: the page can explain why and offer Remove.
   const knownPaths = new Set(shells.map((shell) => String(shell.path).toLowerCase()));
+  const customPathDiagnostics = [];
   for (const rawPath of readCustomPaths()) {
-    let real = rawPath;
-    try { real = fs.realpathSync.native(rawPath); } catch { /* keep literal */ }
+    const diagnosis = diagnoseShellPath(rawPath);
+    if (!diagnosis.ok) {
+      customPathDiagnostics.push({
+        path: rawPath,
+        code: diagnosis.code,
+        message: diagnosis.message,
+        checked: diagnosis.checked,
+      });
+      continue;
+    }
+    const real = diagnosis.path;
     if (knownPaths.has(String(real).toLowerCase())) continue;
     const entry = classifyManualShell(real);
-    if (entry === undefined) continue; // path vanished / no longer a shell
+    if (entry === undefined) {
+      const checked = [...new Set([rawPath, real])];
+      customPathDiagnostics.push({
+        path: rawPath,
+        code: 'not-shell',
+        message: `手动添加的路径存在，但不是可用的 Shell（不是 bash 方言，也不是 PowerShell）：${real}（${formatCheckedPaths(checked)}）`,
+        checked,
+      });
+      continue;
+    }
     entry.manual = true;
     shells.push(entry);
     knownPaths.add(String(real).toLowerCase());
@@ -1292,7 +1317,7 @@ async function discoverShells(refresh = false) {
     if (advanced.hidden === true) shell.hidden = true;
     shell.advanced = advanced;
   }
-  discovery = { at: Date.now(), shells };
+  discovery = { at: Date.now(), shells, customPathDiagnostics };
   lastDiscoveredShells = shells;
   return shells;
 }
@@ -1503,21 +1528,21 @@ function withVersions(shells) {
 function findByPath(shells, candidate, distro) {
   if (typeof candidate !== 'string' || candidate.length === 0) return undefined;
   const sameDistro = (shell) => String(shell.distro ?? '') === String(distro ?? '');
-  let real;
-  try {
-    real = fs.realpathSync.native(candidate);
-  } catch {
-    // Store app-execution aliases cannot be resolved (EACCES); match them by
-    // their own path, which is what spawn uses.
-    const literal = shells.find((shell) => shell.path.toLowerCase() === candidate.toLowerCase() && sameDistro(shell));
-    if (literal !== undefined) return literal;
-    // Fall through: a manual path that realpath cannot resolve — accept it only
-    // if the file is actually present (a path that does not exist is an error).
-    if (fs.existsSync(candidate)) real = candidate;
-    else return undefined;
-  }
+  // An exact literal match also covers Store app-execution aliases whose
+  // realpath/stat can answer EACCES; spawning uses this path anyway.
+  const literal = shells.find((shell) => shell.path.toLowerCase() === candidate.toLowerCase() && sameDistro(shell));
+  if (literal !== undefined) return literal;
+  // Resolve the candidate the same way manual-add validation does: this
+  // follows symlinks and accepts a Windows path copied without `.exe`.
+  const diagnosis = diagnoseShellPath(candidate);
+  if (!diagnosis.ok) return undefined;
+  const real = diagnosis.path;
   const hit = shells.find((shell) => shell.path.toLowerCase() === real.toLowerCase() && sameDistro(shell));
   if (hit !== undefined) return hit;
+  // Do not misclassify the shared wsl.exe binary as a plain bash when a saved
+  // WSL distribution disappeared; the resolution diagnostic explains that.
+  const sameBinary = shells.find((shell) => shell.path.toLowerCase() === real.toLowerCase());
+  if (sameBinary !== undefined && sameBinary.distro !== undefined && !sameDistro(sameBinary)) return undefined;
   // Manual path not among discovered shells: validate it is a real file and
   // classify its dialect (bash-family vs PowerShell) so a non-shell or a
   // non-bash binary is not silently accepted.
@@ -1552,10 +1577,14 @@ function classifyManualShell(realPath) {
   let stamp = 'missing';
   try {
     const stat = fs.statSync(realPath);
+    // `fs.statSync` follows symlinks: a directory or special file is not a
+    // runnable shell, even when its name looks like `bash`.
+    if (!stat.isFile()) return undefined;
     stamp = `${stat.mtimeMs}:${stat.size}`;
-  } catch {
-    // A path that cannot be stat'ed is still classified; `missing` just means
-    // the memo entry is invalidated by any later successful stat.
+  } catch (error) {
+    // Store app-execution aliases may refuse a stat; only a real miss rules the
+    // path out up front. Other errors keep the probe fallback.
+    if (error?.code !== 'EACCES' && error?.code !== 'EPERM') return undefined;
   }
   const cacheKey = `${realPath.toLowerCase()}#${stamp}`;
   if (manualClassCache.has(cacheKey)) {
@@ -1601,11 +1630,59 @@ function classifyManualShell(realPath) {
 }
 
 /**
+ * Explain why a saved/configured shell path did not resolve to a shell.
+ *
+ * The diagnosis names the concrete problem (missing, directory, unexpanded
+ * variable, not a shell) and lists every candidate location checked, so the
+ * Settings page never has to silently fall back with only a path string.
+ * @param {string} candidate - the saved path text.
+ * @param {Array<Record<string, unknown>>} shells - currently detected shells.
+ * @param {string} [distro] - the saved WSL distro, when one was recorded.
+ * @returns {{ path: string, code: string, message: string, checked: string[] }} the diagnostic.
+ */
+function shellPathDiagnostic(candidate, shells, distro) {
+  const diagnosis = diagnoseShellPath(candidate);
+  if (!diagnosis.ok) {
+    return { path: candidate, code: diagnosis.code, message: diagnosis.message, checked: diagnosis.checked };
+  }
+  const checked = [...new Set([candidate, diagnosis.path])];
+  const oldLower = diagnosis.path.toLowerCase();
+  const samePath = shells.filter((shell) => String(shell.path ?? '').toLowerCase() === oldLower);
+  if (samePath.length > 0 && (distro !== undefined || samePath.some((shell) => shell.distro !== undefined))) {
+    const available = samePath.map((shell) => shell.distro).filter((name) => typeof name === 'string' && name.length > 0);
+    return {
+      path: candidate,
+      code: 'distro-missing',
+      message: `该 WSL 发行版当前不可用${typeof distro === 'string' && distro.length > 0 ? `：${distro}` : ''}`
+        + `（同一 wsl.exe 当前可用发行版：${available.length > 0 ? available.join('、') : '无'}）（${formatCheckedPaths(checked)}）`,
+      checked,
+    };
+  }
+  return {
+    path: candidate,
+    code: 'not-shell',
+    message: `文件存在，但不是可用的 Shell（不是 bash 方言，也不是 PowerShell）：${candidate}（${formatCheckedPaths(checked)}）`,
+    checked,
+  };
+}
+
+/** Build the fallback decision with the path diagnosis attached. */
+function fallbackDecision(shells, prefix, candidate, distro) {
+  const diagnostic = shellPathDiagnostic(candidate, shells, distro);
+  return {
+    shell: firstUsable(shells),
+    source: 'fallback',
+    warning: `${prefix}：${diagnostic.message}`,
+    diagnostic,
+  };
+}
+
+/**
  * Decide which shell the next command runs in: the Settings choice, then the
  * row's `shellPath`, then `shell`, then the first bash-compatible shell.
  * @param {Record<string, { get: () => unknown }>} config - the executor config.
  * @param {Array<Record<string, unknown>>} shells - detected shells.
- * @returns {{ shell: Record<string, unknown> | undefined, source: string, warning?: string }} the decision.
+ * @returns {{ shell: Record<string, unknown> | undefined, source: string, warning?: string, diagnostic?: object }} the decision.
  */
 /**
  * The first shell that is both compatible and actually usable right now: a
@@ -1625,24 +1702,27 @@ function resolveShell(config, shells) {
   if (selected !== null) {
     const hit = findByPath(shells, selected.path, selected.distro);
     if (hit !== undefined) return { shell: hit, source: 'selection' };
-    return {
-      shell: firstUsable(shells),
-      source: 'fallback',
-      warning: `保存的 shell 已不存在：${selected.path}`,
-    };
+    return fallbackDecision(shells, '保存的 shell 不可用', selected.path, selected.distro);
   }
   if (configuredPath.length > 0) {
     const hit = findByPath(shells, configuredPath);
     if (hit !== undefined) return { shell: hit, source: 'config' };
-    return {
-      shell: firstUsable(shells),
-      source: 'fallback',
-      warning: `配置的 shellPath 不存在：${configuredPath}`,
-    };
+    return fallbackDecision(shells, '配置的 shellPath 不可用', configuredPath);
   }
   if (configuredId.length > 0 && configuredId !== DEFAULT_SHELL) {
     const hit = shells.find((shell) => shell.id === configuredId && shell.compatible);
     if (hit !== undefined) return { shell: hit, source: 'config' };
+    return {
+      shell: firstUsable(shells),
+      source: 'fallback',
+      warning: `配置的 shell "${configuredId}" 当前不可用，已改用可用项。`,
+      diagnostic: {
+        path: '',
+        code: 'configured-shell-missing',
+        message: `未找到 id 为 "${configuredId}" 的可用 shell`,
+        checked: [],
+      },
+    };
   }
   return { shell: firstUsable(shells), source: 'auto' };
 }
@@ -1700,7 +1780,15 @@ async function resolveShellArgv(config, command, workdir, dshEnv = {}) {
   if (isNiu(shell) && shell.installed === false) {
     throw new Error('内置 Niubash 尚未安装；请在 设置 → Shell 选择器 点「安装内置 bash」或「重新扫描」下载');
   }
-  const cwd = workdir ?? process.cwd();
+  // Resolve and verify the working directory before approving or spawning:
+  // a relative path is anchored at the host cwd, and an invalid directory
+  // must fail immediately with its own message.
+  const cwdCheck = diagnoseWorkdir(workdir ?? process.cwd(), {
+    shellLabel: String(shell.label ?? ''),
+    isWsl: isWslLauncher(shell),
+  });
+  if (!cwdCheck.ok) throw new Error(cwdCheck.message);
+  const cwd = cwdCheck.cwd;
   const advanced = shellAdvanced(shell);
   const invocation = shellArgv(shell, command, {
     workdir: cwd,
@@ -1709,6 +1797,12 @@ async function resolveShellArgv(config, command, workdir, dshEnv = {}) {
     config: advanced,
     niuExe: resolveEmbeddedExe(),
   });
+  // Niubash's base64 handoff still shares Windows' ~32K command-line cap. Fail
+  // with a "write a script file" instruction before any approval or spawn.
+  const lengthProblem = niubashArgvLengthError(shell, invocation.argv, command, {
+    budget: NIUBASH_COMMAND_LINE_BUDGET,
+  });
+  if (lengthProblem !== undefined) throw new Error(lengthProblem);
   return {
     argv: invocation.argv,
     cwd,
@@ -1853,8 +1947,42 @@ function markExecutionShell(result, shell) {
 /** Build the executor class once the shipped package is available. */
 async function shellSwitchExecutor() {
   if (ShellSwitchExecutor !== null) return ShellSwitchExecutor;
-  const { SandboxBashExecutor, SandboxUnavailableError, classifyRunnerFailure, isRunnerSpawnFailure, sandboxDenialMarker } =
-    await shipped();
+  const {
+    SandboxBashExecutor,
+    SandboxUnavailableError,
+    approveEscalation,
+    classifyRunnerFailure,
+    isRunnerSpawnFailure,
+    sandboxDenialMarker,
+    validateEscalationArgs,
+  } = await shipped();
+  /**
+   * Can this execution ask DSH for a one-shot approval? The same facts the
+   * official bash tool needs: shipped escalation helpers and a live approval
+   * service on the Agent's context. Without them the retry would fail closed,
+   * so the ACL failure keeps the repair / full-session escape routes instead.
+   * @param {object} scope - the executor's context.
+   * @returns {boolean} whether an approval prompt can be shown.
+   */
+  const canRequestApproval = (...scopes) => {
+    if (typeof approveEscalation !== 'function' || typeof validateEscalationArgs !== 'function') return false;
+    for (const scope of scopes) {
+      if (scope === undefined || scope === null) continue;
+      try {
+        if (scope.approval !== undefined && scope.approval !== null) return true;
+      } catch {
+        // Undeclared services throw on direct property access; try get().
+      }
+      try {
+        if (typeof scope.get !== 'function') continue;
+        const service = scope.get('approval');
+        if (service !== undefined && service !== null) return true;
+      } catch {
+        // This scope cannot read the service; try the next one.
+      }
+    }
+    return false;
+  };
   /**
    * Did the sandbox provider reject this run as a policy denial?
    * @param {{ exitCode?: number|null, stderr: { text: string } }} result - the settled result.
@@ -1904,15 +2032,31 @@ async function shellSwitchExecutor() {
      * @param {AbortSignal} [signal] - cancellation of confinement preparation.
      * @returns {Promise<object>} the confined argv and classification facts.
      */
-    async confine(command, policy, signal, workdir, selectedShell) {
+    async confine(command, policy, signal, workdir, selectedShell, baseArgv) {
       const shell = selectedShell ?? (await this.current()).shell;
+      const argv = baseArgv ?? this.argvFor(shell, command, policy, workdir);
+      const earlyLength = niubashArgvLengthError(shell, argv, command, { budget: NIUBASH_COMMAND_LINE_BUDGET });
+      if (earlyLength !== undefined) throw new Error(earlyLength);
+      let prepared;
       try {
-        return await this.ctx.sandbox.confine(this.argvFor(shell, command, policy, workdir), policy, signal);
+        prepared = await this.ctx.sandbox.confine(argv, policy, signal);
       } catch (error) {
         // A Windows ACL preparation failure is a file-permission problem the
         // person has to fix once; say how, instead of leaving the raw Win32 code.
-        throw augmentAclFailure(error, policy?.workspaceRoot ?? workdir);
+        // When the host can ask for approval, also tell the model how to retry
+        // this exact command once with danger-full-access, which triggers the
+        // official foreground approval prompt instead of requiring a session-wide
+        // switch. Without an approval service the retry would only fail closed.
+        throw augmentAclFailure(error, policy?.workspaceRoot ?? workdir, {
+          canEscalate: canRequestApproval(this.ctx, this.approvalScope),
+        });
       }
+      // A sandbox runner prefix shares the same Windows command-line budget;
+      // re-check the final argv so a command that only barely fit raw does not
+      // reach CreateProcess with a truncated/failed line.
+      const wrappedLength = niubashArgvLengthError(shell, prepared?.argv, command, { budget: WINDOWS_COMMAND_LINE_MAX - 1 });
+      if (wrappedLength !== undefined) throw new Error(wrappedLength);
+      return prepared;
     }
 
     /**
@@ -1964,11 +2108,29 @@ async function shellSwitchExecutor() {
       // executed spec carries that payload; bash and WSL keep the command in
       // argv and leave stdin alone.
       const { shell } = await this.current();
+      // Preflight the working directory and command length before the sandbox
+      // prepares anything or a process is spawned. The failure then names the
+      // offending directory / command instead of surfacing a raw spawn ENOENT.
+      const requestedCwd = typeof spec.workdir === 'string' && spec.workdir.length > 0
+        ? spec.workdir
+        : (this.config?.cwd?.get?.() ?? process.cwd());
+      const cwdCheck = diagnoseWorkdir(requestedCwd, {
+        shellLabel: String(shell.label ?? ''),
+        isWsl: isWslLauncher(shell),
+      });
+      if (!cwdCheck.ok) throw new Error(cwdCheck.message);
+      const cwd = cwdCheck.cwd;
+      const argv = this.argvFor(shell, spec.command, policy, cwd);
+      const commandLength = niubashArgvLengthError(shell, argv, String(spec.command ?? ''), {
+        budget: NIUBASH_COMMAND_LINE_BUDGET,
+      });
+      if (commandLength !== undefined) throw new Error(commandLength);
       const promote = this.promotable(spec);
       // The shell's own advanced settings (extra variables, PATH prefix) ride on
       // the spec's env map, which the base layers over the ambient environment.
       const runSpec = {
         ...(isPowerShell(shell) ? { ...spec, ...this.powershellSpec(spec) } : spec),
+        workdir: cwd,
         env: shellRunEnv(shell, shellAdvanced(shell), spec.env),
         ...promote.take ? { onExpiry: 'none', signal: promote.signal } : {},
       };
@@ -1977,11 +2139,11 @@ async function shellSwitchExecutor() {
       const { mode } = policy ?? {};
       let confined;
       const pending = fullAccess
-        ? this.executeArgv(runSpec, this.argvFor(shell, spec.command, policy, spec.workdir))
+        ? this.executeArgv(runSpec, argv)
         : this.executeArgv(
           runSpec,
           async (signal) => {
-            const prepared = await this.confine(spec.command, { ...policy, mode }, signal, spec.workdir, shell);
+            const prepared = await this.confine(spec.command, { ...policy, mode }, signal, cwd, shell, argv);
             signal.throwIfAborted();
             confined = prepared;
             return prepared.argv;
@@ -1995,7 +2157,7 @@ async function shellSwitchExecutor() {
               denialSignatures: facts.denialSignatures,
               runnerFailureRules: facts.runnerFailureRules,
               runnerProgram: facts.argv[0],
-              workdir: spec.workdir,
+              workdir: cwd,
             });
           },
         );
@@ -2027,7 +2189,7 @@ async function shellSwitchExecutor() {
         ? undefined
         : (error) => {
           if (spec.signal?.aborted === true) spec.signal.throwIfAborted();
-          if (confined !== undefined && isRunnerSpawnFailure(error, confined.argv[0], spec.workdir)) {
+          if (confined !== undefined && isRunnerSpawnFailure(error, confined.argv[0], cwd)) {
             throw new SandboxUnavailableError(mode, String(error));
           }
           throw error;
@@ -2036,7 +2198,7 @@ async function shellSwitchExecutor() {
         ? expiredHandle(runSpec.timeoutMs)
         : promote.take
           ? this.armPromotion(started.execution, {
-            spec,
+            spec: runSpec,
             shell,
             startedAt,
             forward: promote.detach,
@@ -2050,7 +2212,7 @@ async function shellSwitchExecutor() {
           foregroundLive.attach({
             owner: String(this.ownerAgent?.id ?? ''),
             command: spec.command,
-            cwd: spec.workdir,
+            cwd,
             shellLabel: String(shell?.label ?? ''),
             handle,
           });
@@ -2331,6 +2493,8 @@ async function statePayload(ctx, config, refresh, settle = false, cachedShells =
           },
     source: decision.source,
     warning: decision.warning ?? null,
+    diagnostic: decision.diagnostic ?? null,
+    customPathDiagnostics: Array.isArray(discovery.customPathDiagnostics) ? discovery.customPathDiagnostics : [],
     customPaths: readCustomPaths(),
     terminal: {
       controller: terminalControllerIntegrated,
@@ -2653,12 +2817,12 @@ function registerRoutes(ctx, config) {
           const customPath = typeof body?.path === 'string' ? body.path.trim() : '';
           const hit = findByPath(shells, customPath, body?.distro);
           if (hit === undefined) {
-            const exists = customPath.length > 0 && fs.existsSync(customPath);
+            const diagnostic = shellPathDiagnostic(customPath, shells, body?.distro);
             return json(res, 400, {
               ok: false,
-              error: exists
-                ? `该文件不是可用的 shell（不是 bash 方言，也不是 PowerShell）：${customPath}`
-                : `未找到该 shell（路径不存在）：${customPath}`,
+              error: diagnostic.message,
+              code: diagnostic.code,
+              checked: diagnostic.checked,
             });
           }
           if (hit.compatible !== true) {
@@ -2683,14 +2847,27 @@ function registerRoutes(ctx, config) {
           }
           const rawPath = typeof body?.path === 'string' ? body.path.trim() : '';
           if (rawPath.length === 0) return json(res, 400, { ok: false, error: '路径为空' });
-          let real = rawPath;
-          try { real = fs.realpathSync.native(rawPath); } catch { /* keep literal */ }
-          if (!fs.existsSync(real)) {
-            return json(res, 400, { ok: false, error: `路径不存在：${rawPath}` });
+          // Explain missing paths, directories, unexpanded variables and
+          // extensionless Windows paths before probing the binary. The reply
+          // carries the checked locations for the page's status line.
+          const diagnosis = diagnoseShellPath(rawPath);
+          if (!diagnosis.ok) {
+            return json(res, 400, {
+              ok: false,
+              error: diagnosis.message,
+              code: diagnosis.code,
+              checked: diagnosis.checked,
+            });
           }
+          const real = diagnosis.path;
           const entry = classifyManualShell(real);
           if (entry === undefined) {
-            return json(res, 400, { ok: false, error: `该文件不是可用的 shell（不是 bash 方言，也不是 PowerShell）：${rawPath}` });
+            return json(res, 400, {
+              ok: false,
+              error: `文件存在，但不是可用的 Shell（不是 bash 方言，也不是 PowerShell）：${real}（${formatCheckedPaths(diagnosis.checked)}）`,
+              code: 'not-shell',
+              checked: diagnosis.checked,
+            });
           }
           addCustomPath(real);
           discovery = { at: 0, shells: [] }; // force re-discovery so it appears
@@ -2730,7 +2907,10 @@ function registerRoutes(ctx, config) {
           if (rawPath.length === 0) return json(res, 400, { ok: false, error: '路径为空' });
           const shells = await discoverShells(false);
           const hit = findByPath(shells, rawPath, body?.distro);
-          if (hit === undefined) return json(res, 404, { ok: false, error: `未找到该 shell：${rawPath}` });
+          if (hit === undefined) {
+            const diagnostic = shellPathDiagnostic(rawPath, shells, body?.distro);
+            return json(res, 404, { ok: false, error: diagnostic.message, code: diagnostic.code, checked: diagnostic.checked });
+          }
           const stored = writeShellAdvanced(hit, body?.config);
           discovery = { at: 0, shells: [] }; // the list carries the label/hidden flags
           return json(res, 200, { ...(await statePayload(ctx, config, false)), config: stored });
@@ -3152,6 +3332,10 @@ function attachAgent(ctx, config, agent) {
         // does not pass one), but a promoted job is filed under the conversation
         // that ran the command, exactly like `bg_start` does.
         executor.ownerAgent = agent;
+        // The approval service may live on the plugin's outer context; the
+        // executor only receives the isolated Agent scope, so keep a lookup
+        // scope for the one-shot ACL retry hint.
+        executor.approvalScope = ctx;
         // One tool per dialect, and only the one this selection needs: `bash`
         // runs a bash-family shell, the official `pwsh` tool is used for a
         // PowerShell selection. Mounting the unused one and hiding it would

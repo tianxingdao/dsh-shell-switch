@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Shell-path and directory preflight: `bash` and `bg_start` reject a missing or
+  non-directory working directory, unexpanded `%VAR%` / `$VAR` / `~` paths and
+  overlong Niubash commands before starting; `bg_start` resolves relative
+  working directories against the session workspace.
+- Manual shell paths report missing files, directories, unexpanded variables and
+  non-shell files with every checked location; entries that stop working remain
+  listed with their reason and a Remove button, and a saved selection that falls
+  back shows the reason and checked locations.
+- A Windows ACL sandbox-preparation failure on foreground `bash` now tells the
+  model it may retry the exact command once with
+  `sandbox_permissions: "danger-full-access"` and a justification when the host
+  can ask for approval; the existing DSH approval prompt then allows only that
+  one call outside the sandbox without switching the whole session.
+
 ## [0.5.1] — 2026-12-22
 
 ### Added

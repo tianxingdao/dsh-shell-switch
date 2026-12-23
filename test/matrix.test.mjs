@@ -31,6 +31,9 @@ import {
   isWslLauncher,
   isEmptyShellConfig,
   normalizeShellConfig,
+  NIUBASH_COMMAND_LINE_BUDGET,
+  niubashArgvLengthError,
+  niubashCommandLengthError,
   niuCommand,
   shellArgv,
   shellConfigKey,
@@ -136,6 +139,55 @@ test('every shell carries the command verbatim on both execution paths', () => {
   }
 });
 
+test('a Niubash command over the Windows command-line budget is refused before spawn', () => {
+  const shortCommand = 'printf ok';
+  const shortArgv = shellArgv(EMBEDDED, shortCommand, { workdir: 'C:\\work', niuExe: EMBEDDED.path }).argv;
+  assert.equal(
+    niubashArgvLengthError(EMBEDDED, shortArgv, shortCommand, { windows: true }),
+    undefined,
+    'a short command fits the budget',
+  );
+
+  // 25 KB of ASCII becomes ~33 KB of base64; with the executable and args it
+  // exceeds Windows' ~32K command line after argv quoting.
+  const longCommand = '#'.repeat(25000) + '\ntrue\n';
+  const longArgv = shellArgv(EMBEDDED, longCommand, { workdir: 'C:\\work', niuExe: EMBEDDED.path }).argv;
+  const error = niubashArgvLengthError(EMBEDDED, longArgv, longCommand, {
+    windows: true,
+    budget: NIUBASH_COMMAND_LINE_BUDGET,
+  });
+  assert.ok(error !== undefined, 'the long command is refused');
+  assert.match(error, /Niubash 命令过长/);
+  assert.match(error, /Base64 后约 \d+ 字符/);
+  assert.match(error, /脚本文件/);
+  assert.match(error, /32000/);
+
+  assert.equal(
+    niubashArgvLengthError(EMBEDDED, longArgv, longCommand, { windows: false }),
+    undefined,
+    'the Windows cap does not apply on POSIX hosts',
+  );
+  assert.equal(
+    niubashArgvLengthError(GIT_BASH, longArgv, longCommand, { windows: true }),
+    undefined,
+    'Git Bash is outside the Niubash preflight',
+  );
+  const localCommand = '#'.repeat(32500);
+  const localArgv = shellArgv(LOCAL_NIU, localCommand, { workdir: 'C:\\work' }).argv;
+  const localError = niubashArgvLengthError(LOCAL_NIU, localArgv, localCommand, { windows: true });
+  assert.ok(localError !== undefined, 'a local Niubash command is checked too');
+  assert.match(localError, /Niubash 命令过长/);
+  assert.doesNotMatch(localError, /Base64/, 'the local shell receives the command directly via -c');
+  assert.ok(
+    niubashCommandLengthError(EMBEDDED, longCommand, {
+      windows: true,
+      workdir: 'C:\\work',
+      niuExe: EMBEDDED.path,
+    }) !== undefined,
+    'the one-call helper builds the same invocation and rejects it',
+  );
+});
+
 test('the sandbox mode never changes how the shell is invoked', () => {
   // Confinement wraps the invocation (a runner argv around it) — it must not
   // leak into the per-shell shape, or one mode would behave differently from
@@ -232,6 +284,30 @@ test('the hint names the workspace of the mode that failed, and is idempotent', 
   }
 });
 
+test('with approval available, an ACL failure offers a one-shot foreground retry', () => {
+  for (const mode of MODES) {
+    const root = `D:\\work\\${mode}`;
+    const error = augmentAclFailure(aclFailure(root), 'D:\\fallback', { canEscalate: true });
+    assert.ok(error.message.includes('只放行这一条命令'), `${mode}: the one-shot route is explained`);
+    assert.ok(error.message.includes('sandbox_permissions: "danger-full-access"'), `${mode}: the exact field and value are named`);
+    assert.ok(error.message.includes('justification'), `${mode}: the justification argument is named`);
+    assert.match(
+      error.message,
+      /\[sandbox: sandbox preparation failed[^\]]*retry this exact command once[^\]]*approval prompt asks the user\]/,
+      `${mode}: the model-facing retry cue matches the official hint style`,
+    );
+    const again = augmentAclFailure(error, 'D:\\fallback', { canEscalate: true });
+    assert.equal(again.message, error.message, `${mode}: the retry hint is not repeated`);
+  }
+});
+
+test('without an approval channel the ACL hint does not promise a retry prompt', () => {
+  const error = augmentAclFailure(aclFailure('D:\\work'), 'D:\\fallback', { canEscalate: false });
+  assert.ok(error.message.includes('没有可用的审批通道'), 'the missing channel is stated');
+  assert.ok(!error.message.includes('[sandbox: sandbox preparation failed'), 'no model retry cue');
+  assert.ok(error.message.includes('danger-full-access'), 'the whole-session escape hatch stays documented');
+});
+
 test('an unrelated failure is returned unchanged', () => {
   const error = new Error('sandbox-local: windows-acl: something else');
   assert.equal(augmentAclFailure(error, 'D:\\work'), error);
@@ -242,9 +318,10 @@ test('a temp-lock failure points at TEMP instead of the workspace', () => {
   const error = new Error(
     'sandbox-local: windows-acl workspace grant failed: CreateFileW failed (Win32 5): D:\\Temp\\dsh-acl-locks\\a.lock',
   );
-  const augmented = augmentAclFailure(error, 'D:\\work');
+  const augmented = augmentAclFailure(error, 'D:\\work', { canEscalate: true });
   assert.ok(augmented.message.includes('TEMP') || augmented.message.includes('dsh-acl-locks'), 'TEMP guidance');
   assert.ok(!augmented.message.includes('takeown'), 'no workspace repair for a lock problem');
+  assert.ok(augmented.message.includes('sandbox_permissions: "danger-full-access"'), 'the one-shot retry applies to lock failures too');
 });
 
 // ---------------------------------------------------------------------------
