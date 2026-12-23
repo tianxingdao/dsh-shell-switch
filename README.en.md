@@ -2,8 +2,6 @@
 
 [![DSH](https://img.shields.io/badge/DSH-0.2.1--rc.2%2B-blue)](https://github.com/deepseek-ai/deepseek-harness) [![npm](https://img.shields.io/npm/v/dsh-shell-switch?color=cb3837&logo=npm&logoColor=white)](https://www.npmjs.com/package/dsh-shell-switch) [![downloads](https://img.shields.io/npm/dm/dsh-shell-switch?color=2ea44f&logo=npm&logoColor=white)](https://www.npmjs.com/package/dsh-shell-switch) [![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)](README.en.md#requirements) [![license](https://img.shields.io/github/license/tianxingdao/dsh-shell-switch?color=green)](LICENSE) [![GitHub stars](https://img.shields.io/github/stars/tianxingdao/dsh-shell-switch?logo=github)](https://github.com/tianxingdao/dsh-shell-switch)
 
-[![Tests](https://github.com/tianxingdao/dsh-shell-switch/actions/workflows/test.yml/badge.svg)](https://github.com/tianxingdao/dsh-shell-switch/actions/workflows/test.yml)
-
 English | [简体中文](README.md)
 
 > Give [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH) the Shell you choose (bundled Niubash, Git Bash, MSYS2, Cygwin, WSL, PowerShell and more): pick one in Settings and the next command uses it. The plugin bundles an online-installable, upgradable and rollback-capable [Niubash](https://github.com/unixwin/niubash), ready to use on Windows, and adds **persistent background jobs** that keep running after the tool call ends — viewable in DSH's official conversation panel or manageable in the optional `dsh-better-sidebar` sidebar.

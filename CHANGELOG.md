@@ -28,9 +28,15 @@ All notable changes to this project are documented here. The format follows
   and background jobs. Hosts without a skill registry are unaffected.
 - GitHub Actions runs `npm run check` and `npm pack --dry-run` on every
   push and pull request, across Ubuntu and Windows with Node 20, 22 and 24.
+- CI actions use `actions/checkout@v7` and `actions/setup-node@v7` (Node 24
+  action runtime).
 
 ### Fixed
 
+- The job-registry suite passes on Node 20 and 22 as well as Node 24: while
+  waiting for an `unref()`ed detached child to settle, the test now keeps a
+  referenced timer in the race (also turning a real hang into a readable
+  timeout). Node 20/22 no longer cancel the test for an empty event loop.
 - Background-job elapsed times follow the active UI language everywhere
   (Chinese `2小时25分` / `20分14秒` / `18秒`, English `2h 25m` / `20m 14s` /
   `18s`): the jobs sidebar and log view use the same wording as the official

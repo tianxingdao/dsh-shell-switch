@@ -44,6 +44,27 @@ async function waitFor(check, { timeout = 8000, interval = 50, message = 'condit
 }
 
 /**
+ * Wait for a detached child's settlement without letting Node 20/22's test
+ * runner decide the event loop is empty first: the child is `unref()`ed on
+ * purpose (so a real host can exit), but a test must keep its own loop alive
+ * while it awaits that child's exit. Keeping a ref'd timeout in the race both
+ * holds the loop open and turns a genuine hang into a readable failure.
+ */
+async function withTestTimeout(promise, timeout, message) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timed out waiting for ${message}`)), timeout);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * The subset of `ctx.jobs` the bridge uses, with the same important semantics:
  * ids are issued by the registry, `done` settles one record, cancel receives a
  * verbatim reason, and the owner's teardown asks producers to cancel.
@@ -186,7 +207,7 @@ class FakeJobs {
     for (const record of owned) {
       if (!record.settled) record.hooks.cancel('owner disposed');
     }
-    await Promise.all(owned.map((record) => record.done));
+    await withTestTimeout(Promise.all(owned.map((record) => record.done)), 8000, `owner ${owner} teardown`);
     for (const record of owned) {
       record.removed = true;
       this.records.delete(record.id);
@@ -197,7 +218,7 @@ class FakeJobs {
   async settled(id) {
     const record = this.records.get(id);
     if (record === undefined) throw new Error(`no such job: ${id}`);
-    await record.done;
+    await withTestTimeout(record.done, 8000, `registry job ${id} to settle`);
     return record;
   }
 }
