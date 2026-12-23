@@ -354,6 +354,9 @@ window.__ModuleLoader__.load({
       bgApprovedUnconfined: 'user-approved unconfined',
       bgJobId: 'job id',
       bgStopping: 'stopping',
+      bgDurationSeconds: '{seconds}s',
+      bgDurationMinutes: '{minutes}m {seconds}s',
+      bgDurationHours: '{hours}h {minutes}m',
       bgEmpty: 'No background jobs yet.',
       bgEmptySession: 'No background jobs in this conversation.',
       bgKill: 'Stop',
@@ -581,6 +584,9 @@ window.__ModuleLoader__.load({
       bgApprovedUnconfined: '经授权免沙箱',
       bgJobId: '任务 id',
       bgStopping: '停止中',
+      bgDurationSeconds: '{seconds}秒',
+      bgDurationMinutes: '{minutes}分{seconds}秒',
+      bgDurationHours: '{hours}小时{minutes}分',
       bgEmpty: '暂无后台任务。',
       bgEmptySession: '本会话暂无后台任务。',
       bgKill: '停止',
@@ -3306,15 +3312,71 @@ window.__ModuleLoader__.load({
         h('span', { style: { ...jobStyles.switchKnob, left: checked ? '15px' : '2px' } })),
       h('span', null, label));
 
-    /** Human-friendly elapsed "3m 12s". */
-    function elapsed(from, to) {
-      const ms = Math.max(0, (to ?? Date.now()) - (from ?? to ?? Date.now()));
-      const s = Math.floor(ms / 1000);
-      if (s < 60) return `${s}s`;
-      const m = Math.floor(s / 60);
-      if (m < 60) return `${m}m ${s % 60}s`;
-      const hrs = Math.floor(m / 60);
-      return `${hrs}h ${m % 60}m`;
+    /**
+     * Human-friendly elapsed duration in the active UI language: Chinese
+     * "2小时25分" / "20分14秒" / "18秒", English "2h 25m" / "20m 14s" / "18s".
+     * Uses the same word choices and placeholders as the official session
+     * panel so the two timers cannot alternate between Chinese and English.
+     * Falls back to the compact English form when no translator is supplied.
+     */
+    function elapsed(from, to, t) {
+      const totalSeconds = Math.floor(Math.max(0, (to ?? Date.now()) - (from ?? to ?? Date.now())) / 1000);
+      const seconds = totalSeconds % 60;
+      const totalMinutes = Math.floor(totalSeconds / 60);
+      const minutes = totalMinutes % 60;
+      const hours = Math.floor(totalMinutes / 60);
+      if (typeof t === 'function') {
+        if (hours > 0) return t('bgDurationHours', { hours, minutes });
+        if (totalMinutes > 0) return t('bgDurationMinutes', { minutes: totalMinutes, seconds });
+        return t('bgDurationSeconds', { seconds: totalSeconds });
+      }
+      if (hours > 0) return `${hours}h ${minutes}m`;
+      if (totalMinutes > 0) return `${totalMinutes}m ${seconds}s`;
+      return `${totalSeconds}s`;
+    }
+
+    /**
+     * Collect one conversation's manager job times by every id the job has
+     * carried. The official registry stamps its own startedAt when a live job
+     * is re-registered after a plugin reload, so its projection is patched
+     * from these manager times instead of rewriting the rendered DOM.
+     */
+    function managerTimesOf(activeJobs) {
+      const times = new Map();
+      for (const job of Array.isArray(activeJobs) ? activeJobs : []) {
+        if (job === null || typeof job !== 'object' || typeof job.id !== 'string' || job.id.length === 0) continue;
+        if (!Number.isFinite(job.startedAt)) continue;
+        const time = {
+          startedAt: job.startedAt,
+          ...Number.isFinite(job.endedAt) ? { finishedAt: job.endedAt } : {},
+        };
+        for (const id of [job.id, ...(Array.isArray(job.registryIds) ? job.registryIds : [])]) {
+          if (typeof id === 'string' && id.length > 0) times.set(id, time);
+        }
+      }
+      return times;
+    }
+
+    /**
+     * Replace official rows' registration/settlement times with the manager's
+     * real times when an id matches. Returns the same array when nothing
+     * changed, or a shallow patched copy (official rows are never mutated).
+     */
+    function preferManagerTimes(rows, times) {
+      if (!Array.isArray(rows) || !(times instanceof Map) || times.size === 0) return rows;
+      let changed = false;
+      const next = rows.map((row) => {
+        if (row === null || typeof row !== 'object' || row.id === undefined) return row;
+        const time = times.get(String(row.id));
+        if (time === undefined) return row;
+        const startedAt = Number.isFinite(time.startedAt) ? time.startedAt : row.startedAt;
+        const hasFinished = Number.isFinite(time.finishedAt);
+        const finishedAt = hasFinished ? time.finishedAt : row.finishedAt;
+        if (startedAt === row.startedAt && finishedAt === row.finishedAt) return row;
+        changed = true;
+        return { ...row, startedAt, ...(hasFinished ? { finishedAt } : {}) };
+      });
+      return changed ? next : rows;
     }
 
     /** Local "YYYY-MM-DD HH:mm:ss" for a timestamp in milliseconds. */
@@ -3717,7 +3779,7 @@ window.__ModuleLoader__.load({
                   h('div', { style: jobStyles.fullMetaLeft },
                     props.job?.pid ? h('span', null, `pid ${props.job.pid}`) : null,
                     props.job ? h('span', { style: { color: jobStatusTone(props.job) } }, jobStatusLabel(props.job, t)) : null,
-                    props.job ? h('span', null, elapsed(props.job.startedAt, props.job.endedAt)) : null),
+                    props.job ? h('span', null, elapsed(props.job.startedAt, props.job.endedAt, t)) : null),
                   h('div', { style: jobStyles.fullMetaRight },
                     props.job?.shellLabel ? h('span', { style: { whiteSpace: 'nowrap', flex: '0 0 auto' } }, `${t('bgTerminalMeta')}：${props.job.shellLabel}`) : null,
                     props.job?.cwd ? h('span', { style: { ...jobStyles.fullMetaItem, flex: '0 1 auto', minWidth: 0 }, title: props.job.cwd }, `${t('bgExecPath')}：${props.job.cwd}`) : null,
@@ -3867,7 +3929,8 @@ window.__ModuleLoader__.load({
           if (entry.disposed) return;
           const rawLimit = Number(data?.officialRetain);
           const limit = Number.isFinite(rawLimit) ? Math.max(0, Math.floor(rawLimit)) : 20;
-          const jobs = (Array.isArray(data?.active) ? data.active : [])
+          const activeJobs = Array.isArray(data?.active) ? data.active : [];
+          const jobs = activeJobs
             .filter((job) => job !== null && typeof job === 'object'
               && typeof job.id === 'string' && job.id.length > 0
               && isTerminal(job.status)
@@ -3875,12 +3938,16 @@ window.__ModuleLoader__.load({
               && Number(job.bytes ?? 0) > 0)
             .sort((left, right) => (Number(right.endedAt) || 0) - (Number(left.endedAt) || 0))
             .slice(0, limit);
+          const times = managerTimesOf(activeJobs);
           const signature = `${limit}:` + jobs
             .map((job) => `${job.id}:${job.status}:${job.endedAt ?? ''}:${job.bytes ?? 0}`)
-            .join('|');
+            .join('|') + '#' + [...times.entries()]
+            .map(([id, time]) => `${id}:${time.startedAt}:${time.finishedAt ?? ''}`)
+            .sort().join('|');
           if (entry.signature === signature) return;
           entry.signature = signature;
           entry.jobs = jobs;
+          entry.times = times;
           for (const [id, value] of [...officialHistoryLookup]) {
             if (value.sessionId === sessionId) officialHistoryLookup.delete(id);
           }
@@ -3907,8 +3974,10 @@ window.__ModuleLoader__.load({
         if (cache !== null && cache.base === base && cache.version === version) return cache.snapshot;
         const rows = { ...(base.rows ?? {}) };
         for (const [sessionId, entry] of sessions) {
-          if (entry.jobs.length === 0) continue;
-          const live = Array.isArray(rows[sessionId]) ? rows[sessionId] : [];
+          if (entry.jobs.length === 0 && entry.times.size === 0) continue;
+          const officialRows = Array.isArray(rows[sessionId]) ? rows[sessionId] : [];
+          const live = preferManagerTimes(officialRows, entry.times);
+          if (live !== officialRows) rows[sessionId] = live;
           const liveIds = new Set();
           for (const row of live) {
             if (row !== null && typeof row === 'object' && row.id !== undefined) liveIds.add(String(row.id));
@@ -3924,6 +3993,7 @@ window.__ModuleLoader__.load({
             additions.push(view);
           }
           if (additions.length > 0) rows[sessionId] = [...live, ...additions];
+          else if (live !== officialRows) rows[sessionId] = live;
         }
         const snapshot = { ...base, rows };
         cache = { base, version, snapshot };
@@ -3939,7 +4009,7 @@ window.__ModuleLoader__.load({
         const sid = String(sessionId);
         let entry = sessions.get(sid);
         if (entry === undefined) {
-          entry = { refs: 0, jobs: [], loading: false, disposed: false, signature: null, timer: null };
+          entry = { refs: 0, jobs: [], times: new Map(), loading: false, disposed: false, signature: null, timer: null };
           sessions.set(sid, entry);
         }
         entry.refs += 1;
@@ -4091,18 +4161,6 @@ window.__ModuleLoader__.load({
             row.removeAttribute('data-dsh-sw-job-row');
             if (existing !== null) existing.remove();
             continue;
-          }
-          // Re-registering a live job after a plugin reload gives the official
-          // registry a fresh startedAt, so its running timer would restart from
-          // the reload while the sidebar keeps the real start time. Use the
-          // manager's start time for live rows so both views agree.
-          if (Number.isFinite(job.startedAt)
-            && (job.status === 'running' || job.status === 'stopping' || job.status === 'orphan')) {
-            const time = row.querySelector('[data-activity-time]');
-            if (time !== null) {
-              const text = elapsed(job.startedAt, job.endedAt);
-              if (time.textContent !== text) time.textContent = text;
-            }
           }
           if (!row.hasAttribute('data-dsh-sw-job-row')) row.setAttribute('data-dsh-sw-job-row', '');
           let button = existing;
@@ -4831,7 +4889,7 @@ window.__ModuleLoader__.load({
         const commandText = typeof job.command === 'string' ? job.command.trim() : '';
         const showCommand = commandText.length > 0 && commandText !== String(job.label ?? '').trim();
         const status = statusLabel(job);
-        const duration = elapsed(job.startedAt, job.endedAt);
+        const duration = elapsed(job.startedAt, job.endedAt, t);
         const tone = statusTone(job);
         const meta = [neutral, status, approved, duration].filter(Boolean).join(' · ');
         return h('div', { key: job.id },

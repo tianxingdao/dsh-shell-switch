@@ -53,6 +53,8 @@
     "terminal.js",
     "preflight.js",
     "acl-hint.js",
+    "skill.js",
+    "skills/",
     "CHANGELOG.md",
     "embedded.js",
     "docs/screenshots/"
@@ -95,8 +97,8 @@
     }
   },
   "scripts": {
-    "check": "node --check index.js && node --check client.js && node --check background.js && node --check background-jobs.js && node --check background-tools.js && node --check debug-log.js && node --check foreground-live.js && node --check terminal.js && node --check preflight.js && node --check acl-hint.js && node scripts/verify-package-files.mjs && npm test",
-    "test": "node test/background.test.mjs && node test/maintenance.test.mjs && node test/foreground-live.test.mjs && node test/bg-approval.test.mjs && node test/job-registry.test.mjs && node test/preflight.test.mjs && node test/matrix.test.mjs && node test/embedded.test.mjs && node test/client-ansi.test.mjs",
+    "check": "node --check index.js && node --check client.js && node --check background.js && node --check background-jobs.js && node --check background-tools.js && node --check debug-log.js && node --check foreground-live.js && node --check terminal.js && node --check preflight.js && node --check acl-hint.js && node --check skill.js && node scripts/verify-package-files.mjs && npm test",
+    "test": "node test/background.test.mjs && node test/maintenance.test.mjs && node test/foreground-live.test.mjs && node test/bg-approval.test.mjs && node test/job-registry.test.mjs && node test/preflight.test.mjs && node test/skill.test.mjs && node test/matrix.test.mjs && node test/embedded.test.mjs && node test/client-ansi.test.mjs && node test/client-duration.test.mjs",
     "prepublishOnly": "npm run check"
   },
   "publishConfig": {

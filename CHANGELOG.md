@@ -21,6 +21,21 @@ All notable changes to this project are documented here. The format follows
   `sandbox_permissions: "danger-full-access"` and a justification when the host
   can ask for approval; the existing DSH approval prompt then allows only that
   one call outside the sandbox without switching the whole session.
+- An on-demand bundled skill `troubleshoot-shell-switch` is registered when the
+  host provides `ctx.skills`. Only its name and short description enter a
+  session's skill catalog; loading it returns a concise guide covering shell
+  selection, launch preflight, manual paths, bundled Niubash, WSL/PowerShell
+  and background jobs. Hosts without a skill registry are unaffected.
+
+### Fixed
+
+- Background-job elapsed times follow the active UI language everywhere
+  (Chinese `2小时25分` / `20分14秒` / `18秒`, English `2h 25m` / `20m 14s` /
+  `18s`): the jobs sidebar and log view use the same wording as the official
+  session panel, and the official panel's live timer is no longer rewritten
+  from the DOM in a second format. Live rows adopted after a plugin reload keep
+  the manager's real start time in the official snapshot, so the timer no
+  longer alternates between `小时`/`h` and `秒`/`s` or restarts on reload.
 
 ## [0.5.1] — 2026-12-22
 

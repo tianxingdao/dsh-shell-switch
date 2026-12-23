@@ -47,6 +47,7 @@ import { buildBackgroundTools } from './background-tools.js';
 import { BackgroundJobBridge, DEFAULT_OFFICIAL_RETAIN, normalizeOfficialRetain } from './background-jobs.js';
 import { augmentAclFailure } from './acl-hint.js';
 import { appendDebugLog } from './debug-log.js';
+import { registerTroubleshootingSkill } from './skill.js';
 import { ForegroundLive } from './foreground-live.js';
 import { installTerminalIntegration, terminalPathForShell } from './terminal.js';
 import { diagnoseShellPath, diagnoseWorkdir, formatCheckedPaths } from './preflight.js';
@@ -3706,6 +3707,7 @@ export function apply(ctx, config) {
   }, 'dsh-shell-switch: per-agent bash tool');
   ctx.effect(() => registerRoutes(ctx, config), 'dsh-shell-switch: settings API');
   registerShellEnvFacts(ctx, config);
+  registerTroubleshootingSkill(ctx, { debug });
   // Optional better-sidebar / official-terminal integration. The controller is
   // decorated in memory only: no other plugin's files or Config are changed.
   ctx.inject(['terminalController'], (serviceCtx) => {

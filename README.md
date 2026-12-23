@@ -33,6 +33,7 @@
 - **官方会话面板集成**：后台任务会出现在 DSH 会话面板的「后台任务」分组里，和 `job_output` / `job_kill`、完成通知、停止按钮使用同一个任务。
 - **可选的侧栏面板**：安装 `dsh-better-sidebar` 后，可以在侧栏里按会话查看后台任务、看流式日志和停止任务；不安装也不影响其他功能。
 - **可选的侧边终端跟随**：安装 `dsh-better-sidebar` 后，新建侧边终端默认使用当前选择的 shell，已有终端不受影响。
+- **按需故障排查技能**：宿主提供技能（Skill）功能时，会自动带一个内置技能 `troubleshoot-shell-switch`。平时只在技能目录里显示名称和一行说明；遇到 Shell 选错、启动失败、内置 Niubash 或后台任务问题时，模型或用户再加载完整排查步骤。
 
 ## 环境要求
 
@@ -175,6 +176,7 @@ Windows 上 DSH 默认没有 bash，插件自带一份 [Niubash](https://github.
 | 改了插件配置但没反应 | Host 侧改动需要重启（重新加载 bundle）；只改客户端 `client.js` 时刷新页面即可 |
 | 提示 Niubash 命令过长 | 把命令写入一个临时 `.sh` 脚本，再用 `bash` 执行该脚本 |
 | 提示工作目录不可用 | 确认路径存在且是文件夹；去掉 `%VAR%` / `$VAR` / `~` 等未展开写法；WSL 的工作目录要填本机 Windows 路径 |
+| 想让模型系统排查本插件的问题 | 让助手加载内置技能 `troubleshoot-shell-switch`（需要宿主支持技能） |
 
 ### Windows：命令报 `Win32 5` / `SetNamedSecurityInfoW`
 

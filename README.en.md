@@ -33,6 +33,7 @@ English | [简体中文](README.md)
 - **Official conversation panel integration**: jobs appear in the panel's Background jobs section, sharing the same job with `job_output` / `job_kill`, completion notices and the stop button.
 - **Optional sidebar panel**: with `dsh-better-sidebar`, view jobs by conversation, read streaming logs and stop them from the sidebar. Other features work without it.
 - **Optional sidebar terminal follow**: with `dsh-better-sidebar`, new sidebar terminals use the selected shell; existing terminals are unaffected.
+- **On-demand troubleshooting skill**: when the host provides DSH skills, the plugin bundles `troubleshoot-shell-switch`. Normally only its name and one-line description appear in the skill catalog; when shell selection, launch preflight, bundled Niubash or background jobs misbehave, the model or user loads the full guide on demand.
 
 ## Requirements
 
@@ -175,6 +176,7 @@ Selection priority: the choice saved in Settings → `shellPath` → `shell` →
 | Plugin config changed but nothing happened | Host-side changes need a DSH restart (reload the bundle); client-only `client.js` changes need a page refresh |
 | It says the Niubash command is too long | Write the command to a temporary `.sh` script and run that script with `bash` |
 | It says the working directory is unavailable | Make sure the path exists and is a directory; replace unexpanded `%VAR%` / `$VAR` / `~`; for WSL, use a Windows host path |
+| You want the model to troubleshoot this plugin systematically | Ask the assistant to load the bundled `troubleshoot-shell-switch` skill (requires host skill support) |
 
 ### Windows: `Win32 5` / `SetNamedSecurityInfoW`
 
