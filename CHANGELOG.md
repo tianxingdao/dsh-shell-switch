@@ -26,6 +26,8 @@ All notable changes to this project are documented here. The format follows
   session's skill catalog; loading it returns a concise guide covering shell
   selection, launch preflight, manual paths, bundled Niubash, WSL/PowerShell
   and background jobs. Hosts without a skill registry are unaffected.
+- GitHub Actions runs `npm run check` and `npm pack --dry-run` on every
+  push and pull request, across Ubuntu and Windows with Node 20, 22 and 24.
 
 ### Fixed
 

@@ -2,6 +2,8 @@
 
 [![DSH](https://img.shields.io/badge/DSH-0.2.1--rc.2%2B-blue)](https://github.com/deepseek-ai/deepseek-harness) [![npm](https://img.shields.io/npm/v/dsh-shell-switch?color=cb3837&logo=npm&logoColor=white)](https://www.npmjs.com/package/dsh-shell-switch) [![downloads](https://img.shields.io/npm/dm/dsh-shell-switch?color=2ea44f&logo=npm&logoColor=white)](https://www.npmjs.com/package/dsh-shell-switch) [![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)](README.md#环境要求) [![license](https://img.shields.io/github/license/tianxingdao/dsh-shell-switch?color=green)](LICENSE) [![GitHub stars](https://img.shields.io/github/stars/tianxingdao/dsh-shell-switch?logo=github)](https://github.com/tianxingdao/dsh-shell-switch)
 
+[![Tests](https://github.com/tianxingdao/dsh-shell-switch/actions/workflows/test.yml/badge.svg)](https://github.com/tianxingdao/dsh-shell-switch/actions/workflows/test.yml)
+
 [English](README.en.md) | 简体中文
 
 > 给 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）换上自选的 Shell（内置 Niubash、Git Bash、MSYS2、Cygwin、WSL、PowerShell 等），设置里选一个，下一条命令即生效；自带 Windows 开箱即用、可在线安装/升级/回滚的 [Niubash](https://github.com/unixwin/niubash)，并提供**持久后台任务**：工具调用结束后仍继续运行，可在 DSH 官方会话面板或可选侧栏 `dsh-better-sidebar` 中管理。
