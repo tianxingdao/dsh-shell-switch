@@ -212,18 +212,23 @@ export function buildBackgroundTools(deps) {
       }
       const policyMode = typeof policy?.mode === 'string' ? policy.mode : undefined;
       const restricted = policyMode !== undefined && policyMode !== 'danger-full-access';
+      // WSL processes are outside the Windows file sandbox and can reach
+      // Windows files under /mnt; say so in every restricted-mode message.
+      const wslExposure = resolved?.dialect === 'wsl' || resolved?.wslDistro !== undefined
+        ? ' WSL is outside the Windows file sandbox and can access Windows files under /mnt (WSL 不受 Windows 沙箱限制，可通过 /mnt 访问 Windows 文件).'
+        : '';
       let sandboxResult;
       if (restricted) {
         if (rawPermission === undefined) {
           const hint = canEscalate
-            ? `bg_start was not started: this session uses the "${policyMode}" sandbox, and a detached background process cannot be confined. If the user genuinely needs a persistent background process, retry this exact call with sandbox_permissions: "danger-full-access" and a justification; DSH will ask the user to approve one unconfined background run. Without approval nothing is started.`
-            : `bg_start was not started: this session uses the "${policyMode}" sandbox, and a detached background process cannot be confined. This host cannot request approval; switch to danger-full-access to run a persistent background process.`;
+            ? `bg_start was not started: this session uses the "${policyMode}" sandbox, and a detached background process cannot be confined. If the user genuinely needs a persistent background process, retry this exact call with sandbox_permissions: "danger-full-access" and a justification; DSH will ask the user to approve one unconfined background run. Without approval nothing is started.${wslExposure}`
+            : `bg_start was not started: this session uses the "${policyMode}" sandbox, and a detached background process cannot be confined. This host cannot request approval; switch to danger-full-access to run a persistent background process.${wslExposure}`;
           return { ok: false, error: hint, sandbox: sandboxFacts({ policyMode, requiresApproval: true }) };
         }
         if (!canEscalate) {
           return {
             ok: false,
-            error: `bg_start was not started: this session uses the "${policyMode}" sandbox and this host cannot request approval. Switch to danger-full-access to run a persistent background process.`,
+            error: `bg_start was not started: this session uses the "${policyMode}" sandbox and this host cannot request approval. Switch to danger-full-access to run a persistent background process.${wslExposure}`,
             sandbox: sandboxFacts({ policyMode, requiresApproval: true }),
           };
         }
@@ -233,7 +238,7 @@ export function buildBackgroundTools(deps) {
         const shellName = typeof resolved.shellLabel === 'string' && resolved.shellLabel.trim().length > 0
           ? resolved.shellLabel.trim()
           : 'selected shell';
-        const approvalReason = `persistent background job outside the sandbox until stopped [shell: ${shellName}]: ${String(justification).trim()}`;
+        const approvalReason = `persistent background job outside the sandbox until stopped [shell: ${shellName}]${wslExposure ? `;${wslExposure}` : ''}: ${String(justification).trim()}`;
         try {
           const granted = await escalation.approveEscalation(
             {

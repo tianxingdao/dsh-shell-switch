@@ -31,6 +31,11 @@ function readSnapshot(reader) {
   }
 }
 
+/** Are these the shell tool names whose running output the card mirrors? */
+export function isShellToolName(name) {
+  return name === 'bash' || name === 'pwsh';
+}
+
 /** Combine the two captured streams the way the final result is presented. */
 export function joinLiveOutput(stdout, stderr) {
   const out = String(stdout ?? '');

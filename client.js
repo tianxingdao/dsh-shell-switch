@@ -14,9 +14,9 @@ window.__ModuleLoader__.load({
     /** The status filters the sidebar's jobs tab can open with. */
     const BG_DEFAULT_FILTERS = new Set(['all', 'running', 'failed']);
     const normalizeJobFilter = (value) => (BG_DEFAULT_FILTERS.has(value) ? value : 'all');
-    /** Built-in Niubash download sources. */
-    const EMBEDDED_SOURCES = new Set(['github', 'ghproxy']);
-    const normalizeEmbeddedSource = (value) => (EMBEDDED_SOURCES.has(value) ? value : 'github');
+    /** Built-in Niubash download sources; auto races both and remembers the fastest. */
+    const EMBEDDED_SOURCES = new Set(['auto', 'github', 'ghproxy']);
+    const normalizeEmbeddedSource = (value) => (EMBEDDED_SOURCES.has(value) ? value : 'auto');
 
     // Optional integration presence is reactive: better-sidebar may load after
     // this settings page is already mounted.
@@ -210,7 +210,7 @@ window.__ModuleLoader__.load({
     /** English copy for the Shell selector page. */
     const en = {
       shellPageTitle: 'Shell selector (dsh-shell-switch)',
-      shellPageHint: 'dsh-shell-switch supplies the bash tool on this host: choose the local shell it runs below.',
+      shellPageHint: 'dsh-shell-switch supplies the bash tool on this host: choose the default shell for all conversations here. The switch in a conversation box changes only that conversation.',
       limitsNote: 'and the Command timeout / Per-stream output cap on the Plugins → Terminal page belong to the official terminal executor only — this plugin has its own timeoutMs / maxOutputBytes.',
       notesTitle: 'Plugin info',
       infoMore: 'More information',
@@ -253,6 +253,8 @@ window.__ModuleLoader__.load({
       advIgnored: 'ignored (no KEY=VALUE): ',
       composerTitle: 'Command shell',
       composerHeader: 'Shell switch',
+      composerHeaderSession: 'Shell switch · this conversation',
+      composerSession: 'this conversation',
       composerNone: 'Auto',
       composerFollowGlobal: 'Follow global setting',
       composerHide: 'Hide from this box',
@@ -290,15 +292,16 @@ window.__ModuleLoader__.load({
       embShow: 'Show built-in Niubash',
       embHideSaved: 'Built-in Niubash section hidden.',
       embSource: 'Download source',
+      embSourceAuto: 'Automatic (fastest source)',
       embSourceGithub: 'GitHub (official)',
       embSourceGhproxy: 'China mirror (gh-proxy.com)',
-      embSourceHint: 'The China mirror fetches update checks, the release archive and its checksum file through the third-party gh-proxy.com service. A custom embedded.baseUrl or embedded.releasesApi in the plugin config takes precedence.',
+      embSourceHint: 'Automatic speeds up both GitHub and the China mirror before the first download, then remembers the faster one as the default source. You can also pin a source. The China mirror goes through the third-party gh-proxy.com service for update checks, the release archive and its checksum file; a custom embedded.baseUrl or embedded.releasesApi in the plugin config takes precedence.',
       embSourceSaved: 'Download source updated',
       embStateInstalled: 'Installed',
       embCurrentVersion: 'Current version',
       embStateMissing: 'Not installed',
       embNeedsUpgrade: 'This built-in version is below the recommended minimum {min}; use "Check for updates" to upgrade. Official niubash issues warn that versions below it may delete directory contents.',
-      embExplain: 'The bash bundled with this plugin — Windows needs no separate Bash install. Linux/macOS already ship bash, so this item is optional.',
+      embExplain: 'The bash bundled with this plugin — Windows needs no separate Bash install. A fresh install downloads the latest Niubash release (falling back to the pinned baseline when the check fails). Linux/macOS already ship bash, so this item is optional.',
       embInstall: 'Download built-in bash',
       embRemove: 'Remove built-in bash',
       embWorking: 'Working…',
@@ -308,6 +311,8 @@ window.__ModuleLoader__.load({
       embInstalled: 'Built-in bash installed',
       embRemoved: 'Built-in bash removed',
       embFailed: 'Built-in bash action failed',
+      embProgressChecking: 'Checking the latest release…',
+      embProgressProbe: 'Testing download sources…',
       embProgressDownload: 'Downloading…',
       embProgressVerify: 'Verifying SHA256…',
       embProgressExtract: 'Extracting…',
@@ -352,6 +357,7 @@ window.__ModuleLoader__.load({
       bgOrphan: 'detached',
       bgPromoted: 'took over on timeout',
       bgApprovedUnconfined: 'user-approved unconfined',
+      sessionUnconfined: 'unconfined this session',
       bgJobId: 'job id',
       bgStopping: 'stopping',
       bgDurationSeconds: '{seconds}s',
@@ -439,7 +445,7 @@ window.__ModuleLoader__.load({
     /** Simplified Chinese copy for the Shell selector page. */
     const zh = {
       shellPageTitle: 'Shell 选择器（dsh-shell-switch）',
-      shellPageHint: '本机实际的 bash 工具由 dsh-shell-switch 提供：在下面选择它运行的本地 shell。',
+      shellPageHint: '本机实际的 bash 工具由 dsh-shell-switch 提供：这里选择所有会话的默认 Shell；对话框里的 Shell 选择器只改当前会话。',
       limitsNote: '而插件 → 终端 页的「命令超时」「单流输出上限」只作用于官方终端执行器，本插件另有自己的 timeoutMs / maxOutputBytes。',
       notesTitle: '插件信息',
       infoMore: '更多说明',
@@ -483,6 +489,8 @@ window.__ModuleLoader__.load({
       advIgnored: '已忽略（缺少 KEY=VALUE）：',
       composerTitle: '命令终端',
       composerHeader: 'Shell 选择',
+      composerHeaderSession: 'Shell 选择 · 本会话',
+      composerSession: '本会话',
       composerNone: '自动',
       composerFollowGlobal: '跟随全局',
       composerHide: '不再显示',
@@ -520,15 +528,16 @@ window.__ModuleLoader__.load({
       embShow: '显示内置 Niubash',
       embHideSaved: '已隐藏内置 Niubash 区域。',
       embSource: '下载源',
+      embSourceAuto: '自动（选最快的源）',
       embSourceGithub: 'GitHub 官方',
       embSourceGhproxy: '国内加速（gh-proxy.com）',
-      embSourceHint: '国内加速会通过第三方服务 gh-proxy.com 访问 GitHub（更新检查、安装包和校验文件都会走这个源）；插件配置里的 embedded.baseUrl / embedded.releasesApi 如已填写则优先。',
+      embSourceHint: '选「自动」时，首次下载前会同时测速 GitHub 官方和国内加速，选最快并记住为默认下载源；之后不用再测。也可以手动固定一个源。国内加速通过第三方服务 gh-proxy.com 访问 GitHub（更新检查、安装包和校验文件都会走这个源）；插件配置里的 embedded.baseUrl / embedded.releasesApi 如已填写则优先。',
       embSourceSaved: '下载源已切换',
       embStateInstalled: '已安装',
       embCurrentVersion: '当前版本',
       embStateMissing: '未安装',
       embNeedsUpgrade: '当前内置版本低于建议的最低版本 {min}，建议点击「检查更新」升级。niubash官方issues提示低于此版本可能误删目录内容',
-      embExplain: '本插件自带的 bash，Windows 上无需另装 Bash。Linux/macOS 系统已有 bash，此项为可选项。',
+      embExplain: '本插件自带的 bash，Windows 上无需另装 Bash。首次安装会自动下载最新的 Niubash 版本（检查失败时使用内置基线版）。Linux/macOS 系统已有 bash，此项为可选项。',
       embInstall: '下载内置 bash',
       embRemove: '移除内置 bash',
       embWorking: '处理中…',
@@ -538,6 +547,8 @@ window.__ModuleLoader__.load({
       embInstalled: '内置 bash 已安装',
       embRemoved: '内置 bash 已移除',
       embFailed: '内置 bash 操作失败',
+      embProgressChecking: '正在获取最新版本…',
+      embProgressProbe: '正在测试下载源速度…',
       embProgressDownload: '正在下载…',
       embProgressVerify: '正在校验 SHA256…',
       embProgressExtract: '正在解压…',
@@ -582,6 +593,7 @@ window.__ModuleLoader__.load({
       bgOrphan: '已脱管',
       bgPromoted: '超时接管',
       bgApprovedUnconfined: '经授权免沙箱',
+      sessionUnconfined: '本会话未套沙箱',
       bgJobId: '任务 id',
       bgStopping: '停止中',
       bgDurationSeconds: '{seconds}秒',
@@ -1088,6 +1100,8 @@ window.__ModuleLoader__.load({
       /** Map a host progress event to its (localized) one-line label. */
       const embProgressText = (p) => {
         const keys = {
+          checking: 'embProgressChecking',
+          probing: 'embProgressProbe',
           'download-start': 'embProgressDownload',
           'download-progress': 'embProgressDownload',
           verify: 'embProgressVerify',
@@ -2284,7 +2298,7 @@ window.__ModuleLoader__.load({
                 'aria-label': t('embSource'),
                 onChange: (event) => { void saveEmbeddedSource(event.target.value); },
               },
-                [['github', 'embSourceGithub'], ['ghproxy', 'embSourceGhproxy']].map(
+                [['auto', 'embSourceAuto'], ['github', 'embSourceGithub'], ['ghproxy', 'embSourceGhproxy']].map(
                   ([value, key]) => h('option', { key: value, value }, t(key))))),
             embSourceMsg !== null
               ? h('div', {
@@ -2382,16 +2396,19 @@ window.__ModuleLoader__.load({
     /**
      * Compact shell switch for the composer tool row.
      *
-     * The shell a command runs in is a per-command decision, so it belongs next
-     * to the permission and model controls instead of three dialogs away. This
-     * writes the same selection the settings page writes — the change applies
-     * to the next command, no restart — and reads it back on open so an edit
-     * made in Settings is never shown stale.
-     * @param {{ t: (key: string) => string }} props - slot props with the bound translator.
+     * The shell a command runs in belongs next to the permission and model
+     * controls instead of three dialogs away. This switch edits only the
+     * current conversation's in-memory override; the Settings page still owns
+     * the global default. It reads the conversation-scoped state on open so an
+     * edit made in Settings is never shown stale.
+     * @param {{ t: (key: string) => string, sessionId?: string }} props - slot props with the bound translator and conversation id.
      * @returns {unknown} the picker element tree.
      */
     function ComposerShellPicker(props) {
       const t = typeof props.t === 'function' ? props.t : (key) => key;
+      // Session-scoped slot: the conversation id lets this switch edit only
+      // the current conversation's override, leaving the global default alone.
+      const sessionId = typeof props.sessionId === 'string' ? props.sessionId : '';
       const [state, setState] = React.useState(() => readStateCache());
       useStateSubscription(setState);
       const [open, setOpen] = React.useState(false);
@@ -2401,14 +2418,15 @@ window.__ModuleLoader__.load({
 
       const load = React.useCallback(async () => {
         try {
-          const next = await request('/state');
+          const query = sessionId.length > 0 ? `?session=${encodeURIComponent(sessionId)}` : '';
+          const next = await request(`/state${query}`);
           setState(next);
           publishState(next);
           setError(null);
         } catch (failure) {
           setError(failure.message);
         }
-      }, []);
+      }, [sessionId]);
 
       // Paint from the cache, then replace it with the live answer.
       React.useEffect(() => { load(); }, [load]);
@@ -2433,14 +2451,20 @@ window.__ModuleLoader__.load({
         setBusy(true);
         setError(null);
         try {
+          const payload = shell === null
+            ? { action: 'reset', ...(sessionId.length > 0 ? { session: sessionId } : {}) }
+            : { ...decodeOption(optionValue(shell)), ...(sessionId.length > 0 ? { session: sessionId } : {}) };
           const next = await request('/select', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(shell === null ? { action: 'reset' } : decodeOption(optionValue(shell))),
+            body: JSON.stringify(payload),
           });
           setState(next);
           publishState(next);
-          syncTerminalPreference(next);
+          // A conversation override must not rewrite the terminal client's
+          // global remembered default; terminal-follow resolves the agent's
+          // own override through the host callback.
+          if (sessionId.length === 0) syncTerminalPreference(next);
           setOpen(false);
         } catch (failure) {
           setError(`${t('saveFailed')}：${failure.message}`);
@@ -2474,9 +2498,18 @@ window.__ModuleLoader__.load({
 
       const current = state?.effective ?? null;
       const currentPath = typeof current?.path === 'string' ? current.path : '';
+      const sessionInfo = state?.session ?? null;
       const isAuto = state?.selected === null || state?.selected === undefined;
-      const savedPath = typeof state?.selected?.path === 'string' ? state.selected.path : '';
-      const savedDistro = state?.selected?.distro ?? '';
+      // In a conversation, "follow global" means no session override yet;
+      // outside one (legacy fallback) it means the global selection is auto.
+      const followGlobal = sessionInfo !== null ? sessionInfo.followGlobal === true : isAuto;
+      const override = sessionInfo?.override ?? null;
+      const savedPath = sessionInfo !== null
+        ? (typeof override?.path === 'string' ? override.path : '')
+        : (typeof state?.selected?.path === 'string' ? state.selected.path : '');
+      const savedDistro = sessionInfo !== null
+        ? String(override?.distro ?? '')
+        : String(state?.selected?.distro ?? '');
       // A sub-line only earns its place when it is a version: the embedded
       // entry's "version" is a one-line description, far too long to show.
       const versionNote = (version) => (typeof version === 'string' && version.length > 0 && version.length <= 16
@@ -2489,7 +2522,9 @@ window.__ModuleLoader__.load({
         h('button', {
           type: 'button',
           style: { ...styles.composerButton, ...(open === true ? styles.composerButtonOpen : null) },
-          title: current === null ? t('composerTitle') : `${t('composerTitle')}：${current.label}`,
+          title: current === null
+            ? t('composerTitle')
+            : `${t('composerTitle')}${sessionInfo !== null && followGlobal === false ? `（${t('composerSession')}）` : ''}：${current.label}`,
           'aria-haspopup': 'listbox',
           'aria-expanded': open === true,
           disabled: busy,
@@ -2500,18 +2535,21 @@ window.__ModuleLoader__.load({
           h('span', { style: styles.composerCaret }, open === true ? '▴' : '▾')),
         open === true
           ? h('div', { style: styles.composerPanel, role: 'listbox', 'aria-label': t('composerTitle') },
-            h('div', { style: styles.composerHeader }, t('composerHeader')),
+            h('div', { style: styles.composerHeader }, sessionId.length > 0 ? t('composerHeaderSession') : t('composerHeader')),
             error !== null
               ? h('p', { style: { ...styles.statusLine, ...styles.statusBad, margin: '2px 0 6px' }, role: 'alert' }, error)
               : null,
             h('button', {
               type: 'button',
-              style: { ...styles.composerItem, ...(state?.selected === null || state?.selected === undefined ? styles.composerItemActive : null) },
+              style: { ...styles.composerItem, ...(followGlobal ? styles.composerItemActive : null) },
               disabled: busy,
               onClick: () => choose(null),
             },
-              h('span', { style: styles.composerCheck }, isAuto ? '✓' : ''),
-              h('span', { style: { flex: '1 1 auto' } }, t('composerFollowGlobal'))),
+              h('span', { style: styles.composerCheck }, followGlobal ? '✓' : ''),
+              h('span', { style: { flex: '1 1 auto' } }, t('composerFollowGlobal')),
+              followGlobal && current !== null
+                ? h('span', { style: styles.composerItemSub }, shortShellLabel(current.label))
+                : null),
             shells.map((shell) => {
               const saved = savedPath.length > 0 && shell.path === savedPath
                 && (shell.distro ?? '') === savedDistro;
@@ -2550,13 +2588,16 @@ window.__ModuleLoader__.load({
       return {
         label: /^\[shell: ([^\]]+)\]$/m.exec(source)?.[1],
         path: /^\[shell-path: ([^\]]*)\]$/m.exec(source)?.[1],
+        sessionConsent: /^\[sandbox: session-consent: ([^\]]+)\]$/m.exec(source)?.[1],
       };
     }
 
     /** The execution markers belong in the badge, not in the output body. */
     function stripExecutionFacts(text) {
       return String(text ?? '').split('\n')
-        .filter((line) => !/^\[shell: [^\]]+\]$/.test(line) && !/^\[shell-path: [^\]]*\]$/.test(line))
+        .filter((line) => !/^\[shell: [^\]]+\]$/.test(line)
+          && !/^\[shell-path: [^\]]*\]$/.test(line)
+          && !/^\[sandbox: session-consent: [^\]]+\]$/.test(line))
         .join('\n');
     }
 
@@ -2688,8 +2729,18 @@ window.__ModuleLoader__.load({
       const open = expanded && expandable;
       const failed = isError || tail.signal !== undefined || (tail.exitCode !== undefined && tail.exitCode !== 0);
       const exitLabel = tail.signal !== undefined ? tail.signal : tail.exitCode !== undefined ? `${t('cardExit')} ${tail.exitCode}` : '';
-      const shellBadge = facts.label
-        ? h('span', { key: 'shell', style: toolCardStyles.badge, title: facts.path || facts.label }, facts.label)
+      const shellBadge = facts.label || facts.sessionConsent
+        ? h(React.Fragment, null,
+          facts.label
+            ? h('span', { key: 'shell', style: toolCardStyles.badge, title: facts.path || facts.label }, facts.label)
+            : null,
+          facts.sessionConsent
+            ? h('span', {
+              key: 'session-consent',
+              style: { ...toolCardStyles.badge, marginLeft: '4px' },
+              title: t('sessionUnconfined'),
+            }, t('sessionUnconfined'))
+            : null)
         : null;
       // While the command runs and the card is open, poll the plugin's own
       // mirror of the captured output so the reader can see progress before
@@ -3945,6 +3996,7 @@ window.__ModuleLoader__.load({
             .map(([id, time]) => `${id}:${time.startedAt}:${time.finishedAt ?? ''}`)
             .sort().join('|');
           if (entry.signature === signature) return;
+          const hadHistory = entry.jobs.length > 0 || entry.times.size > 0;
           entry.signature = signature;
           entry.jobs = jobs;
           entry.times = times;
@@ -3957,7 +4009,9 @@ window.__ModuleLoader__.load({
               if (typeof id === 'string' && id.length > 0) officialHistoryLookup.set(id, { sessionId, job });
             }
           }
-          publish();
+          // An empty roster on a fresh session changes nothing the official
+          // store can see; notifying there only re-renders its subscribers.
+          if (hadHistory || jobs.length > 0 || times.size > 0) publish();
         } catch {
           // Keep the last snapshot; the next poll retries.
         } finally {
@@ -4030,11 +4084,13 @@ window.__ModuleLoader__.load({
             clearInterval(entry.timer);
             entry.timer = null;
           }
+          const hadHistory = entry.jobs.length > 0 || entry.times.size > 0
+            || [...officialHistoryLookup].some(([, value]) => value.sessionId === sid);
           sessions.delete(sid);
           for (const [id, value] of [...officialHistoryLookup]) {
             if (value.sessionId === sid) officialHistoryLookup.delete(id);
           }
-          publish();
+          if (hadHistory) publish();
         };
       };
       state.getSnapshot = getSnapshotWrapper;

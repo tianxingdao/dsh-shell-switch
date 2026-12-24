@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { ForegroundLive, joinLiveOutput } from '../foreground-live.js';
+import { ForegroundLive, isShellToolName, joinLiveOutput } from '../foreground-live.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -116,4 +116,13 @@ test('joinLiveOutput keeps stream boundaries readable', () => {
   assert.equal(joinLiveOutput('', 'b'), 'b');
   assert.equal(joinLiveOutput('a', 'b'), 'a\nb');
   assert.equal(joinLiveOutput('a\n', 'b'), 'a\nb');
+});
+
+
+test('both bash and pwsh foreground calls are mirrored', () => {
+  assert.equal(isShellToolName('bash'), true);
+  assert.equal(isShellToolName('pwsh'), true);
+  assert.equal(isShellToolName('bg_start'), false);
+  assert.equal(isShellToolName('read'), false);
+  assert.equal(isShellToolName(undefined), false);
 });

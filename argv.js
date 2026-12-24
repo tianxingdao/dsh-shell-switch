@@ -78,6 +78,24 @@ export function isNiubashShell(shell) {
 }
 
 /**
+ * Is this a Git Bash / MSYS2 / Cygwin shell that carries the MSYS2/Cygwin
+ * runtime? That runtime cannot start under DSH's Windows restricted-token
+ * sandbox (it dies trying to create its signal pipe), so restricted-mode
+ * failures need a specific hint and one-shot approval route.
+ * @param {Record<string, unknown>} shell - the resolved shell.
+ * @returns {boolean} whether this shell uses the MSYS2/Cygwin runtime.
+ */
+export function isCygwinFamily(shell) {
+  if (isPowerShell(shell) || isNiubashShell(shell) || isWslLauncher(shell)) return false;
+  const id = String(shell?.id ?? '').toLowerCase();
+  if (id === 'git' || id === 'git-bash' || id === 'msys2' || id === 'cygwin') return true;
+  const normalized = String(shell?.path ?? '').replace(/\\/g, '/').toLowerCase();
+  if (/(^|\/)git-bash\.exe$/.test(normalized)) return true;
+  return /(^|\/)(?:git[^/]*|msys[^/]*|cygwin[^/]*)\//.test(normalized)
+    && /(^|\/)(?:usr\/)?bin\/bash\.exe$/.test(normalized);
+}
+
+/**
  * Translate a Windows path to its WSL form: `C:\a\b` becomes `/mnt/c/a/b`.
  * Already-POSIX paths, UNC paths and anything unparsable pass through unchanged.
  * @param {string} value - the Windows path.
@@ -477,6 +495,59 @@ export function niubashArgvLengthError(shell, argv, command, options = {}) {
   return `Niubash 命令过长：${scriptDetail}`
     + `连同 shell 参数共约 ${lineLength} 字符，超过 Windows 命令行 ${budget} 字符的安全上限${hardLimit}。`
     + '请先把命令写入脚本文件（例如用 bash 写一个临时 .sh），再用 bash 执行该脚本。';
+}
+
+
+/** Safe preflight budget for PowerShell command lines that carry the script in argv. */
+export const POWERSHELL_COMMAND_LINE_BUDGET = 32000;
+
+/**
+ * Explain why a PowerShell invocation that embeds its base64 script in argv
+ * cannot fit on a Windows command line.
+ *
+ * Windows PowerShell 5.1 always embeds the script in `-Command`; PowerShell 7
+ * only does so for a detached launch (foreground hands the source over stdin),
+ * so a short foreground argv is not refused here. The limit is checked before
+ * spawn so the model is told to write a `.ps1` file instead of hitting a
+ * cryptic CreateProcess failure.
+ * @param {Record<string, unknown>} shell - the resolved shell.
+ * @param {string[]} argv - the exact argv the shell would be spawned with.
+ * @param {string} command - the original command source.
+ * @param {{windows?: boolean, budget?: number}} [options] - platform/budget override.
+ * @returns {string | undefined} an actionable error, or undefined when it fits.
+ */
+export function powershellArgvLengthError(shell, argv, command, options = {}) {
+  const windows = options.windows ?? process.platform === 'win32';
+  if (!windows || !isPowerShell(shell)) return undefined;
+  const budget = Number.isFinite(options.budget) ? Number(options.budget) : POWERSHELL_COMMAND_LINE_BUDGET;
+  const lineLength = windowsCommandLineLength(argv);
+  if (lineLength <= budget) return undefined;
+  const source = String(command ?? '');
+  const scriptBytes = Buffer.byteLength(source, 'utf8');
+  const encodedLength = Buffer.from(source, 'utf8').toString('base64').length;
+  const label = /(^|[\\/])powershell\.exe$/i.test(String(shell.path ?? ''))
+    ? 'Windows PowerShell 5.1'
+    : 'PowerShell';
+  const hardLimit = budget < WINDOWS_COMMAND_LINE_MAX
+    ? `（硬上限 ${WINDOWS_COMMAND_LINE_MAX}，沙箱运行前缀还会占用额度）`
+    : '';
+  return `${label} 命令过长：脚本 ${scriptBytes} 字节（Base64 后约 ${encodedLength} 字符），`
+    + `连同 shell 参数共约 ${lineLength} 字符，超过 Windows 命令行 ${budget} 字符的安全上限${hardLimit}。`
+    + '请先把命令写入一个 .ps1 脚本文件，再用 PowerShell 执行该脚本。';
+}
+
+/**
+ * Preflight one PowerShell command by building its argv without spawning.
+ * @param {Record<string, unknown>} shell - the resolved shell.
+ * @param {string} command - the command source.
+ * @param {object} [options] - shellArgv options plus `windows` / `budget`.
+ * @returns {string | undefined} an actionable error, or undefined when it fits.
+ */
+export function powershellCommandLengthError(shell, command, options = {}) {
+  const windows = options.windows ?? process.platform === 'win32';
+  if (!windows || !isPowerShell(shell)) return undefined;
+  const invocation = shellArgv(shell, command, options);
+  return powershellArgvLengthError(shell, invocation.argv, command, options);
 }
 
 /**

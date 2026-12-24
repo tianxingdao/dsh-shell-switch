@@ -17,11 +17,12 @@ description: '排查 dsh-shell-switch 的 Shell 选择、启动预检、手动�
    其中 `shell` 是保存的选择，`customPaths` 是手动添加的路径，`shellConfigs` 是按 Shell 保存的高级设置，`embeddedSource` 是内置 Niubash 下载源。
 2. **插件配置**：profile 的 `cordis.patch.yml` 中 `shell-switch` 行的配置（`shell`、`shellPath`、`timeoutMs`、`promoteOnTimeout`、`background.*`、`embedded.*` 等）。
 3. **调试日志**：系统临时目录下的 `dsh-shell-switch-debug.log`（Windows 通常是 `%TEMP%`，Linux / macOS 是 `$TMPDIR` 或 `/tmp`）。搜这些标签：`attach-threw`、`tool-active`、`tool-failed`、`discover`、`embedded`、`bg-tool`、`job-registry`、`skill-registered`。日志只保留最近一段，先从末尾看。
-4. **当前会话权限**：`read-only` / `workspace-write` 下前台命令套沙箱，后台任务默认拒绝；`danger-full-access` 不套沙箱。不要把预期中的沙箱拒绝当成插件故障。
+4. **当前会话权限**：`read-only` / `workspace-write` 下前台命令套沙箱，后台任务默认拒绝；`danger-full-access` 不套沙箱。Windows 受限模式下 Git Bash / MSYS2 / Cygwin 和 WSL 无法在沙箱里启动，首次使用会弹一次会话授权，见问题二。不要把预期中的沙箱拒绝当成插件故障。
 
 ## 选择规则（避免猜错）
 
-- 优先级：设置页保存的选择 → 配置里的 `shellPath` → 配置里的 `shell` 预设 → 自动选择。
+- 优先级：当前会话的覆盖选择 → 设置页保存的全局选择 → 配置里的 `shellPath` → 配置里的 `shell` 预设 → 自动选择。
+- 设置页改的是所有会话的全局默认；对话输入框工具行的选择器只改当前会话，选「跟随全局」会清除当前会话覆盖。会话覆盖只在内存里，关闭会话或重载 Host 后回到全局。设置页状态详情显示的是全局选择，不是某个会话的覆盖。
 - 自动选择优先顺序：内置 Niubash → 本机 bash（Niubash / Git Bash / MSYS2 / Cygwin）→ WSL → PowerShell；同一安装里优先 `usr\bin\bash.exe`，而不是 `bin\bash.exe` 启动器。
 - 选 bash 系列时，模型工具列表使用 `bash`，`pwsh` 被隐藏；选 PowerShell 系列时 `bash` 被隐藏，使用官方 `pwsh`。切换在下一次模型请求或新会话才生效，当前这一轮的工具列表不会立刻改变。
 - `cmd.exe` 和 Niubash 的 `winuxsh.exe` 只显示、不能选；没有 bash 的 WSL 发行版（例如 `docker-desktop`）不能选。
@@ -32,6 +33,7 @@ description: '排查 dsh-shell-switch 的 Shell 选择、启动预检、手动�
 
 - 先看状态详情的“实际生效”和“原因”。保存的选择失效时会自动回退到其他可用 Shell；不要只看保存值或下拉框标签。
 - 切了 PowerShell / bash 但工具没换：让用户发起下一轮对话或新开会话；同时确认插件已启用、没有加载错误。
+- 设置页改了 Shell，但某个会话还在用别的 Shell：先看这个会话的输入框选择器是否设置了「本会话」覆盖；选「跟随全局」，或关闭该会话/重载 Host 清除覆盖。
 - `bash` 和 `pwsh` 都缺失：查配置行是否加载、日志里的 `attach-threw` / `tool-failed` / `tool-active`。如果日志说找不到 DSH，设置环境变量 `DSH_INSTALL` 指向 DSH 安装目录后重启 Host。
 - 设置里完全没有 Shell 选择器：先刷新页面；仍然没有就重启 DSH，并检查插件是否启用。
 
@@ -42,7 +44,9 @@ description: '排查 dsh-shell-switch 的 Shell 选择、启动预检、手动�
 - **工作目录不可用**：目录必须存在、是文件夹、可进入。相对路径按会话工作区解析（前台 `bash` 和 `bg_start` 都是）。路径里的 `%VAR%`、`$VAR`、`~` 不会被展开，要改填真实路径。Windows 上给 WSL 填 `workdir` 时必须填本机 Windows 路径（如 `D:\work\proj`），不能填 `/home/...`。
 - **Niubash 命令过长**：Windows 命令行有大约 32K 字符上限，Niubash 的命令还要转成 Base64，长度会增加。接近上限时插件会提前拒绝。把长命令写进一个临时 `.sh` 文件，再用 `bash` 执行这个文件，不要把整段脚本塞进一条命令。PowerShell 5.1 的长命令也可能受命令行长度限制，同样写进 `.ps1` 文件执行。
 - **提示 `Win32 5` / `SetNamedSecurityInfoW` / `WRITE_DAC` / `icacls`**：这是 Windows 文件夹权限挡住了 DSH 的沙箱准备，跟选择的 Shell 无关。先加载内置技能 `diagnose-windows-sandbox-acl` 处理；或者按错误信息里的修复步骤给工作区目录授权；临时也可以把整个会话切到完全权限，但会失去隔离。
-- 如果错误里还提示可以“只放行这一次”：先向用户说明会弹窗请求当前这一条命令免沙箱，用户愿意时再原样重试同一条命令，带上 `sandbox_permissions: "danger-full-access"` 和一句用户语言的 `justification`。由用户在 DSH 弹窗里确认；拒绝或没有审批通道时命令不会执行。
+- **受限会话首次使用 Git Bash / MSYS2 / Cygwin 或 WSL**：这些 Shell 无法在 Windows 受限沙箱里启动，插件会直接弹一次会话授权（不是逐条提示，也不需要模型重试）。提示里会先说明这是已知的运行时/沙箱兼容限制，再说明同意后本会话内该 Shell 不再套 Windows 沙箱；WSL 还会写明可通过 `/mnt` 访问和修改 Windows 文件。同意后本会话后续命令不再询问、直接运行，结果带 `[sandbox: session-consent: ...]`；拒绝则命令不执行。不要引导用户改 `icacls`，也不要把它当成命令本身错误。
+- **看到 `couldn't create signal pipe, Win32 error 5` 或 `Wsl/E_ACCESSDENIED`，但没有弹会话授权**：多半是 Host 仍在跑旧代码（需要重载/重启），或宿主没有审批通道；不要指导用户绕过沙箱。让用户改用 Niubash / PowerShell（可在受限沙箱里正常跑），或把会话切到完全权限。
+- 如果是上面 Windows 文件夹权限挡住沙箱准备（`Win32 5` / `icacls` 那条），错误里可能提示可以“只放行这一次”：先向用户说明会弹窗请求当前这一条命令免沙箱，用户愿意时再原样重试同一条命令，带上 `sandbox_permissions: "danger-full-access"` 和一句用户语言的 `justification`。由用户在 DSH 弹窗里确认；拒绝或没有审批通道时命令不会执行。
 - 沙箱生效后写入工作区外的文件被拒绝，是预期行为，不是插件问题；不要引导用户绕过。
 
 ## 问题三：手动添加的 Shell 路径
@@ -54,15 +58,15 @@ description: '排查 dsh-shell-switch 的 Shell 选择、启动预检、手动�
 
 ## 问题四：内置 Niubash
 
-- 插件默认打包的内置版本是 1.5.8，设置页会显示实际安装的版本；最低建议版本是 1.5.7。低于 1.5.7 时设置页会显示红色升级建议（1.5.7 修复了空操作数导致当前目录被删的问题），但不会拦截使用。
-- 下载源可选 GitHub 官方或 `gh-proxy.com`；如果插件配置了 `embedded.baseUrl` / `embedded.releasesApi`，以配置为准。安装/更新失败先看日志里的 `embedded` 标签；网络问题可让用户在设置页切换下载源后重试。
+- 首次安装内置 Niubash 时会自动获取最新版；查不到最新版（离线、限流、该版本没有当前平台安装包）时回退到内置基线 1.5.8，所以发布新版本不需要改插件。设置页会显示实际安装的版本；最低建议版本是 1.5.7。低于 1.5.7 时设置页会显示红色升级建议（1.5.7 修复了空操作数导致当前目录被删的问题），但不会拦截使用。
+- 下载源默认是「自动」：首次下载前同时测速 GitHub 官方和 `gh-proxy.com`，选最快并记住为默认源，另一个源作为下载/校验失败时的回退；也可以在设置页手动固定 GitHub 官方或 `gh-proxy.com`。如果插件配置了 `embedded.baseUrl` / `embedded.releasesApi`，以配置为准。安装/更新失败先看日志里的 `embedded` 标签（含 `source probe` 与 `download source` 记录）；网络问题可让用户在设置页切回「自动」或换一个下载源后重试。
 - 安装和升级会校验 SHA256 并做启动自检；失败时旧版本继续可用。升级只保留上一版用于回退。不要在用户不知情时手工删除版本目录或改 `current` 指针；用设置页的升级、回退、移除。
 - 内置 `niu.exe` 没有代码签名，首次运行可能触发 SmartScreen；这是预期情况，不要让用户关闭杀毒软件。
 - 内置 Niubash 尚未安装时不能启动；让用户在设置页点安装或「重新扫描」，不要手工指定未安装的占位路径。
 
 ## 问题五：后台任务（`bg_start` 等）
 
-- 受限模式和一次性放行规则对所有 Shell 一视同仁：不会出现某个 Shell 需要额外同意、另一个不需要的区别。
+- 后台任务（`bg_start`）仍按任务逐次审批，不受前台会话授权影响；前台 Git Bash / MSYS2 / Cygwin / WSL 的会话授权只覆盖前台命令，见问题二。
 - **受限模式下 `bg_start` 被拒**：这是设计行为。后台进程是脱离沙箱的持久进程，`read-only` / `workspace-write` 下必须先由用户逐次同意。向用户解释原因；用户同意后，原样重试同一次调用，并带 `sandbox_permissions: "danger-full-access"` 和用户语言的 `justification`。用户拒绝或宿主没有审批服务时不会启动；同意只对当次有效，不能批量或提前批准。
 - 前台 `bash` 超时（默认 120 秒）会转成后台任务继续跑；这类任务随 DSH 关闭而结束，需要跨重启请一开始就用 `bg_start`。不想要超时转后台时，可让用户在配置把 `promoteOnTimeout` 设为 `false` 并重载 Host。
 - 任务和日志在 `%DSH_HOME%\shell-switch-jobs\`（默认 `%USERPROFILE%\.dsh\shell-switch-jobs\`）：`index.json` 是任务记录，每个任务是 `<id>.log`，旁边可能有 `.sh` / `.cmd` / `.ps1` / `.pid` 辅助文件。用 `bg_list` 返回的任务 id 和 `logPath`，不要自己猜 id 或手动改 `index.json`。
@@ -75,8 +79,9 @@ description: '排查 dsh-shell-switch 的 Shell 选择、启动预检、手动�
 ## PowerShell 与 WSL 的差异
 
 - 选择 PowerShell 系列后，模型用的是官方 `pwsh` 工具。默认不加载用户 profile（`loadProfile: false`），所以 profile 里的别名和函数不可用；需要时让用户在配置设 `loadProfile: true` 并重载 Host，不要擅自整段加载用户的 profile。
-- Windows PowerShell 5.1 的命令串在 `-Command` 里传递，特别长会撞命令行长度限制；改用 `.ps1` 脚本执行。
-- WSL 每个发行版单独一项，通过 `wsl.exe -d <发行版>` 进入。插件会把命令里的 Windows 绝对路径和 `workdir` 转成 `/mnt/<盘符>/...`，但运行时由环境变量拼出来的路径不会转换。WSL 里如果命令像是落在用户主目录执行，说明转换后的目录进不去（命令里 `cd` 失败会退回 `~`）；让用户确认发行版里该路径可访问。WSL 内部路径不要直接填进 `workdir`。
+- PowerShell 的前台命令同样有实时输出，超时会转成后台任务；后台任务统一用 `bg_start` / `bg_output` / `bg_list` / `bg_kill`，官方 `pwsh` 自带的 `run_in_background` 已关闭。不要在 PowerShell 下另找第二套后台入口。
+- Windows PowerShell 5.1 和后台方式启动的 PowerShell 命令把 Base64 脚本放在命令行里，特别长会撞 Windows 约 32K 字符上限；插件会提前拦下。让用户把命令写进 `.ps1` 脚本再执行。
+- WSL 每个发行版单独一项，通过 `wsl.exe -d <发行版>` 进入。插件会把命令里的 Windows 绝对路径和 `workdir` 转成 `/mnt/<盘符>/...`，但运行时由环境变量拼出来的路径不会转换。WSL 里如果命令像是落在用户主目录执行，说明转换后的目录进不去（命令里 `cd` 失败会退回 `~`）；让用户确认发行版里该路径可访问。WSL 内部路径不要直接填进 `workdir`。Windows 主机上受限会话首次选 WSL 会弹一次会话授权，提示里会写明 `/mnt` 风险；同意后本会话不再询问；Linux 主机上的原生 bash 不受影响。
 
 ## 快速对照表
 
@@ -87,6 +92,8 @@ description: '排查 dsh-shell-switch 的 Shell 选择、启动预检、手动�
 | 提示命令过长 | Niubash Base64 后接近 32K 上限 | 写进 `.sh` 或 `.ps1` 脚本再运行 |
 | 提示工作目录不可用 | 目录不存在、不是文件夹、含未展开变量，或 WSL 填了内部路径 | 改填真实本机路径 |
 | 报 `Win32 5` | 文件夹权限挡住沙箱准备 | 加载 `diagnose-windows-sandbox-acl` |
+| 报 `couldn't create signal pipe, Win32 error 5` | Git Bash / MSYS2 运行时无法在 Windows 受限沙箱启动 | 受限会话首次使用会弹一次会话授权；同意后本会话不再询问，拒绝则改用 Niubash / PowerShell |
+| 报 `Wsl/E_ACCESSDENIED` | Windows 受限模式下 WSL 无法启动 | 首次使用会弹一次会话授权，提示 `/mnt` 风险；同意后本会话不再询问 |
 | `bg_start` 被拒 | 会话在受限模式 | 先解释，用户同意后带理由重试一次 |
 | 后台任务不在列表 | 没有输出已被移除、太快且成功被隐藏/不保留，或超过保留数量 | 看 `bg_list`、`index.json`、官方保留设置 |
 | 后台日志乱码 | 旧 Host 未重载，或子进程编码特殊 | 重载 Host，收集日志；不要改 `chcp` |

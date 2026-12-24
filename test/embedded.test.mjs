@@ -20,7 +20,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { DEFAULT_BASE_URL, DEFAULT_RELEASES_API, embeddedExePath, embeddedInstalled, embeddedSourceEndpoints, extractTarGz, healthCheck, isNiubashVersionBelowMinimum, MIN_NIUBASH_VERSION, normalizeEmbeddedSource, tarPlan, verifyArchiveChecksum } from '../embedded.js';
+import { assetFor, DEFAULT_BASE_URL, DEFAULT_RELEASES_API, EMBEDDED_VERSION, embeddedExePath, embeddedInstalled, embeddedSourceCandidates, embeddedSourceEndpoints, extractTarGz, healthCheck, isNiubashVersionBelowMinimum, MIN_NIUBASH_VERSION, normalizeEmbeddedSource, probeEmbeddedSources, resolveInstallTag, tarPlan, verifyArchiveChecksum } from '../embedded.js';
 
 const win32 = process.platform === 'win32';
 /** The warm-up test needs a real package, not just the platform. */
@@ -35,7 +35,8 @@ function sandboxRefusal(error) {
 
 test('embedded downloads follow the selected source', () => {
   assert.equal(normalizeEmbeddedSource('ghproxy'), 'ghproxy');
-  assert.equal(normalizeEmbeddedSource('unknown'), 'github');
+  assert.equal(normalizeEmbeddedSource('auto'), 'auto');
+  assert.equal(normalizeEmbeddedSource('unknown'), 'auto', 'the default is now the automatic source');
   assert.deepEqual(embeddedSourceEndpoints('github'), {
     source: 'github', baseUrl: DEFAULT_BASE_URL, releasesApi: DEFAULT_RELEASES_API, custom: false,
   });
@@ -49,6 +50,72 @@ test('embedded downloads follow the selected source', () => {
   assert.equal(custom.baseUrl, 'https://mirror.example/releases');
   assert.equal(custom.releasesApi, 'https://mirror.example/api');
   assert.equal(custom.custom, true);
+});
+
+test('automatic source offers both built-in sources for the first download', () => {
+  const candidates = embeddedSourceCandidates('auto');
+  assert.deepEqual(candidates.map((candidate) => candidate.source), ['github', 'ghproxy']);
+  assert.deepEqual(candidates.map((candidate) => candidate.baseUrl), [
+    DEFAULT_BASE_URL,
+    `https://gh-proxy.com/${DEFAULT_BASE_URL}`,
+  ]);
+  assert.deepEqual(embeddedSourceCandidates('github').map((candidate) => candidate.source), ['github']);
+  const custom = embeddedSourceCandidates('auto', { baseUrl: 'https://mirror.example/releases' });
+  assert.equal(custom.length, 1, 'a custom config endpoint always wins');
+  assert.equal(custom[0].baseUrl, 'https://mirror.example/releases');
+  assert.equal(custom[0].custom, true);
+});
+
+/** A streaming Response-like object that paces its chunks to vary throughput. */
+function pacedResponse(bytes, chunkDelayMs, chunkSize = 16384, status = 206) {
+  const body = new ReadableStream({
+    async start(controller) {
+      for (let sent = 0; sent < bytes; sent += chunkSize) {
+        if (chunkDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, chunkDelayMs));
+        controller.enqueue(new Uint8Array(Math.min(chunkSize, bytes - sent)));
+      }
+      controller.close();
+    },
+  });
+  return { ok: status >= 200 && status < 300, status, body };
+}
+
+test('the source probe picks the faster mirror and records both results', async () => {
+  const seen = [];
+  const fetchImpl = async (url) => {
+    seen.push(String(url));
+    if (String(url).includes('gh-proxy.com')) return pacedResponse(32768, 1);
+    return pacedResponse(32768, 35);
+  };
+  const probe = await probeEmbeddedSources({ tag: EMBEDDED_VERSION, sampleBytes: 32768, fetchImpl });
+  assert.equal(seen.length, 2, 'both built-in sources are probed');
+  assert.equal(probe.best, 'ghproxy');
+  assert.deepEqual(probe.usable, ['ghproxy', 'github']);
+  assert.equal(probe.results.length, 2);
+  assert.equal(probe.results.find((r) => r.source === 'github').ok, true);
+  assert.ok(probe.results.find((r) => r.source === 'ghproxy').bytesPerSec > probe.results.find((r) => r.source === 'github').bytesPerSec);
+});
+
+test('a failed source probe falls back to the other source', async () => {
+  const fetchImpl = async (url) => {
+    if (String(url).includes('gh-proxy.com')) return pacedResponse(32768, 1);
+    return { ok: false, status: 500, body: null };
+  };
+  const probe = await probeEmbeddedSources({ tag: EMBEDDED_VERSION, sampleBytes: 32768, fetchImpl });
+  assert.equal(probe.best, 'ghproxy');
+  assert.deepEqual(probe.usable, ['ghproxy']);
+  assert.match(probe.results.find((r) => r.source === 'github').error, /HTTP 500/);
+});
+
+test('when every source probe fails no source is preferred', async () => {
+  const probe = await probeEmbeddedSources({
+    tag: EMBEDDED_VERSION,
+    sampleBytes: 32768,
+    fetchImpl: async () => { throw new Error('connect ETIMEDOUT'); },
+  });
+  assert.equal(probe.best, undefined);
+  assert.deepEqual(probe.usable, []);
+  assert.equal(probe.results.every((r) => r.ok === false), true);
 });
 
 test('embedded Niubash below 1.5.7 reports the upgrade advisory', () => {
@@ -273,4 +340,86 @@ test('the manifest URL is the plain release tag, never the platform suffix', asy
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+/** A fetch stub returning a fixed status/body. */
+const jsonFetch = (body, status = 200) => async () => ({
+  ok: status >= 200 && status < 300,
+  status,
+  json: async () => body,
+});
+
+/** The platform asset name for a synthetic release tag, or undefined here. */
+const platformAsset = (version) => assetFor(process.platform, process.arch, version)?.asset;
+
+test('a raced release lookup uses whichever API answers first', async () => {
+  const asset = platformAsset('9.9.9');
+  assert.ok(asset !== undefined, 'test platform has an embedded build');
+  const fetchImpl = async (url) => {
+    if (String(url).startsWith('https://slow.example')) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return jsonFetch({ tag_name: 'v9.9.9', assets: [{ name: asset }] })();
+    }
+    if (String(url).startsWith('https://fast.example')) {
+      return jsonFetch({ tag_name: 'v9.9.9', assets: [{ name: asset }] })();
+    }
+    throw new Error('unexpected API base');
+  };
+  const started = Date.now();
+  const picked = await resolveInstallTag({
+    apiBases: ['https://slow.example', 'https://fast.example'],
+    fetchImpl,
+  });
+  assert.equal(picked.tag, '9.9.9');
+  assert.equal(picked.latest, true);
+  assert.ok(Date.now() - started < 300, 'the slow API must not delay the fast one');
+});
+
+test('a fresh install resolves the latest release that publishes this platform asset', async () => {
+  const asset = platformAsset('9.9.9');
+  assert.ok(asset !== undefined, 'test platform has an embedded build');
+  const seen = [];
+  const fetchImpl = async (url, init) => {
+    seen.push(String(url));
+    assert.equal(init.headers.Accept, 'application/vnd.github+json');
+    return jsonFetch({ tag_name: 'v9.9.9', assets: [{ name: asset }, { name: 'other.zip' }] })();
+  };
+  const picked = await resolveInstallTag({ apiBase: 'https://api.example/releases/', fetchImpl });
+  assert.deepEqual(seen, ['https://api.example/releases/latest']);
+  assert.equal(picked.tag, '9.9.9');
+  assert.equal(picked.latest, true);
+});
+
+test('a release lookup failure falls back to the pinned baseline', async () => {
+  const denied = await resolveInstallTag({ fetchImpl: jsonFetch({ message: 'rate limited' }, 403) });
+  assert.equal(denied.tag, EMBEDDED_VERSION);
+  assert.equal(denied.latest, false);
+  assert.match(denied.fallbackReason, /HTTP 403/);
+  const offline = await resolveInstallTag({ fetchImpl: async () => { throw new Error('getaddrinfo ENOTFOUND'); } });
+  assert.equal(offline.tag, EMBEDDED_VERSION);
+  assert.equal(offline.latest, false);
+  assert.match(offline.fallbackReason, /ENOTFOUND/);
+  const malformed = await resolveInstallTag({ fetchImpl: jsonFetch({ tag_name: 'not-a-version' }) });
+  assert.equal(malformed.tag, EMBEDDED_VERSION);
+  assert.equal(malformed.latest, false);
+});
+
+test('a latest release without this platform asset falls back to the pinned baseline', async () => {
+  const picked = await resolveInstallTag({
+    fetchImpl: jsonFetch({ tag_name: 'v9.9.9', assets: [{ name: 'niubash-v9.9.9-plan9.tar.gz' }] }),
+  });
+  assert.equal(picked.tag, EMBEDDED_VERSION);
+  assert.equal(picked.latest, false);
+  assert.match(picked.fallbackReason, /does not publish/);
+});
+
+test('a latest tag older than the pinned baseline is not chosen', async () => {
+  const asset = platformAsset('0.0.1');
+  assert.ok(asset !== undefined, 'test platform has an embedded build');
+  const picked = await resolveInstallTag({
+    fetchImpl: jsonFetch({ tag_name: 'v0.0.1', assets: [{ name: asset }] }),
+  });
+  assert.equal(picked.tag, EMBEDDED_VERSION);
+  assert.equal(picked.latest, false);
+  assert.match(picked.fallbackReason, /older than baseline/);
 });

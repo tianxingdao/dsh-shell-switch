@@ -59,7 +59,7 @@ export function terminalShellList(shells) {
  * @param {object} controller - TerminalController service instance.
  * @param {object} options - discovery/follow callbacks.
  * @param {() => Promise<Array>} options.discover - shell-switch discovery.
- * @param {() => Promise<object|undefined>} options.current - effective shell.
+ * @param {(sessionId?: string) => Promise<object|undefined>} options.current - effective shell for one conversation (undefined id = global).
  * @param {() => boolean} options.following - whether new terminals follow.
  */
 export function installTerminalIntegration(controller, { discover, current, following }) {
@@ -107,7 +107,9 @@ export function installTerminalIntegration(controller, { discover, current, foll
   async function create(agent, request, signal) {
     let next = request;
     if (following() && next.shellPath === undefined) {
-      const selected = await current();
+      // A conversation's own shell override wins; without one the callback
+      // falls back to the global selection.
+      const selected = await current(typeof agent?.id === 'string' ? agent.id : undefined);
       if (selected?.path) next = { ...next, shellPath: terminalPathForShell(selected) };
     }
     if (typeof next.shellPath === 'string' && next.shellPath.startsWith(WSL_TERMINAL_PREFIX)) {

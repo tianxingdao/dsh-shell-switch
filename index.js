@@ -35,6 +35,8 @@ import {
   normalizeShellConfig,
   NIUBASH_COMMAND_LINE_BUDGET,
   niubashArgvLengthError,
+  POWERSHELL_COMMAND_LINE_BUDGET,
+  powershellArgvLengthError,
   POWERSHELL_UTF8_PREFACE,
   shellArgv,
   shellConfigKey,
@@ -47,10 +49,12 @@ import { buildBackgroundTools } from './background-tools.js';
 import { BackgroundJobBridge, DEFAULT_OFFICIAL_RETAIN, normalizeOfficialRetain } from './background-jobs.js';
 import { augmentAclFailure } from './acl-hint.js';
 import { appendDebugLog } from './debug-log.js';
+import { ensureShellSessionConsent, sessionConsentEnforcement, sessionConsentMarker, shellConsentKind } from './shell-consent.js';
 import { registerTroubleshootingSkill } from './skill.js';
-import { ForegroundLive } from './foreground-live.js';
+import { ForegroundLive, isShellToolName } from './foreground-live.js';
 import { installTerminalIntegration, terminalPathForShell } from './terminal.js';
 import { diagnoseShellPath, diagnoseWorkdir, formatCheckedPaths } from './preflight.js';
+import { createSessionSelectionStore } from './session-selection.js';
 import {
   assetFor as embeddedAssetFor,
   embeddedInstalled,
@@ -68,6 +72,7 @@ import {
   rollbackEmbedded,
   compareVersions,
   EMBEDDED_SOURCES,
+  embeddedSourceCandidates,
   embeddedSourceEndpoints,
   normalizeEmbeddedSource,
   cleanupOldEmbeddedVersions,
@@ -257,13 +262,14 @@ export const Config = z.object({
    * Embedded Niubash: ship a self-contained bash so a machine without one
    * (Windows) is ready out of the box. On Linux/macOS a system bash already
    * exists, so this is off by default there and the system bash is preferred.
-   * `autoInstall` downloads the pinned release on first need; `baseUrl` points
-   * at a mirror. Plain fields (no volatile nesting).
+   * `autoInstall` downloads the latest release on first need (pinned baseline
+   * when the release lookup fails); `baseUrl` points at a mirror. Plain fields
+   * (no volatile nesting).
    */
   embedded: z.object({
     /** Offer the embedded shell in the picker. Default: on Windows, off elsewhere. */
     enabled: z.boolean().default(isWin),
-    /** Auto-download + extract the embedded bash when it is missing (Windows). */
+    /** Auto-download + extract the latest embedded bash when it is missing (Windows). */
     autoInstall: z.boolean().default(true),
     /** Release host override; defaults to the project's GitHub releases. */
     baseUrl: z.string().default(''),
@@ -365,7 +371,8 @@ function readStore() {
   let officialRetain;
   let bgDefaultFilter = 'all';
   let quickSuccessSeconds;
-  let embeddedSource = 'github';
+  let embeddedSource = 'auto';
+  let embeddedSourceExplicit = false;
   let embeddedCardHidden = false;
   if (stamp !== 0) {
     try {
@@ -399,13 +406,20 @@ function readStore() {
       if (Number.isFinite(parsed?.officialRetain)) officialRetain = normalizeOfficialRetain(parsed.officialRetain);
       if (BG_DEFAULT_FILTERS.has(parsed?.bgDefaultFilter)) bgDefaultFilter = parsed.bgDefaultFilter;
       if (Number.isFinite(parsed?.quickSuccessSeconds)) quickSuccessSeconds = normalizeQuickSuccessSeconds(parsed.quickSuccessSeconds);
-      if (EMBEDDED_SOURCES.includes(parsed?.embeddedSource)) embeddedSource = parsed.embeddedSource;
+      if (EMBEDDED_SOURCES.includes(parsed?.embeddedSource)) {
+        // Older builds always wrote the default 'github' into shell-switch.json,
+        // so a bare 'github' without the explicit marker is the old default and
+        // migrates to 'auto' (probe both, remember the fastest).
+        const legacyDefault = parsed.embeddedSource === 'github' && parsed?.embeddedSourceExplicit !== true;
+        embeddedSource = legacyDefault ? 'auto' : parsed.embeddedSource;
+      }
+      if (parsed?.embeddedSourceExplicit === true) embeddedSourceExplicit = true;
       if (parsed?.embeddedCardHidden === true) embeddedCardHidden = true;
     } catch {
       // A corrupt file behaves like an empty one.
     }
   }
-  storeCache = { at: stamp, value: { shell, customPaths, shellConfigs, followTerminal, composerPicker, autoCleanup, autoCleanupKeep, officialRetain, bgDefaultFilter, quickSuccessSeconds, embeddedSource, embeddedCardHidden } };
+  storeCache = { at: stamp, value: { shell, customPaths, shellConfigs, followTerminal, composerPicker, autoCleanup, autoCleanupKeep, officialRetain, bgDefaultFilter, quickSuccessSeconds, embeddedSource, embeddedSourceExplicit, embeddedCardHidden } };
   return storeCache.value;
 }
 
@@ -441,6 +455,9 @@ function writeStore(patch) {
   payload.bgDefaultFilter = normalizeBgDefaultFilter(next.bgDefaultFilter);
   if (Number.isFinite(next.quickSuccessSeconds)) payload.quickSuccessSeconds = normalizeQuickSuccessSeconds(next.quickSuccessSeconds);
   payload.embeddedSource = normalizeEmbeddedSource(next.embeddedSource);
+  if (payload.embeddedSource !== 'auto' && next.embeddedSourceExplicit === true) {
+    payload.embeddedSourceExplicit = true;
+  }
   payload.embeddedCardHidden = next.embeddedCardHidden === true;
   const file = selectionFile();
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -462,6 +479,36 @@ const writeSelection = (shellPath, distro) =>
   });
 /** Forget the shell choice. */
 const clearSelection = () => writeStore({ shell: null });
+
+/**
+ * Per-conversation overrides kept in memory only. A conversation without an
+ * entry follows the global selection above; closing it or reloading the Host
+ * drops the override. The composer switch writes here instead of changing the
+ * global default, so other conversations keep their own choice.
+ */
+const sessionSelections = createSessionSelectionStore();
+
+/** Normalize a conversation id from an agent, string, or HTTP body. */
+function sessionSelectionId(value) {
+  if (typeof value === 'string') return value.trim();
+  if (value !== null && typeof value === 'object' && typeof value.id === 'string') return value.id.trim();
+  return '';
+}
+
+/** The override for one conversation, or null when it follows the global choice. */
+const readSessionSelection = (sessionId) => {
+  const id = sessionSelectionId(sessionId);
+  return id.length === 0 ? null : sessionSelections.get(id);
+};
+
+/** Remember one conversation's shell override (memory only). */
+const writeSessionSelection = (sessionId, shellPath, distro) => sessionSelections.set(sessionId, {
+  path: shellPath,
+  ...distro === undefined ? {} : { distro },
+});
+
+/** Drop one conversation's override so it follows the global choice again. */
+const clearSessionSelection = (sessionId) => sessionSelections.clear(sessionId);
 
 /** The list of manually-added shell paths. */
 const readCustomPaths = () => readStore().customPaths ?? [];
@@ -1046,12 +1093,47 @@ let lastDiscoveredShells = [];
 /** Live embedded-Niubash options, set by `apply` from the row config. */
 let embeddedOptions = { enabled: isWin, autoInstall: true, baseUrl: '', releasesApi: '' };
 
-/** Resolve the active embedded source and its endpoints (config overrides win). */
-function embeddedEndpoints() {
-  return embeddedSourceEndpoints(readStore().embeddedSource, {
+/** Candidate endpoints for the stored embedded source (config overrides win). */
+function embeddedCandidates() {
+  return embeddedSourceCandidates(readStore().embeddedSource, {
     baseUrl: embeddedOptions.baseUrl,
     releasesApi: embeddedOptions.releasesApi,
   });
+}
+
+/** First candidate, for display and single-endpoint callers. */
+function embeddedEndpoints() {
+  return embeddedCandidates()[0] ?? embeddedSourceEndpoints('github', {
+    baseUrl: embeddedOptions.baseUrl,
+    releasesApi: embeddedOptions.releasesApi,
+  });
+}
+
+/** Per-attempt timeout for release lookups; auto races two bases. */
+function embeddedLookupTimeoutMs() {
+  const source = normalizeEmbeddedSource(readStore().embeddedSource);
+  if (source === 'auto') return 12000;
+  const endpoints = embeddedEndpoints();
+  return endpoints.source === 'ghproxy' || endpoints.custom ? 20000 : undefined;
+}
+
+/**
+ * Persist the source that actually delivered a successful download, but only
+ * while the setting is still `auto` (the automatic first-download choice) and
+ * no custom config endpoints override it. Once written, later installs,
+ * update checks and updates reuse the remembered source without probing.
+ * @param {string | undefined} source - the working source from the install result.
+ */
+function embeddedRememberSource(source) {
+  if (source !== 'github' && source !== 'ghproxy') return;
+  if (embeddedOptions.baseUrl || embeddedOptions.releasesApi) return;
+  if (normalizeEmbeddedSource(readStore().embeddedSource) !== 'auto') return;
+  try {
+    writeStore({ embeddedSource: source, embeddedSourceExplicit: true });
+    debug('embedded-source', `remembered fastest download source: ${source}`);
+  } catch (error) {
+    debug('embedded-source-failed', String(error?.message ?? error));
+  }
 }
 
 /** Last embedded update-check result, so the panel can show it without a call. */
@@ -1696,7 +1778,8 @@ function firstUsable(shells) {
   return shells.find((shell) => shell.compatible && !(shell.id === 'embedded-niu' && shell.installed === false));
 }
 
-function resolveShell(config, shells) {
+/** Resolve the global selection (the per-conversation override is handled by resolveShell). */
+function resolveGlobalShell(config, shells) {
   const selected = readSelection();
   const configuredPath = String(valueOf(config.shellPath, '') ?? '');
   const configuredId = String(valueOf(config.shell, DEFAULT_SHELL) ?? DEFAULT_SHELL);
@@ -1726,6 +1809,26 @@ function resolveShell(config, shells) {
     };
   }
   return { shell: firstUsable(shells), source: 'auto' };
+}
+
+/**
+ * Decide which shell a command runs in: the conversation's own override when
+ * present, otherwise the global selection. A stale override falls back to the
+ * global decision with a diagnostic that names the missing conversation pick.
+ * @param {Record<string, { get: () => unknown }>} config - the executor config.
+ * @param {Array<Record<string, unknown>>} shells - detected shells.
+ * @param {string} [sessionId] - the conversation (agent) id, when known.
+ * @returns {{ shell: Record<string, unknown> | undefined, source: string, warning?: string, diagnostic?: object }} the decision.
+ */
+function resolveShell(config, shells, sessionId = '') {
+  const wanted = readSessionSelection(sessionId);
+  if (wanted !== null) {
+    const hit = findByPath(shells, wanted.path, wanted.distro);
+    if (hit !== undefined) return { shell: hit, source: 'session' };
+    const fallback = fallbackDecision(shells, '本会话选择的 shell 不可用', wanted.path, wanted.distro);
+    return { ...fallback, source: 'session-fallback' };
+  }
+  return resolveGlobalShell(config, shells);
 }
 
 /**
@@ -1767,10 +1870,11 @@ function writeShellAdvanced(shell, config) {
  * @param {string} command - the command source.
  * @param {string} workdir - the resolved working directory.
  * @param {Record<string, string>} [dshEnv] - trusted DSH_* snapshot for this execution.
+ * @param {string} [sessionId] - the conversation (agent) id whose override should win, when known.
  * @returns {Promise<{argv: string[], cwd: string, shellLabel: string}>} the detached invocation.
  */
-async function resolveShellArgv(config, command, workdir, dshEnv = {}) {
-  const decision = resolveShell(config, await discoverShells());
+async function resolveShellArgv(config, command, workdir, dshEnv = {}, sessionId = '') {
+  const decision = resolveShell(config, await discoverShells(), sessionId);
   const shell = decision.shell;
   if (shell === undefined) {
     throw new Error('没有可用的 shell；请在 设置 → Shell 选择器 中选择，或安装 Niubash / Git Bash / MSYS2');
@@ -1798,10 +1902,13 @@ async function resolveShellArgv(config, command, workdir, dshEnv = {}) {
     config: advanced,
     niuExe: resolveEmbeddedExe(),
   });
-  // Niubash's base64 handoff still shares Windows' ~32K command-line cap. Fail
-  // with a "write a script file" instruction before any approval or spawn.
+  // Niubash's base64 handoff, Windows PowerShell 5.1, and a detached
+  // PowerShell 7 command all share Windows' ~32K command-line cap. Fail with a
+  // "write a script file" instruction before any approval or spawn.
   const lengthProblem = niubashArgvLengthError(shell, invocation.argv, command, {
     budget: NIUBASH_COMMAND_LINE_BUDGET,
+  }) ?? powershellArgvLengthError(shell, invocation.argv, command, {
+    budget: POWERSHELL_COMMAND_LINE_BUDGET,
   });
   if (lengthProblem !== undefined) throw new Error(lengthProblem);
   return {
@@ -1945,6 +2052,23 @@ function markExecutionShell(result, shell) {
   };
 }
 
+/**
+ * Record that this command ran outside the Windows sandbox because the user
+ * approved the shell for this session. The marker keeps the fact visible in
+ * the model-facing output; the Client card strips it into a badge.
+ */
+function markSessionConsent(result, kind) {
+  const marker = sessionConsentMarker(kind);
+  const text = String(result.stdout?.text ?? '');
+  return {
+    ...result,
+    stdout: {
+      ...result.stdout,
+      text: text.length === 0 ? marker : `${text}${text.endsWith('\n') ? '' : '\n'}${marker}`,
+    },
+  };
+}
+
 /** Build the executor class once the shipped package is available. */
 async function shellSwitchExecutor() {
   if (ShellSwitchExecutor !== null) return ShellSwitchExecutor;
@@ -2012,11 +2136,43 @@ async function shellSwitchExecutor() {
       // same per-process facts, so a name derived from the instance is used and
       // only touched when the base already created it.
       this.processFacts ??= new Map();
+      // Recent bash tool call ids, captured by the pre-execute observer, so a
+      // session-consent approval can attach to the exact tool card when known.
+      this.pendingBashCalls = new Map();
+    }
+
+    /** Remember one in-flight bash call id for the coming execute(). */
+    rememberBashCall(owner, callId, command) {
+      const list = this.pendingBashCalls.get(owner) ?? [];
+      list.push({ callId: String(callId ?? ''), command: String(command ?? '') });
+      if (list.length > 16) list.shift();
+      this.pendingBashCalls.set(owner, list);
+    }
+
+    /** Take the matching call id for one command, when one was recorded. */
+    takePendingCall(owner, command) {
+      const list = this.pendingBashCalls.get(owner);
+      if (!Array.isArray(list) || list.length === 0) return undefined;
+      const index = list.findIndex((entry) => entry.command === command);
+      if (index < 0) return undefined;
+      const [hit] = list.splice(index, 1);
+      if (list.length === 0) this.pendingBashCalls.delete(owner);
+      return hit.callId.length > 0 ? hit.callId : undefined;
+    }
+
+    /** Drop a finished call id so cancelled calls do not pile up. */
+    dropPendingCall(callId) {
+      if (callId === undefined || callId === null) return;
+      for (const [owner, list] of this.pendingBashCalls.entries()) {
+        const index = list.findIndex((entry) => entry.callId === String(callId));
+        if (index >= 0) list.splice(index, 1);
+        if (list.length === 0) this.pendingBashCalls.delete(owner);
+      }
     }
 
     /** The shell every command runs through, resolved per call. */
     async current() {
-      const decision = resolveShell(this.config, await discoverShells());
+      const decision = resolveShell(this.config, await discoverShells(), String(this.ownerAgent?.id ?? ''));
       if (decision.shell === undefined) {
         throw new Error('dsh-shell-switch: 没有可用的 bash shell；请在 设置 → Shell 选择器 中选择，或安装 Niubash / Git Bash / MSYS2');
       }
@@ -2036,7 +2192,8 @@ async function shellSwitchExecutor() {
     async confine(command, policy, signal, workdir, selectedShell, baseArgv) {
       const shell = selectedShell ?? (await this.current()).shell;
       const argv = baseArgv ?? this.argvFor(shell, command, policy, workdir);
-      const earlyLength = niubashArgvLengthError(shell, argv, command, { budget: NIUBASH_COMMAND_LINE_BUDGET });
+      const earlyLength = niubashArgvLengthError(shell, argv, command, { budget: NIUBASH_COMMAND_LINE_BUDGET })
+        ?? powershellArgvLengthError(shell, argv, command, { budget: POWERSHELL_COMMAND_LINE_BUDGET });
       if (earlyLength !== undefined) throw new Error(earlyLength);
       let prepared;
       try {
@@ -2055,7 +2212,8 @@ async function shellSwitchExecutor() {
       // A sandbox runner prefix shares the same Windows command-line budget;
       // re-check the final argv so a command that only barely fit raw does not
       // reach CreateProcess with a truncated/failed line.
-      const wrappedLength = niubashArgvLengthError(shell, prepared?.argv, command, { budget: WINDOWS_COMMAND_LINE_MAX - 1 });
+      const wrappedLength = niubashArgvLengthError(shell, prepared?.argv, command, { budget: WINDOWS_COMMAND_LINE_MAX - 1 })
+        ?? powershellArgvLengthError(shell, prepared?.argv, command, { budget: WINDOWS_COMMAND_LINE_MAX - 1 });
       if (wrappedLength !== undefined) throw new Error(wrappedLength);
       return prepared;
     }
@@ -2124,8 +2282,37 @@ async function shellSwitchExecutor() {
       const argv = this.argvFor(shell, spec.command, policy, cwd);
       const commandLength = niubashArgvLengthError(shell, argv, String(spec.command ?? ''), {
         budget: NIUBASH_COMMAND_LINE_BUDGET,
+      }) ?? powershellArgvLengthError(shell, argv, String(spec.command ?? ''), {
+        budget: POWERSHELL_COMMAND_LINE_BUDGET,
       });
       if (commandLength !== undefined) throw new Error(commandLength);
+      // Git Bash/MSYS2/Cygwin and WSL cannot run inside DSH's Windows sandbox.
+      // Ask the user once per session + shell + mode through DSH's approval
+      // service, directly inside this call; an approval runs this and later
+      // commands in the session unconfined, without asking per command.
+      const standingMode = policy?.mode;
+      let consentKind = '';
+      let consentGranted = false;
+      if (standingMode !== undefined && standingMode !== 'danger-full-access') {
+        const kind = shellConsentKind(shell);
+        if (kind !== '') {
+          const approval = optionalService([this.ctx, this.approvalScope], 'approval');
+          const requestApproval = approval !== undefined && typeof approval.request === 'function'
+            ? (payload) => approval.request({ agent: this.ownerAgent, ...payload })
+            : undefined;
+          const callId = this.takePendingCall(String(this.ownerAgent?.id ?? ''), String(spec.command ?? ''));
+          await ensureShellSessionConsent({
+            agentId: String(this.ownerAgent?.id ?? ''),
+            shell,
+            mode: standingMode,
+            callId,
+            signal: spec.signal,
+            requestApproval,
+          });
+          consentKind = kind;
+          consentGranted = true;
+        }
+      }
       const promote = this.promotable(spec);
       // The shell's own advanced settings (extra variables, PATH prefix) ride on
       // the spec's env map, which the base layers over the ambient environment.
@@ -2137,9 +2324,10 @@ async function shellSwitchExecutor() {
       };
       const startedAt = Date.now();
       const fullAccess = policy?.mode === 'danger-full-access';
+      const skipConfine = fullAccess || consentGranted;
       const { mode } = policy ?? {};
       let confined;
-      const pending = fullAccess
+      const pending = skipConfine
         ? this.executeArgv(runSpec, argv)
         : this.executeArgv(
           runSpec,
@@ -2173,20 +2361,31 @@ async function shellSwitchExecutor() {
           ...result,
           sandbox: { mode: 'danger-full-access', denied: false },
         }, shell)
-        : (result) => {
-          if (confined === undefined) return markExecutionShell({ ...result, sandbox: { mode, denied: false } }, shell);
-          const runnerFailure = classifyRunnerFailure(result.exitCode, result.stderr.text, confined.runnerFailureRules);
-          if (runnerFailure !== undefined) throw new SandboxUnavailableError(mode, runnerFailure.detail);
-          return markExecutionShell({
+        : consentGranted
+          ? (result) => markExecutionShell(markSessionConsent({
             ...result,
             sandbox: {
-              mode,
-              denied: classifyDenial(result, confined.denialSignatures),
-              enforcement: confined.enforcement,
+              mode: standingMode,
+              denied: false,
+              enforcement: sessionConsentEnforcement(consentKind),
             },
-          }, shell);
-        };
-      const mapError = fullAccess
+          }, consentKind), shell)
+          : (result) => {
+            if (confined === undefined) {
+              return markExecutionShell({ ...result, sandbox: { mode, denied: false } }, shell);
+            }
+            const runnerFailure = classifyRunnerFailure(result.exitCode, result.stderr.text, confined.runnerFailureRules);
+            if (runnerFailure !== undefined) throw new SandboxUnavailableError(mode, runnerFailure.detail);
+            return markExecutionShell({
+              ...result,
+              sandbox: {
+                mode,
+                denied: classifyDenial(result, confined.denialSignatures),
+                enforcement: confined.enforcement,
+              },
+            }, shell);
+          };
+      const mapError = skipConfine
         ? undefined
         : (error) => {
           if (spec.signal?.aborted === true) spec.signal.throwIfAborted();
@@ -2456,7 +2655,7 @@ async function readJson(req, limit = 16 * 1024) {
  * @param {boolean} settle - wait for the scans (explicit rescan only).
  * @returns {Promise<object>} the payload.
  */
-async function statePayload(ctx, config, refresh, settle = false, cachedShells = false) {
+async function statePayload(ctx, config, refresh, settle = false, cachedShells = false, sessionId = '') {
   if (settle) refresh = true; // `discoverShells(true)` re-runs and awaits both scans.
   // Preference-only updates do not change the shell list. Reuse the last scan
   // instead of awaiting a possibly stale WSL/registry refresh inside the save
@@ -2464,8 +2663,11 @@ async function statePayload(ctx, config, refresh, settle = false, cachedShells =
   const shells = withVersions(cachedShells
     ? (discovery.shells.length > 0 ? discovery.shells : lastDiscoveredShells)
     : await discoverShells(refresh));
-  const selected = readSelection();
-  const decision = resolveShell(config, shells);
+  const sessionKey = sessionSelectionId(sessionId);
+  const globalSelected = readSelection();
+  const sessionOverride = sessionKey.length > 0 ? sessionSelections.get(sessionKey) : null;
+  const selected = sessionOverride ?? globalSelected;
+  const decision = resolveShell(config, shells, sessionKey);
   let policy;
   try {
     const resolved = ctx.sandboxPolicy?.resolve?.();
@@ -2480,6 +2682,10 @@ async function statePayload(ctx, config, refresh, settle = false, cachedShells =
     ok: true,
     shells,
     selected,
+    globalSelected,
+    session: sessionKey.length > 0
+      ? { id: sessionKey, override: sessionOverride, followGlobal: sessionOverride === null }
+      : null,
     effective:
       decision.shell === undefined
         ? null
@@ -2683,10 +2889,13 @@ function registerRoutes(ctx, config) {
           if (job === null) return json(res, 409, { ok: false, error: 'another embedded operation is already running' });
           const signal = job.controller.signal;
           let result;
-          const endpoints = embeddedEndpoints();
+          const sourceSetting = normalizeEmbeddedSource(readStore().embeddedSource);
+          const overrides = { baseUrl: embeddedOptions.baseUrl, releasesApi: embeddedOptions.releasesApi };
           try {
             result = await installEmbedded({
-              baseUrl: endpoints.baseUrl,
+              source: sourceSetting,
+              overrides,
+              timeoutMs: embeddedLookupTimeoutMs(),
               debug: (...p) => debug('embedded', ...p),
               signal,
               // Forward progress to the polling endpoint. An HTTP reply is
@@ -2697,7 +2906,11 @@ function registerRoutes(ctx, config) {
             if (job.cancelling && result.ok !== true) {
               result = { ok: false, cancelled: true, error: 'cancelled' };
             }
-            if (result.ok) { discovery = { at: 0, shells: [] }; embeddedUpdateState = { status: 'unknown', at: Date.now() }; }
+            if (result.ok) {
+              embeddedRememberSource(result.source);
+              discovery = { at: 0, shells: [] };
+              embeddedUpdateState = { status: 'unknown', at: Date.now() };
+            }
           } finally {
             finishEmbeddedJob(job, result ?? { ok: false, error: 'install aborted' });
           }
@@ -2705,10 +2918,9 @@ function registerRoutes(ctx, config) {
         }
         if (req.method === 'POST' && tail === '/embedded/check') {
           // Live check against GitHub Releases; read-only (never downloads).
-          const endpoints = embeddedEndpoints();
           const result = await checkUpdate({
-            apiBase: endpoints.releasesApi,
-            timeoutMs: endpoints.source === 'ghproxy' || endpoints.custom ? 20000 : undefined,
+            apiBases: embeddedCandidates().map((candidate) => candidate.releasesApi),
+            timeoutMs: embeddedLookupTimeoutMs(),
           });
           embeddedUpdateState = { ...result, at: Date.now() };
           return json(res, 200, { ok: result.status !== 'unknown', ...embeddedUpdateState });
@@ -2726,7 +2938,8 @@ function registerRoutes(ctx, config) {
           if (job === null) return json(res, 409, { ok: false, error: 'another embedded operation is already running' });
           const signal = job.controller.signal;
           let result;
-          const endpoints = embeddedEndpoints();
+          const sourceSetting = normalizeEmbeddedSource(readStore().embeddedSource);
+          const overrides = { baseUrl: embeddedOptions.baseUrl, releasesApi: embeddedOptions.releasesApi };
           try {
             let body = {};
             try { body = await readJson(req); } catch { body = {}; }
@@ -2734,8 +2947,8 @@ function registerRoutes(ctx, config) {
             let target = typeof body?.tag === 'string' ? body.tag : undefined;
             if (target === undefined) {
               const checked = await checkUpdate({
-                apiBase: endpoints.releasesApi,
-                timeoutMs: endpoints.source === 'ghproxy' || endpoints.custom ? 20000 : undefined,
+                apiBases: embeddedCandidates().map((candidate) => candidate.releasesApi),
+                timeoutMs: embeddedLookupTimeoutMs(),
                 signal,
               });
               if (job.cancelling) {
@@ -2749,7 +2962,8 @@ function registerRoutes(ctx, config) {
               target = checked.latest;
             }
             result = await updateEmbedded(target, {
-              baseUrl: endpoints.baseUrl,
+              source: sourceSetting,
+              overrides,
               keep: 1,
               debug: (...p) => debug('embedded', ...p),
               signal,
@@ -2762,6 +2976,7 @@ function registerRoutes(ctx, config) {
               result = { ok: false, cancelled: true, error: 'cancelled' };
             }
             if (result.ok) {
+              embeddedRememberSource(result.source);
               discovery = { at: 0, shells: [] };
               embeddedUpdateState = { status: 'up-to-date', current: result.version, latest: result.version, at: Date.now() };
             }
@@ -2793,7 +3008,13 @@ function registerRoutes(ctx, config) {
           return json(res, 200, result);
         }
         if (req.method === 'GET' && (tail === '/' || tail === '/state')) {
-          return json(res, 200, await statePayload(ctx, config, url.searchParams.get('refresh') === '1', url.searchParams.get('settle') === '1'));
+          return json(res, 200, await statePayload(
+            ctx, config,
+            url.searchParams.get('refresh') === '1',
+            url.searchParams.get('settle') === '1',
+            false,
+            url.searchParams.get('session') ?? '',
+          ));
         }
         if (req.method === 'POST' && tail === '/select') {
           if (!String(req.headers['content-type'] ?? '').toLowerCase().includes('application/json')) {
@@ -2805,10 +3026,20 @@ function registerRoutes(ctx, config) {
           } catch {
             return json(res, 400, { ok: false, error: 'invalid JSON body' });
           }
+          // A conversation may override the global shell for itself. The
+          // composer switch sends `session`; the Settings page omits it and
+          // edits the global default. Without an explicit `session` field the
+          // existing global behavior is unchanged.
+          const requestedSession = body?.session ?? body?.sessionId;
+          const sessionId = sessionSelectionId(requestedSession);
+          if (requestedSession !== undefined && requestedSession !== null && sessionId.length === 0) {
+            return json(res, 400, { ok: false, error: 'session must be a non-empty string' });
+          }
           if (body?.action === 'reset') {
-            clearSelection();
-            refilterTools();
-            return json(res, 200, await statePayload(ctx, config, false));
+            if (sessionId.length > 0) clearSessionSelection(sessionId);
+            else clearSelection();
+            await refilterTools();
+            return json(res, 200, await statePayload(ctx, config, false, false, false, sessionId));
           }
           // Saving a choice does not need a fresh scan: the paths in the request
           // came from the list the page just rendered, and a fresh scan would
@@ -2829,9 +3060,10 @@ function registerRoutes(ctx, config) {
           if (hit.compatible !== true) {
             return json(res, 400, { ok: false, error: `${hit.label} 不是 bash 方言，无法执行 bash 命令` });
           }
-          writeSelection(hit.path, hit.distro);
-          refilterTools();
-          return json(res, 200, await statePayload(ctx, config, false));
+          if (sessionId.length > 0) writeSessionSelection(sessionId, hit.path, hit.distro);
+          else writeSelection(hit.path, hit.distro);
+          await refilterTools();
+          return json(res, 200, await statePayload(ctx, config, false, false, false, sessionId));
         }
         // Add or remove a manually-entered shell path from the picker. Adding
         // validates the path (exists + is a shell) but does NOT select it — the
@@ -2969,9 +3201,10 @@ function registerRoutes(ctx, config) {
           }
           if (Object.prototype.hasOwnProperty.call(body ?? {}, 'embeddedSource')) {
             if (!EMBEDDED_SOURCES.includes(body.embeddedSource)) {
-              return json(res, 400, { ok: false, error: 'embeddedSource must be github or ghproxy' });
+              return json(res, 400, { ok: false, error: 'embeddedSource must be auto, github or ghproxy' });
             }
             patch.embeddedSource = body.embeddedSource;
+            patch.embeddedSourceExplicit = body.embeddedSource !== 'auto';
           }
           if (Object.prototype.hasOwnProperty.call(body ?? {}, 'embeddedCardHidden')) {
             if (typeof body.embeddedCardHidden !== 'boolean') {
@@ -3138,24 +3371,28 @@ function registerRoutes(ctx, config) {
  * @param {object} modules - the shipped modules returned by {@link shipped}.
  * @returns {object} the deps.sandbox bridge consumed by buildBackgroundTools.
  */
-function backgroundSandboxSupport(inner, outer, modules) {
-  const getService = (key) => {
-    for (const scope of [inner, outer]) {
-      try {
-        const direct = scope?.[key];
-        if (direct !== undefined) return direct;
-      } catch {
-        // Undeclared services throw on direct property access; try get().
-      }
-      try {
-        const viaGet = typeof scope?.get === 'function' ? scope.get(key) : undefined;
-        if (viaGet !== undefined) return viaGet;
-      } catch {
-        // This scope cannot read the service; try the next one.
-      }
+/** Read an optional service from the first scope that exposes it. */
+function optionalService(scopes, key) {
+  for (const scope of scopes ?? []) {
+    if (scope === undefined || scope === null) continue;
+    try {
+      const direct = scope[key];
+      if (direct !== undefined && direct !== null) return direct;
+    } catch {
+      // Undeclared services throw on direct property access; try get().
     }
-    return undefined;
-  };
+    try {
+      const viaGet = typeof scope.get === 'function' ? scope.get(key) : undefined;
+      if (viaGet !== undefined && viaGet !== null) return viaGet;
+    } catch {
+      // This scope cannot read the service; try the next one.
+    }
+  }
+  return undefined;
+}
+
+function backgroundSandboxSupport(inner, outer, modules) {
+  const getService = (key) => optionalService([inner, outer], key);
   const policyService = getService('sandboxPolicy');
   const canEscalate = typeof policyService?.resolve === 'function'
     && typeof modules?.validateEscalationArgs === 'function'
@@ -3185,15 +3422,19 @@ const diagnostics = { tool: 'idle', attached: 0, restricted: 0, pending: 0, erro
 const attached = new WeakMap();
 /** Every Agent currently mounted, so a selection change can re-filter tools. */
 const liveAgents = new Set();
+/** Per-Agent mounted shell tool, so a selection change can swap bash ↔ pwsh in place. */
+const agentShellBindings = new WeakMap();
 /** Agent → disposer of the `pwsh` deny filter this plugin installed. */
 const pwshFilters = new WeakMap();
 
 /**
  * Make exactly one shell tool visible for one Agent.
  *
- * Both tools are mounted on the Agent's scope: `bash` (this plugin's executor,
- * which runs whatever shell is selected) and the official `pwsh`. Depending on
- * the selection one of them is hidden again:
+ * One shell tool is mounted locally at a time: `bash` (this plugin's executor)
+ * or the official `pwsh`, both running through the selected-shell executor.
+ * The preset may also inherit its own `bash` / `pwsh`; depending on the
+ * selection, hide the inherited tool of the other dialect so exactly one is
+ * visible:
  *
  * - a bash-family shell (Git Bash, Niubash, MSYS2, WSL, ...): hide `pwsh`, so
  *   `bash` is the only shell tool and commands are bash;
@@ -3201,19 +3442,18 @@ const pwshFilters = new WeakMap();
  *   only shell tool and commands are PowerShell, with its own params, sandbox
  *   facts and prompt guidance.
  *
- * `tools.restrict()` can only name tools that already exist in the scope, so
- * the filter is (re)applied after the tools mount; an Agent whose filter could
- * not be installed yet is retried rather than left with both tools visible.
+ * The locally mounted tool is an own registration and is exempt from
+ * `tools.restrict()`; this filter masks the preset's inherited tools that the
+ * plugin did not mount. It is reapplied after every (re)mount so a Settings
+ * change between bash and PowerShell leaves exactly one visible shell tool.
  * @param {object} agent - the Agent whose catalog is adjusted.
  * @param {boolean} [retry] - schedule a retry when the named tool is missing.
  */
 function applyPwshPolicy(agent, retry = true, scope = undefined) {
-  if (!isWin) return;
   if (agent === null || agent === undefined || agent.ctx === undefined) return;
-  // `restrict()` only masks *global* tools; scope-local registrations stay
-  // visible, and this plugin mounts both tools inside the Agent's own shell
-  // scope. So the deny filter belongs on the Agent scope, one level above that
-  // scope, where both tools are seen as visible globals.
+  // `restrict()` only masks inherited tools; the one shell tool this plugin
+  // mounts locally stays visible. The deny filter belongs on the Agent scope,
+  // where the preset's inherited `bash`/`pwsh` tools are visible.
   const target = agent.ctx;
   const existing = pwshFilters.get(agent);
   if (existing !== undefined) {
@@ -3225,7 +3465,7 @@ function applyPwshPolicy(agent, retry = true, scope = undefined) {
     pwshFilters.delete(agent);
     diagnostics.restricted = Math.max(0, diagnostics.restricted - 1);
   }
-  const powerShellSelected = wantPowerShellTool();
+  const powerShellSelected = wantPowerShellTool(String(agent?.id ?? ''));
   const hidden = powerShellSelected ? 'bash' : 'pwsh';
   try {
     const dispose = target.tools.restrict({ deny: [hidden] });
@@ -3261,20 +3501,25 @@ function applyPwshPolicy(agent, retry = true, scope = undefined) {
  * `pwsh.exe`/`powershell.exe` exactly when the user picked a PowerShell.
  * @returns {boolean} true when PowerShell is selected.
  */
-function wantPowerShellTool() {
+function wantPowerShellTool(sessionId = '') {
   try {
-    const chosen = readSelection();
-    // The stored choice is authoritative and always available: a PowerShell
-    // pick names a `pwsh.exe`/`powershell.exe` path, a bash pick does not.
+    // A conversation's own override wins; otherwise the stored global choice
+    // is authoritative and always available: a PowerShell pick names a
+    // `pwsh.exe`/`powershell.exe` path, a bash pick does not.
+    const sessionSelected = readSessionSelection(sessionId);
+    const chosen = sessionSelected ?? readSelection();
     if (chosen !== null) {
       const stored = discovery.shells.find(
-        (shell) => shell.path.toLowerCase() === String(chosen.path).toLowerCase(),
+        (shell) => shell.path.toLowerCase() === String(chosen.path).toLowerCase()
+          && String(shell.distro ?? '') === String(chosen.distro ?? ''),
       );
       if (stored !== undefined) return isPowerShell(stored);
-      return /[/\\](pwsh|powershell)\.exe$/i.test(String(chosen.path ?? ''));
+      if (sessionSelected === null || discovery.shells.length === 0) {
+        return /[/\\](pwsh|powershell)\.exe$/i.test(String(chosen.path ?? ''));
+      }
     }
     if (discovery.shells.length === 0) return false;
-    const selected = resolveShell(executorConfig({}), discovery.shells);
+    const selected = resolveShell(executorConfig({}), discovery.shells, sessionId);
     return isPowerShell(selected.shell ?? {});
   } catch {
     return false;
@@ -3286,9 +3531,74 @@ function applyToolsFilter(agent, scope) {
   applyPwshPolicy(agent, true, scope);
 }
 
-/** Re-apply the tool filter to every mounted Agent after a selection change. */
-function refilterTools() {
-  for (const agent of liveAgents) applyPwshPolicy(agent);
+/** Choose the single tool plugin for the selected dialect. */
+function shellToolChoice(modules, wantPwsh) {
+  return wantPwsh
+    ? { tool: modules.toolPwsh, label: 'pwsh', config: { enableRunInBackground: false, promoteOnTimeout: false } }
+    : { tool: modules.toolBash, label: 'bash', config: { enableRunInBackground: false } };
+}
+
+/** Mount the selected dialect's shell tool into one Agent's shell binding. */
+async function mountAgentShellTool(agent, binding, wantPwsh) {
+  const choice = shellToolChoice(binding.modules, wantPwsh);
+  const toolFiber = binding.inner.plugin(choice.tool, choice.config);
+  await Promise.resolve(toolFiber);
+  binding.toolFiber = toolFiber;
+  binding.toolIsPwsh = wantPwsh;
+  binding.toolLabel = choice.label;
+  diagnostics.tool = 'active';
+  diagnostics.error = null;
+  debug('tool-active', choice.label, agent.id ?? 'unknown');
+}
+
+/** Dispose the currently mounted shell tool before swapping dialects. */
+async function unmountAgentShellTool(agent, binding) {
+  const fiber = binding.toolFiber;
+  binding.toolFiber = undefined;
+  binding.toolIsPwsh = undefined;
+  if (fiber === undefined) return;
+  try {
+    await fiber.dispose?.();
+  } catch (error) {
+    debug('tool-dispose-failed', agent.id ?? 'unknown', String(error?.stack ?? error));
+  }
+}
+
+/** Re-filter every Agent: swap the mounted tool when the dialect changed. */
+async function refilterTools() {
+  await Promise.all([...liveAgents].map((agent) => remountAgentShellTool(agent)));
+}
+
+/** Swap one Agent's mounted shell tool to match the current selection. */
+async function remountAgentShellTool(agent) {
+  const binding = agentShellBindings.get(agent);
+  if (binding === undefined) {
+    applyPwshPolicy(agent);
+    return;
+  }
+  const run = binding.switching.then(async () => {
+    if (!liveAgents.has(agent) || agentShellBindings.get(agent) !== binding) return;
+    const wantPwsh = wantPowerShellTool(String(agent.id ?? ''));
+    if (binding.toolFiber !== undefined && binding.toolIsPwsh === wantPwsh) {
+      applyPwshPolicy(agent);
+      return;
+    }
+    await unmountAgentShellTool(agent, binding);
+    try {
+      await mountAgentShellTool(agent, binding, wantPwsh);
+      debug('tool-switched', binding.toolLabel, agent.id ?? 'unknown');
+    } catch (error) {
+      const label = wantPwsh ? 'pwsh' : 'bash';
+      diagnostics.tool = 'failed';
+      diagnostics.error = `[${label}] ${String(error?.stack ?? error)}`;
+      debug('tool-failed', label, diagnostics.error);
+    }
+    applyPwshPolicy(agent);
+  });
+  binding.switching = run.then(undefined, (error) => {
+    debug('tool-switch-failed', agent.id ?? 'unknown', String(error?.stack ?? error));
+  });
+  await binding.switching;
 }
 
 /** Remove one Agent's tool deny filter, if this plugin installed it. */
@@ -3323,10 +3633,10 @@ function attachAgent(ctx, config, agent) {
         // Deferred here so creating an Agent costs nothing until it really needs
         // a shell tool; every call is memoized after the first Agent.
         //
-        // Both tools are mounted: `bash` is powered by this plugin's executor
-        // (any shell the user selects), and `pwsh` is the official PowerShell
-        // tool. Which one the model sees is decided by a scope filter below, so
-        // switching the selection in Settings takes effect without a remount.
+        // One shell tool is mounted at a time (`bash` for a bash-family
+        // selection, the official `pwsh` tool for PowerShell), and both run on
+        // this plugin's executor. Switching in Settings swaps the mounted tool
+        // in place and reapplies the visibility filter.
         const [Executor, modules] = await Promise.all([shellSwitchExecutor(), shipped()]);
         const executor = new Executor(inner, executorConfig(config));
         // The executor has no idea which Agent it serves (the shipped contract
@@ -3337,20 +3647,19 @@ function attachAgent(ctx, config, agent) {
         // executor only receives the isolated Agent scope, so keep a lookup
         // scope for the one-shot ACL retry hint.
         executor.approvalScope = ctx;
-        // One tool per dialect, and only the one this selection needs: `bash`
-        // runs a bash-family shell, the official `pwsh` tool is used for a
-        // PowerShell selection. Mounting the unused one and hiding it would
-        // need a deny filter, which cannot mask scope-local tools.
-        const wantPwsh = wantPowerShellTool();
-        // Mirror the running command's output for the chat card. Only this
-        // plugin's own bash executor is ours to observe; the official pwsh
-        // tool runs on its own executor and is left alone.
-        if (!wantPwsh && typeof inner.on === 'function') {
+        // Mirror the running command's output for the chat card. Both tool
+        // names are accepted because a Settings change can swap the mounted
+        // dialect while this Agent remains alive; both executors are ours.
+        if (typeof inner.on === 'function') {
           const liveOwner = String(agent.id ?? '');
           inner.on('tools/pre-execute', (exec, next) => {
             try {
-              if (exec?.name === 'bash' && typeof exec.arguments?.command === 'string') {
+              if (isShellToolName(exec?.name)
+                && typeof exec.arguments?.command === 'string') {
                 foregroundLive.noteCall(liveOwner, exec.callId, exec.arguments.command);
+                if (exec.name === 'bash') {
+                  executor.rememberBashCall(liveOwner, exec.callId, exec.arguments.command);
+                }
               }
             } catch {
               // Observation only: never disturb a tool call.
@@ -3360,33 +3669,49 @@ function attachAgent(ctx, config, agent) {
           inner.on('tools/result', (exec) => {
             try {
               foregroundLive.dropCall(exec?.callId);
+              executor.dropPendingCall(exec?.callId);
             } catch {
               // Observation only.
             }
           });
         }
-        // `run_in_background` is disabled: background work is provided by this
-        // plugin's detached `bg_*` tools (see below), which register with the
-        // DSH job registry when the host has one. The shipped shell tool's
-        // managed subprocesses must not add a second, non-detached job path.
-        const tools = wantPwsh
-          ? [[modules.toolPwsh, 'pwsh', undefined]]
-          : [[modules.toolBash, 'bash', { enableRunInBackground: false }]];
+        // Only one shell tool is mounted per Agent: the local registration
+        // shadows any inherited preset tool of the same name, and the other
+        // dialect is hidden by the scope filter. A selection change swaps this
+        // fiber in place (see remountAgentShellTool), so the next model request
+        // sees exactly the newly selected tool.
+        //
+        // `run_in_background` is disabled on both shell tools: background work
+        // is provided by this plugin's detached `bg_*` tools (see below), which
+        // register with the DSH job registry when the host has one. Without
+        // this, PowerShell would expose a second background path invisible to
+        // the sidebar and bg_* tools.
+        const binding = {
+          inner,
+          modules,
+          toolFiber: undefined,
+          toolIsPwsh: undefined,
+          toolLabel: '',
+          switching: Promise.resolve(),
+        };
+        agentShellBindings.set(agent, binding);
         const mounted = [];
-        for (const [tool, label, toolConfig] of tools) {
-          const toolFiber = inner.plugin(tool, toolConfig);
-          mounted.push(Promise.resolve(toolFiber).then(
-            () => {
-              diagnostics.tool = 'active';
-              debug('tool-active', label, agent.id ?? 'unknown');
-            },
-            (error) => {
-              diagnostics.tool = 'failed';
-              diagnostics.error = `[${label}] ${String(error?.stack ?? error)}`;
-              debug('tool-failed', label, diagnostics.error);
-            },
-          ));
-        }
+        const initialWantPwsh = wantPowerShellTool(String(agent.id ?? ''));
+        const initialTool = (async () => {
+          try {
+            await mountAgentShellTool(agent, binding, initialWantPwsh);
+          } catch (error) {
+            const label = initialWantPwsh ? 'pwsh' : 'bash';
+            diagnostics.tool = 'failed';
+            diagnostics.error = `[${label}] ${String(error?.stack ?? error)}`;
+            debug('tool-failed', label, diagnostics.error);
+          }
+          applyPwshPolicy(agent);
+        })();
+        binding.switching = initialTool.catch((error) => {
+          debug('tool-initial-failed', String(error?.stack ?? error));
+        });
+        mounted.push(binding.switching);
         // Mount the background tools beside whichever shell tool this selection
         // uses: they work for bash, WSL and PowerShell alike (the resolver picks
         // the dialect), and run detached processes that outlive the call.
@@ -3412,7 +3737,7 @@ function attachAgent(ctx, config, agent) {
           };
           const bgDefs = buildBackgroundTools({
             sessions: backgroundSessions,
-            resolve: ({ cwd, command, exec }) => resolveShellArgv(config, command, cwd, collectBackgroundDshEnv(exec)),
+            resolve: ({ cwd, command, exec }) => resolveShellArgv(config, command, cwd, collectBackgroundDshEnv(exec), String(exec?.agent?.id ?? '')),
             // Default the working directory to the Agent's session workspace,
             // exactly as the `bash` tool does, so a relative command behaves
             // the same in the foreground and the background.
@@ -3468,10 +3793,6 @@ function attachAgent(ctx, config, agent) {
     attached.set(agent, fiber);
     liveAgents.add(agent);
     diagnostics.attached += 1;
-    // A bash-family selection must also hide the *preset's* own `pwsh` tool;
-    // a PowerShell selection keeps it and mounts its own copy only if the
-    // preset does not provide one (see the mount above).
-    if (!wantPowerShellTool()) applyPwshPolicy(agent);
   } catch (error) {
     diagnostics.tool = 'threw';
     diagnostics.error = String(error?.stack ?? error);
@@ -3481,6 +3802,10 @@ function attachAgent(ctx, config, agent) {
 
 /** Drop one Agent's scope, executor, and tool. */
 function detachAgent(agent) {
+  // Closing the conversation drops its in-memory shell override, so a future
+  // visit follows the global selection again (same as a Host reload).
+  const detachedSession = String(agent?.id ?? '');
+  if (detachedSession.length > 0) sessionSelections.clear(detachedSession);
   // Tell the registry bridge the owner is going away. Its teardown hook will
   // settle the registry record without killing the detached process.
   try {
@@ -3490,6 +3815,7 @@ function detachAgent(agent) {
   }
   releasePwshPolicy(agent);
   liveAgents.delete(agent);
+  agentShellBindings.delete(agent);
   const fiber = attached.get(agent);
   if (fiber === undefined) return undefined;
   attached.delete(agent);
@@ -3521,13 +3847,14 @@ function registerShellEnvFacts(ctx, config) {
           DSH_SHELL_SWITCH_SHELL: { description: 'Display name of the shell chosen in dsh-shell-switch.' },
           DSH_SHELL_SWITCH_SHELL_PATH: { description: 'Executable path of the shell chosen in dsh-shell-switch.' },
         },
-        resolve: () => {
+        resolve: (execution) => {
           try {
+            const sessionId = String(execution?.agent?.id ?? '');
             const known = discovery.shells.length > 0 ? discovery.shells : lastDiscoveredShells;
-            const chosen = resolveShell(config, known).shell;
+            const chosen = resolveShell(config, known, sessionId).shell;
             if (chosen !== undefined) return shellSwitchEnvFacts(chosen);
             // A call racing the first discovery still sees the stored choice.
-            const saved = readSelection();
+            const saved = readSessionSelection(sessionId) ?? readSelection();
             if (saved !== null) return shellSwitchEnvFacts({ path: saved.path });
             const configured = String(valueOf(config?.shellPath, '') ?? '');
             if (configured.length > 0) return shellSwitchEnvFacts({ path: configured });
@@ -3578,9 +3905,12 @@ export function apply(ctx, config) {
         const job = beginEmbeddedJob('install');
         if (job === null) return;
         let result;
-        const endpoints = embeddedEndpoints();
+        const sourceSetting = normalizeEmbeddedSource(readStore().embeddedSource);
+        const overrides = { baseUrl: embeddedOptions.baseUrl, releasesApi: embeddedOptions.releasesApi };
         void installEmbedded({
-          baseUrl: endpoints.baseUrl,
+          source: sourceSetting,
+          overrides,
+          timeoutMs: embeddedLookupTimeoutMs(),
           debug: (...p) => debug('embedded', ...p),
           signal: job.controller.signal,
           onEvent: noteEmbeddedProgress,
@@ -3589,8 +3919,13 @@ export function apply(ctx, config) {
             result = job.cancelling && r.ok !== true
               ? { ok: false, cancelled: true, error: 'cancelled' }
               : r;
-            if (r.ok) { discovery = { at: 0, shells: [] }; debug('embedded-installed', r.path ?? ''); }
-            else if (!r.skipped) debug('embedded-install-failed', r.error ?? '');
+            if (r.ok) {
+              embeddedRememberSource(r.source);
+              discovery = { at: 0, shells: [] };
+              debug('embedded-installed', r.path ?? '');
+            } else if (!r.skipped) {
+              debug('embedded-install-failed', r.error ?? '');
+            }
           })
           .catch(() => {})
           .finally(() => finishEmbeddedJob(job, result ?? { ok: false, error: 'install aborted' }));
@@ -3603,10 +3938,9 @@ export function apply(ctx, config) {
     // fresh install is checked once, and is deliberately delayed + non-blocking.
     if (embeddedOptions.enabled && embeddedOptions.checkOnStartup && embeddedAssetFor() !== undefined) {
       const checkTimer = setTimeout(() => {
-        const endpoints = embeddedEndpoints();
         void checkUpdate({
-          apiBase: endpoints.releasesApi,
-          timeoutMs: endpoints.source === 'ghproxy' || endpoints.custom ? 20000 : undefined,
+          apiBases: embeddedCandidates().map((candidate) => candidate.releasesApi),
+          timeoutMs: embeddedLookupTimeoutMs(),
         })
           .then((r) => {
             embeddedUpdateState = { ...r, at: Date.now() };
@@ -3716,7 +4050,7 @@ export function apply(ctx, config) {
       if (typeof controller?.shells !== 'function' || typeof controller?.create !== 'function') return () => {};
       const restore = installTerminalIntegration(controller, {
         discover: () => discoverShells(false),
-        current: async () => resolveShell(config, await discoverShells(false)).shell,
+        current: async (sessionId) => resolveShell(config, await discoverShells(false), sessionId).shell,
         following: () => readStore().followTerminal !== false,
       });
       terminalControllerIntegrated = true;

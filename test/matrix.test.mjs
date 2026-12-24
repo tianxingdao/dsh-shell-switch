@@ -26,6 +26,7 @@ import test from 'node:test';
 import {
   backgroundShellEnv,
   bashExtraPath,
+  isCygwinFamily,
   isNiu,
   isPowerShell,
   isWslLauncher,
@@ -34,6 +35,9 @@ import {
   NIUBASH_COMMAND_LINE_BUDGET,
   niubashArgvLengthError,
   niubashCommandLengthError,
+  POWERSHELL_COMMAND_LINE_BUDGET,
+  powershellArgvLengthError,
+  powershellCommandLengthError,
   niuCommand,
   shellArgv,
   shellConfigKey,
@@ -43,7 +47,11 @@ import {
   toWslPath,
   wslCommand,
 } from '../argv.js';
-import { augmentAclFailure, aclFailureTarget, isAclPreparationFailure } from '../acl-hint.js';
+import {
+  augmentAclFailure,
+  aclFailureTarget,
+  isAclPreparationFailure,
+} from '../acl-hint.js';
 
 /** Decode the base64 payload a niu `--ec` argv carries. */
 const niuPayload = (argv) => Buffer.from(argv[argv.length - 1], 'base64').toString('utf8');
@@ -188,6 +196,57 @@ test('a Niubash command over the Windows command-line budget is refused before s
   );
 });
 
+test('a long Windows PowerShell command is refused before spawn when it travels in argv', () => {
+  const longCommand = 'Write-Output "ok"\n' + '#'.repeat(25000) + '\n';
+
+  // Windows PowerShell 5.1 always embeds the base64 source in -Command.
+  const ps51 = shellArgv(POWERSHELL51, longCommand, { detached: false });
+  const ps51Error = powershellArgvLengthError(POWERSHELL51, ps51.argv, longCommand, {
+    windows: true,
+    budget: POWERSHELL_COMMAND_LINE_BUDGET,
+  });
+  assert.ok(ps51Error !== undefined, '5.1 long command is refused');
+  assert.match(ps51Error, /Windows PowerShell 5\.1 命令过长/);
+  assert.match(ps51Error, /Base64 后约 \d+ 字符/);
+  assert.match(ps51Error, /\.ps1/);
+  assert.match(ps51Error, /32000/);
+  assert.equal(
+    powershellArgvLengthError(POWERSHELL51, ps51.argv, longCommand, { windows: false }),
+    undefined,
+    'the Windows cap does not apply on POSIX hosts',
+  );
+  assert.ok(
+    powershellCommandLengthError(POWERSHELL51, longCommand, { windows: true }) !== undefined,
+    'the one-call helper builds the same Windows PowerShell 5.1 invocation',
+  );
+
+  // PowerShell 7 foreground sends the source on stdin, so its argv stays short.
+  const ps7Foreground = shellArgv(PWSH7, longCommand, { detached: false });
+  assert.equal(
+    powershellArgvLengthError(PWSH7, ps7Foreground.argv, longCommand, { windows: true }),
+    undefined,
+    'a foreground PowerShell 7 command uses stdin, not the command line',
+  );
+  // A detached PowerShell 7 command folds the base64 source into -Command.
+  const ps7Detached = shellArgv(PWSH7, longCommand, { detached: true });
+  const ps7DetachedError = powershellArgvLengthError(PWSH7, ps7Detached.argv, longCommand, { windows: true });
+  assert.ok(ps7DetachedError !== undefined, 'a detached PowerShell 7 long command is refused');
+  assert.match(ps7DetachedError, /PowerShell 命令过长/);
+
+  // Short commands fit; non-PowerShell shells stay on their own preflight.
+  const shortCommand = 'Write-Output ok';
+  assert.equal(
+    powershellCommandLengthError(POWERSHELL51, shortCommand, { windows: true, detached: false }),
+    undefined,
+    'a short 5.1 command fits the budget',
+  );
+  assert.equal(
+    powershellArgvLengthError(GIT_BASH, ps51.argv, longCommand, { windows: true }),
+    undefined,
+    'Git Bash is outside the PowerShell preflight',
+  );
+});
+
 test('the sandbox mode never changes how the shell is invoked', () => {
   // Confinement wraps the invocation (a runner argv around it) — it must not
   // leak into the per-shell shape, or one mode would behave differently from
@@ -322,6 +381,17 @@ test('a temp-lock failure points at TEMP instead of the workspace', () => {
   assert.ok(augmented.message.includes('TEMP') || augmented.message.includes('dsh-acl-locks'), 'TEMP guidance');
   assert.ok(!augmented.message.includes('takeown'), 'no workspace repair for a lock problem');
   assert.ok(augmented.message.includes('sandbox_permissions: "danger-full-access"'), 'the one-shot retry applies to lock failures too');
+});
+/** The exact stderr a Git Bash process emits when the MSYS runtime cannot start under the restricted token. */
+test('Git Bash, MSYS2 and Cygwin are identified for restricted-mode session consent', () => {
+  assert.equal(isCygwinFamily(GIT_BASH), true, 'Git Bash fixture');
+  assert.equal(isCygwinFamily(shellOf({ path: 'C:\\msys64\\usr\\bin\\bash.exe', id: 'msys2' })), true, 'MSYS2 path');
+  assert.equal(isCygwinFamily(shellOf({ path: 'C:\\cygwin64\\bin\\bash.exe', id: 'cygwin' })), true, 'Cygwin path');
+  assert.equal(isCygwinFamily(shellOf({ path: 'C:\\tools\\git-custom\\usr\\bin\\bash.exe', id: 'custom' })), true, 'custom Git path');
+  assert.equal(isCygwinFamily(LOCAL_NIU), false, 'local Niubash is not Cygwin-family');
+  assert.equal(isCygwinFamily(EMBEDDED), false, 'embedded Niubash is not Cygwin-family');
+  assert.equal(isCygwinFamily(WSL), false, 'WSL is not Cygwin-family');
+  assert.equal(isCygwinFamily(PWSH7), false, 'PowerShell is not Cygwin-family');
 });
 
 // ---------------------------------------------------------------------------

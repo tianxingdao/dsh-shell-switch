@@ -49,16 +49,19 @@ export const DEFAULT_BASE_URL = 'https://github.com/unixwin/niubash/releases/dow
  */
 export const GH_PROXY_PREFIX = 'https://gh-proxy.com/';
 
-/** The selectable built-in download sources. */
-export const EMBEDDED_SOURCES = Object.freeze(['github', 'ghproxy']);
+/**
+ * The selectable built-in download sources. `auto` is the default: on the
+ * first download it races both built-in sources and remembers the fastest one.
+ */
+export const EMBEDDED_SOURCES = Object.freeze(['auto', 'github', 'ghproxy']);
 
-/** Default built-in download source. */
-export const DEFAULT_EMBEDDED_SOURCE = 'github';
+/** Default built-in download source: probe both, then remember the winner. */
+export const DEFAULT_EMBEDDED_SOURCE = 'auto';
 
 /**
  * Normalize a stored download-source preference.
  * @param {unknown} value - the stored source id.
- * @returns {'github' | 'ghproxy'} a valid source id (default github).
+ * @returns {'auto' | 'github' | 'ghproxy'} a valid source id (default auto).
  */
 export function normalizeEmbeddedSource(value) {
   return EMBEDDED_SOURCES.includes(value) ? value : DEFAULT_EMBEDDED_SOURCE;
@@ -70,7 +73,7 @@ export function normalizeEmbeddedSource(value) {
  * over the source defaults so existing mirrors can keep their custom URLs.
  * @param {unknown} source - the selected source id.
  * @param {{ baseUrl?: string, releasesApi?: string }} [overrides] - config overrides.
- * @returns {{ source: 'github' | 'ghproxy', baseUrl: string, releasesApi: string, custom: boolean }} endpoints without trailing slashes.
+ * @returns {{ source: 'auto' | 'github' | 'ghproxy', baseUrl: string, releasesApi: string, custom: boolean }} endpoints without trailing slashes. `auto` maps to the GitHub endpoints as an advisory default; callers that can race sources should use `embeddedSourceCandidates`.
  */
 export function embeddedSourceEndpoints(source, overrides = {}) {
   const resolved = normalizeEmbeddedSource(source);
@@ -87,8 +90,139 @@ export function embeddedSourceEndpoints(source, overrides = {}) {
   };
 }
 
+/**
+ * Candidate endpoints to try for one source setting. `auto` offers both
+ * built-in sources so the first download can race them; explicit plugin-config
+ * overrides (`embedded.baseUrl` / `embedded.releasesApi`) collapse to a single
+ * custom endpoint, which always wins over the source choice.
+ * @param {unknown} source - the selected source setting.
+ * @param {{ baseUrl?: string, releasesApi?: string }} [overrides] - config overrides.
+ * @returns {Array<{ source: 'auto' | 'github' | 'ghproxy', baseUrl: string, releasesApi: string, custom: boolean }>} candidates in default preference order.
+ */
+export function embeddedSourceCandidates(source, overrides = {}) {
+  const resolved = normalizeEmbeddedSource(source);
+  const customBase = typeof overrides.baseUrl === 'string' ? overrides.baseUrl.trim() : '';
+  const customApi = typeof overrides.releasesApi === 'string' ? overrides.releasesApi.trim() : '';
+  if (customBase.length > 0 || customApi.length > 0) {
+    return [embeddedSourceEndpoints(resolved === 'ghproxy' ? 'ghproxy' : 'github', overrides)];
+  }
+  if (resolved === 'auto') {
+    return [embeddedSourceEndpoints('github'), embeddedSourceEndpoints('ghproxy')];
+  }
+  return [embeddedSourceEndpoints(resolved)];
+}
+
 /** GitHub API for the latest release (used by the update check). */
 export const DEFAULT_RELEASES_API = 'https://api.github.com/repos/unixwin/niubash/releases';
+
+/** Bytes read from each source's archive to compare throughput. */
+const SOURCE_PROBE_BYTES = 131072;
+/** Hard cap for one source probe, so a dead host cannot stall the install. */
+const SOURCE_PROBE_TIMEOUT_MS = 5000;
+
+/**
+ * Race the built-in download sources for one release asset and rank them by
+ * measured download throughput (bytes/second), not by ping. Each probe fetches
+ * at most `sampleBytes` with a Range request and cancels the rest, so the first
+ * install costs a few hundred KiB before the full archive is downloaded.
+ * Failures (unreachable host, HTTP error, timeout, empty body) are reported
+ * per source instead of thrown, and the caller falls back to the other source.
+ * @param {object} [options] - probe options.
+ * @param {string} [options.tag] - release tag to probe (default EMBEDDED_VERSION).
+ * @param {Array<'github'|'ghproxy'>} [options.sources] - concrete sources to probe (default both).
+ * @param {{ baseUrl?: string, releasesApi?: string }} [options.overrides] - config overrides; custom endpoints collapse to one probe.
+ * @param {number} [options.sampleBytes] - bytes to read per source (default 128 KiB).
+ * @param {number} [options.timeoutMs] - per-source cap (default 5000 ms).
+ * @param {AbortSignal} [options.signal] - external cancellation.
+ * @param {typeof fetch} [options.fetchImpl] - test injection point.
+ * @param {(line: string) => void} [options.debug] - progress logger.
+ * @returns {Promise<{ best?: 'github'|'ghproxy', usable: Array<'github'|'ghproxy'>, results: Array<{ source: string, ok: boolean, ms: number, bytes?: number, bytesPerSec?: number, error?: string }> }>} probe verdict.
+ */
+export async function probeEmbeddedSources(options = {}) {
+  const tag = String(options.tag ?? EMBEDDED_VERSION).replace(/^v/i, '');
+  const desc = assetFor(options.platform ?? process.platform, options.arch ?? process.arch, tag);
+  if (desc === undefined) return { best: undefined, usable: [], results: [] };
+  const overrides = options.overrides ?? {};
+  const requested = Array.isArray(options.sources) && options.sources.length > 0
+    ? options.sources.map((value) => normalizeEmbeddedSource(value)).filter((value) => value !== 'auto')
+    : ['github', 'ghproxy'];
+  const candidates = [];
+  for (const source of requested) {
+    const candidate = embeddedSourceCandidates(source, overrides)[0];
+    if (candidate !== undefined && !candidates.some((c) => c.baseUrl === candidate.baseUrl)) {
+      candidates.push(candidate);
+    }
+  }
+  const sampleBytes = Math.max(1024, Number(options.sampleBytes ?? SOURCE_PROBE_BYTES));
+  const timeoutMs = Math.max(1000, Number(options.timeoutMs ?? SOURCE_PROBE_TIMEOUT_MS));
+  const doFetch = typeof options.fetchImpl === 'function' ? options.fetchImpl : fetch;
+  const debug = options.debug ?? (() => {});
+
+  const probeOne = async (candidate) => {
+    const url = `${candidate.baseUrl}/v${tag}/${desc.asset}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    const onAbort = () => controller.abort();
+    options.signal?.addEventListener?.('abort', onAbort, { once: true });
+    const started = Date.now();
+    try {
+      const response = await doFetch(url, {
+        signal: controller.signal,
+        redirect: 'follow',
+        headers: { Range: `bytes=0-${sampleBytes - 1}`, 'User-Agent': 'dsh-shell-switch' },
+      });
+      if (!response.ok && response.status !== 206) {
+        return { source: candidate.source, ok: false, ms: Date.now() - started, error: `HTTP ${response.status}` };
+      }
+      let bytes = 0;
+      if (response.body !== null && response.body !== undefined && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader();
+        try {
+          while (bytes < sampleBytes) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            bytes += value.byteLength;
+          }
+        } finally {
+          try { await reader.cancel(); } catch { /* ignore */ }
+        }
+      } else {
+        const buffer = await response.arrayBuffer?.();
+        bytes = buffer?.byteLength ?? 0;
+      }
+      const ms = Math.max(1, Date.now() - started);
+      if (bytes === 0) {
+        return { source: candidate.source, ok: false, ms, error: 'empty response' };
+      }
+      return { source: candidate.source, ok: true, ms, bytes, bytesPerSec: Math.round((bytes * 1000) / ms) };
+    } catch (error) {
+      return {
+        source: candidate.source,
+        ok: false,
+        ms: Date.now() - started,
+        error: String(error?.message ?? error),
+      };
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener?.('abort', onAbort);
+    }
+  };
+
+  const results = await Promise.all(candidates.map((candidate) => probeOne(candidate)));
+  for (const result of results) {
+    if (result.ok) {
+      debug(`embedded: source probe ${result.source} ok (${result.bytes} bytes in ${result.ms} ms, ${result.bytesPerSec} B/s)`);
+    } else {
+      debug(`embedded: source probe ${result.source} failed (${result.error})`);
+    }
+  }
+  const usable = results
+    .filter((result) => result.ok)
+    .sort((a, b) => (b.bytesPerSec ?? 0) - (a.bytesPerSec ?? 0))
+    .map((result) => result.source);
+  return { best: usable[0], usable, results };
+}
 
 /**
  * The release asset name for the current platform/arch, or undefined when this
@@ -589,22 +723,150 @@ export function healthCheck(exe, options = {}) {
 }
 
 /**
+ * Resolve only the first promise that fulfills with `{ ok: true }`; when every
+ * promise fails, resolve with the first failure reason. Used to race the
+ * GitHub API and its mirror without waiting for the dead host's timeout.
+ * @param {Array<Promise<{ ok: boolean, reason?: string }>>} promises - attempts.
+ * @returns {Promise<{ ok: boolean, reason?: string }>} first success or first failure.
+ */
+function firstFulfilled(promises) {
+  return new Promise((resolve) => {
+    let pending = promises.length;
+    let firstReason;
+    let settled = false;
+    for (const promise of promises) {
+      promise.then((result) => {
+        if (settled) return;
+        if (result.ok) {
+          settled = true;
+          resolve(result);
+          return;
+        }
+        if (firstReason === undefined) firstReason = result.reason;
+        pending -= 1;
+        if (pending === 0) {
+          settled = true;
+          resolve({ ok: false, reason: firstReason });
+        }
+      }, (error) => {
+        if (settled) return;
+        if (firstReason === undefined) firstReason = String(error?.message ?? error);
+        pending -= 1;
+        if (pending === 0) {
+          settled = true;
+          resolve({ ok: false, reason: firstReason });
+        }
+      });
+    }
+  });
+}
+
+/**
+ * Pick the version tag a fresh install should fetch. Asks the Releases API for
+ * the newest published release and accepts it only when it is at least the
+ * pinned baseline and the response lists this platform's asset. Any failure
+ * (offline, rate limit, malformed response, missing asset, older tag) falls
+ * back to the pinned `EMBEDDED_VERSION`, so a fresh install still works
+ * offline. Fails soft: never throws.
+ * @param {object} [options] - lookup options.
+ * @param {string} [options.apiBase] - Releases API base (mirror/custom).
+ * @param {string[]} [options.apiBases] - several API bases to race (auto source); first valid answer wins.
+ * @param {string} [options.fallback] - tag to use when the lookup fails (default EMBEDDED_VERSION).
+ * @param {number} [options.timeoutMs] - request timeout per base (default 8000).
+ * @param {AbortSignal} [options.signal] - outside cancellation.
+ * @param {typeof fetch} [options.fetchImpl] - test injection point for fetch.
+ * @param {(line: string) => void} [options.debug] - progress logger.
+ * @returns {Promise<{ tag: string, latest: boolean, fallbackReason?: string }>} chosen tag.
+ */
+export async function resolveInstallTag(options = {}) {
+  const fallback = String(options.fallback ?? EMBEDDED_VERSION).replace(/^v/i, '');
+  const debug = options.debug ?? (() => {});
+  const doFetch = typeof options.fetchImpl === 'function' ? options.fetchImpl : fetch;
+  const bases = Array.isArray(options.apiBases) && options.apiBases.length > 0
+    ? options.apiBases.map((base) => String(base).replace(/\/+$/, ''))
+    : [String(options.apiBase ?? DEFAULT_RELEASES_API).replace(/\/+$/, '')];
+
+  const lookup = async (apiBase) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(1000, Number(options.timeoutMs ?? 8000)));
+    timer.unref?.();
+    const onAbort = () => controller.abort();
+    options.signal?.addEventListener?.('abort', onAbort, { once: true });
+    if (options.signal?.aborted) controller.abort();
+    try {
+      const response = await doFetch(`${apiBase}/latest`, {
+        signal: controller.signal,
+        redirect: 'follow',
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'dsh-shell-switch' },
+      });
+      if (!response.ok) return { ok: false, reason: `Releases API HTTP ${response.status}` };
+      const body = await response.json();
+      const tag = typeof body?.tag_name === 'string' ? body.tag_name.trim().replace(/^v/i, '') : '';
+      if (!/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(tag)) {
+        return { ok: false, reason: 'Releases API returned no usable tag_name' };
+      }
+      const desc = assetFor(process.platform, process.arch, tag);
+      if (desc === undefined) {
+        return { ok: false, reason: `latest v${tag} has no build for ${process.platform}/${process.arch}` };
+      }
+      if (Array.isArray(body?.assets)) {
+        const names = body.assets.map((a) => (typeof a?.name === 'string' ? a.name : '')).filter((n) => n.length > 0);
+        if (names.length > 0 && !names.includes(desc.asset)) {
+          return { ok: false, reason: `latest release v${tag} does not publish ${desc.asset}` };
+        }
+      }
+      if (compareVersions(tag, fallback) < 0) {
+        return { ok: false, reason: `latest release v${tag} is older than baseline v${fallback}` };
+      }
+      return { ok: true, tag };
+    } catch (error) {
+      return { ok: false, reason: String(error?.message ?? error) };
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener?.('abort', onAbort);
+    }
+  };
+
+  const attempts = bases.map((apiBase) => lookup(apiBase));
+  const first = attempts.length === 1 ? await attempts[0] : await firstFulfilled(attempts);
+  if (!first.ok) {
+    return { tag: fallback, latest: false, fallbackReason: first.reason };
+  }
+  debug(`embedded: latest release is v${first.tag}`);
+  return { tag: first.tag, latest: true };
+}
+
+/**
  * Install the embedded bash for the current platform if it is not present yet.
- * Downloads the pinned release asset and extracts it under the DSH home. Safe
- * to call repeatedly: an already-installed launcher short-circuits.
+ * With no explicit `tag`, resolves the latest published release first (falling
+ * back to the pinned baseline when the lookup fails), then downloads that
+ * release archive, verifies it and extracts it under the DSH home. Safe to call
+ * repeatedly: an already-installed launcher short-circuits.
  * @param {object} [options] - install options.
- * @param {string} [options.baseUrl] - release host (override for a mirror).
+ * @param {string} [options.tag] - explicit version tag; omitted means "latest, else baseline".
+ * @param {'auto'|'github'|'ghproxy'} [options.source] - download source; `auto` probes both built-in sources and uses the fastest.
+ * @param {{ baseUrl?: string, releasesApi?: string }} [options.overrides] - plugin-config endpoint overrides (win over source selection).
+ * @param {string} [options.baseUrl] - legacy single release host override (used when `overrides` is omitted).
+ * @param {string} [options.releasesApi] - legacy Releases API base override (used when `overrides` is omitted).
+ * @param {number} [options.probeTimeoutMs] - per-source speed-probe cap in ms.
+ * @param {number} [options.timeoutMs] - Releases API lookup timeout.
  * @param {string} [options.op] - operation label for progress events (`install` by default; the update path passes `update`).
  * @param {(event: { op: string, phase: string, received?: number, total?: number | null, percent?: number }) => void} [options.onEvent] - progress listener; each phase transition and (throttled) download byte update fires one event.
  * @param {(line: string) => void} [options.debug] - progress logger.
  * @param {AbortSignal} [options.signal] - cancellation.
- * @returns {Promise<{ ok: boolean, path?: string, error?: string, skipped?: boolean }>} the result.
+ * @param {typeof fetch} [options.fetchImpl] - test injection point for the latest-tag lookup.
+ * @returns {Promise<{ ok: boolean, path?: string, version?: string, source?: 'github'|'ghproxy', error?: string, skipped?: boolean }>} the result.
  */
 export async function installEmbedded(options = {}) {
-  const tag = String(options.tag ?? EMBEDDED_VERSION).replace(/^v/i, '');
+  let tag = options.tag === undefined ? undefined : String(options.tag).replace(/^v/i, '');
   const op = String(options.op ?? 'install');
-  const desc = assetFor(process.platform, process.arch, tag);
-  if (desc === undefined) {
+  const sourceSetting = normalizeEmbeddedSource(options.source);
+  const overrides = options.overrides ?? {
+    ...(typeof options.baseUrl === 'string' ? { baseUrl: options.baseUrl } : {}),
+    ...(typeof options.releasesApi === 'string' ? { releasesApi: options.releasesApi } : {}),
+  };
+  const candidates = embeddedSourceCandidates(sourceSetting, overrides);
+  if (assetFor(process.platform, process.arch, tag ?? EMBEDDED_VERSION) === undefined) {
     return { ok: false, skipped: true, error: `no embedded niubash build for ${process.platform}/${process.arch}` };
   }
   if (options.tag === undefined && embeddedInstalled()) {
@@ -627,26 +889,87 @@ export async function installEmbedded(options = {}) {
       : undefined;
     emit('download-progress', { received, total, percent });
   };
+  if (tag === undefined) {
+    emit('checking');
+    const picked = await resolveInstallTag({
+      apiBases: candidates.map((candidate) => candidate.releasesApi),
+      timeoutMs: options.timeoutMs,
+      signal: options.signal,
+      fetchImpl: options.fetchImpl,
+      debug,
+    });
+    tag = picked.tag;
+    if (!picked.latest) {
+      debug(`embedded: using pinned baseline v${tag}${picked.fallbackReason ? ` (${picked.fallbackReason})` : ''}`);
+    }
+  }
+  if (options.signal?.aborted) return { ok: false, error: 'aborted' };
+  const desc = assetFor(process.platform, process.arch, tag);
+  if (desc === undefined) {
+    return { ok: false, skipped: true, error: `no embedded niubash build for ${process.platform}/${process.arch}` };
+  }
   const root = embeddedRoot();
   const vdir = versionDir(tag);
   ensureDir(vdir);
   const archivePath = path.join(root, desc.asset);
-  const baseUrl = String(options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
+  // With the automatic source, race the built-in sources on the real archive
+  // first and prefer the fastest working one. The loser stays in the list as a
+  // fallback in case the winner fails mid-download or fails its checksum.
+  let ordered = candidates;
+  if (sourceSetting === 'auto' && candidates.length > 1) {
+    emit('probing');
+    const probe = await probeEmbeddedSources({
+      tag,
+      overrides,
+      timeoutMs: options.probeTimeoutMs,
+      signal: options.signal,
+      fetchImpl: options.fetchImpl,
+      debug,
+    });
+    const bySource = new Map(candidates.map((candidate) => [candidate.source, candidate]));
+    const working = probe.usable
+      .map((source) => bySource.get(source))
+      .filter((candidate) => candidate !== undefined);
+    const failing = candidates.filter((candidate) => !probe.usable.includes(candidate.source));
+    ordered = [...working, ...failing];
+    debug(`embedded: fastest source is ${probe.best ?? 'unknown'}; trying ${ordered.map((c) => c.source).join(' then ')}`);
+  }
   try {
-    debug(`embedded: downloading ${desc.asset}`);
-    emit('download-start', { asset: desc.asset });
-    await download(`${baseUrl}/v${tag}/${desc.asset}`, archivePath, options.signal, debug, onProgress);
-    // Verify the download against the upstream SHA256SUMS manifest before
-    // extracting it. A corrupt or tampered archive is caught here and triggers a
-    // retry rather than producing a half-installed shell.
-    debug('embedded: verifying checksum');
-    emit('verify');
-    const checksum = await verifyArchiveChecksum(desc.asset, archivePath, { tag, baseUrl, signal: options.signal, debug });
-    if (!checksum.ok) {
-      // Delete the bad archive and let the caller retry the whole install.
+    let chosen;
+    let lastError;
+    for (const candidate of ordered) {
+      if (options.signal?.aborted) throw new Error('aborted');
       try { fs.unlinkSync(archivePath); } catch { /* ignore */ }
-      throw new Error(checksum.error ?? 'checksum verification failed');
+      try {
+        debug(`embedded: downloading ${desc.asset} from ${candidate.source}`);
+        emit('download-start', { asset: desc.asset, source: candidate.source });
+        await download(`${candidate.baseUrl}/v${tag}/${desc.asset}`, archivePath, options.signal, debug, onProgress);
+        // Verify the download against the upstream SHA256SUMS manifest before
+        // extracting it. A corrupt or tampered archive is caught here and triggers a
+        // retry rather than producing a half-installed shell.
+        debug('embedded: verifying checksum');
+        emit('verify');
+        const checksum = await verifyArchiveChecksum(desc.asset, archivePath, { tag, baseUrl: candidate.baseUrl, signal: options.signal, debug });
+        if (!checksum.ok) {
+          // Delete the bad archive and try the next source (or fail the install).
+          try { fs.unlinkSync(archivePath); } catch { /* ignore */ }
+          throw new Error(checksum.error ?? 'checksum verification failed');
+        }
+        chosen = candidate;
+        break;
+      } catch (error) {
+        lastError = error;
+        try { fs.unlinkSync(archivePath); } catch { /* ignore */ }
+        if (options.signal?.aborted) throw new Error('aborted');
+        if (ordered.length > 1) {
+          debug(`embedded: source ${candidate.source} failed (${String(error?.message ?? error)}); trying next source`);
+        }
+      }
     }
+    if (chosen === undefined) {
+      throw lastError ?? new Error('download failed from every source');
+    }
+    debug(`embedded: download source ${chosen.source} succeeded`);
     debug('embedded: extracting');
     emit('extract');
     extractTarGz(archivePath, vdir);
@@ -679,7 +1002,7 @@ export async function installEmbedded(options = {}) {
     writeCurrentTag(tag);
     debug('embedded: installed at ' + exePath);
     emit('done', { version: tag, path: exePath });
-    return { ok: true, path: exePath, version: tag };
+    return { ok: true, path: exePath, version: tag, source: chosen.source };
   } catch (error) {
     try { fs.unlinkSync(archivePath); } catch { /* ignore */ }
     return { ok: false, error: String(error?.message ?? error) };
@@ -784,8 +1107,10 @@ export function probeBinaryVersion(exe) {
  * `unknown` status instead of throwing, so a startup check never blocks.
  * @param {object} [options] - options.
  * @param {string} [options.apiBase] - override the releases API base URL.
+ * @param {string[]} [options.apiBases] - several API bases to race (auto source).
  * @param {AbortSignal} [options.signal] - cancellation.
- * @param {number} [options.timeoutMs] - request timeout (default 6000).
+ * @param {number} [options.timeoutMs] - request timeout per base (default 6000).
+ * @param {typeof fetch} [options.fetchImpl] - test injection point for fetch.
  * @returns {Promise<{ status: 'update-available'|'up-to-date'|'unknown'|'unsupported', current?: string, latest?: string, error?: string }>} the check result.
  */
 export async function checkUpdate(options = {}) {
@@ -793,33 +1118,42 @@ export async function checkUpdate(options = {}) {
     return { status: 'unsupported', error: `no embedded niubash build for ${process.platform}/${process.arch}` };
   }
   const current = activeVersion();
-  const apiBase = String(options.apiBase ?? DEFAULT_RELEASES_API).replace(/\/+$/, '');
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.max(1000, Number(options.timeoutMs ?? 6000)));
-  const onAbort = () => controller.abort();
-  options.signal?.addEventListener?.('abort', onAbort);
-  let latest;
-  try {
-    const response = await fetch(`${apiBase}/latest`, {
-      signal: controller.signal,
-      redirect: 'follow',
-      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'dsh-shell-switch' },
-    });
-    if (!response.ok) {
-      return { status: 'unknown', current, error: `GitHub API HTTP ${response.status}` };
+  const doFetch = typeof options.fetchImpl === 'function' ? options.fetchImpl : fetch;
+  const bases = Array.isArray(options.apiBases) && options.apiBases.length > 0
+    ? options.apiBases.map((base) => String(base).replace(/\/+$/, ''))
+    : [String(options.apiBase ?? DEFAULT_RELEASES_API).replace(/\/+$/, '')];
+
+  const lookup = async (apiBase) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(1000, Number(options.timeoutMs ?? 6000)));
+    timer.unref?.();
+    const onAbort = () => controller.abort();
+    options.signal?.addEventListener?.('abort', onAbort);
+    if (options.signal?.aborted) controller.abort();
+    try {
+      const response = await doFetch(`${apiBase}/latest`, {
+        signal: controller.signal,
+        redirect: 'follow',
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'dsh-shell-switch' },
+      });
+      if (!response.ok) return { ok: false, error: `GitHub API HTTP ${response.status}` };
+      const body = await response.json();
+      const tag = typeof body?.tag_name === 'string' ? body.tag_name : '';
+      const latest = tag.replace(/^v/i, '');
+      if (latest.length === 0) return { ok: false, error: 'no tag_name in GitHub response' };
+      return { ok: true, latest };
+    } catch (error) {
+      return { ok: false, error: String(error?.message ?? error) };
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener?.('abort', onAbort);
     }
-    const body = await response.json();
-    const tag = typeof body?.tag_name === 'string' ? body.tag_name : '';
-    latest = tag.replace(/^v/i, '');
-    if (latest.length === 0) {
-      return { status: 'unknown', current, error: 'no tag_name in GitHub response' };
-    }
-  } catch (error) {
-    return { status: 'unknown', current, error: String(error?.message ?? error) };
-  } finally {
-    clearTimeout(timer);
-    options.signal?.removeEventListener?.('abort', onAbort);
-  }
+  };
+
+  const attempts = bases.map((apiBase) => lookup(apiBase));
+  const first = attempts.length === 1 ? await attempts[0] : await firstFulfilled(attempts);
+  if (!first.ok) return { status: 'unknown', current, error: first.error };
+  const latest = first.latest;
   // Before first install there is no `current`; offer the latest as installable.
   if (current === undefined) {
     return { status: 'update-available', latest };
@@ -874,7 +1208,7 @@ export async function updateEmbedded(tag, options = {}) {
   writeCurrentTag(target);
   // Keep only the current + the immediate previous version for rollback.
   pruneOldVersions(target, previous, Number(options.keep ?? 1));
-  return { ok: true, version: target, previous };
+  return { ok: true, version: target, previous, source: install.source };
 }
 
 /**

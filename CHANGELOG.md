@@ -8,6 +8,22 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- A fresh embedded-Niubash install now resolves the newest upstream release
+  from the Releases API and downloads that version, so a new Niubash release no
+  longer requires bumping a version constant in the plugin. When the lookup
+  fails (offline, rate-limited, malformed response), the release has no asset
+  for this platform, or its tag is older than the pinned baseline, the pinned
+  `1.5.8` baseline is installed instead. Explicit updates and rollbacks keep
+  their exact target tags.
+- The built-in Niubash download source now defaults to Automatic. Before the
+  first download the plugin probes both the GitHub release asset and the China
+  mirror (`gh-proxy.com`) in parallel, picks the faster working source,
+  falls back to the other source when the archive download or checksum fails,
+  and remembers the working source in `shell-switch.json` so later installs,
+  update checks and upgrades reuse it without probing. The release-API lookup
+  also races GitHub and the mirror when the source is Automatic. The Settings
+  selector offers Automatic, GitHub and the China mirror; older settings files
+  that only carry the previous default `github` migrate to Automatic.
 - Shell-path and directory preflight: `bash` and `bg_start` reject a missing or
   non-directory working directory, unexpanded `%VAR%` / `$VAR` / `~` paths and
   overlong Niubash commands before starting; `bg_start` resolves relative
@@ -26,6 +42,33 @@ All notable changes to this project are documented here. The format follows
   session's skill catalog; loading it returns a concise guide covering shell
   selection, launch preflight, manual paths, bundled Niubash, WSL/PowerShell
   and background jobs. Hosts without a skill registry are unaffected.
+- Per-conversation shell overrides: the composer selector now changes only
+  the current conversation (memory only, cleared when the conversation
+  closes or the Host reloads), while the Settings page remains the global
+  default for new and non-overridden conversations. Foreground commands,
+  `bg_start`, shell environment facts and terminal following resolve the
+  conversation's own choice first.
+- On Windows, Git Bash / MSYS2 / Cygwin and WSL cannot run inside DSH's
+  restricted-token sandbox (Cygwin aborts on its private signal pipe;
+  `wsl.exe` returns `Wsl/E_ACCESSDENIED`). The first restricted-mode
+  foreground call for such a shell now asks DSH's approval service once for
+  that session + shell + sandbox mode, directly inside the call: approval
+  runs the command and later commands in that session outside the Windows
+  sandbox (memory only, marked `*-unconfined-consented` and
+  `[sandbox: session-consent: ...]`; the WSL prompt spells out `/mnt`
+  access to Windows files), while rejection, cancellation or a missing
+  approval channel blocks without spawning. Niubash and PowerShell keep the
+  native sandbox untouched.
+- PowerShell now mirrors the bash tool inside this plugin: settings changes
+  between bash and PowerShell swap the mounted `bash` / `pwsh` tool in place
+  (no new conversation needed), foreground PowerShell commands stream live
+  output, and timeout promotion uses the same background manager. The
+  official `pwsh` tool's `run_in_background` and own timeout promotion are
+  disabled so `bg_start` / `bg_output` / `bg_list` / `bg_kill` remain the only
+  background entry for both dialects.
+- Windows PowerShell 5.1 and detached PowerShell commands are checked against
+  the Windows ~32K command-line limit before spawn, with the same `.ps1`
+  script-file guidance as the Niubash preflight.
 - GitHub Actions runs `npm run check` and `npm pack --dry-run` on every
   push and pull request, across Ubuntu and Windows with Node 20, 22 and 24.
 - CI actions use `actions/checkout@v7` and `actions/setup-node@v7` (Node 24

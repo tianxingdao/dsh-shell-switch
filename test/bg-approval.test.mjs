@@ -54,6 +54,8 @@ function makeTools({
   sessionsList = [],
   sessionCwd,
   resolveError,
+  dialect = 'bash',
+  wslDistro,
 } = {}) {
   const starts = [];
   const requests = [];
@@ -110,7 +112,8 @@ function makeTools({
         argv: [process.execPath, '-e', 'setInterval(() => {}, 1000)'],
         cwd: input.cwd ?? tempHome,
         shellLabel: 'Node',
-        dialect: 'bash',
+        dialect,
+        ...(wslDistro === undefined ? {} : { wslDistro }),
         env: {},
       };
     },
@@ -290,6 +293,37 @@ test('restricted-mode bg_start with a justification asks for one-shot approval a
   });
   assert.equal(starts.length, 1);
   assert.deepEqual(starts[0].sandbox, result.sandbox);
+});
+
+test('restricted-mode bg_start names the /mnt exposure for WSL in refusal and approval text', async () => {
+  const { tools, requests } = makeTools({
+    policy: { mode: 'workspace-write' },
+    dialect: 'wsl',
+    wslDistro: 'Ubuntu-24.04',
+  });
+  const exec = execFor();
+  const refused = await tools.bg_start.execute(
+    { command: 'node server.js', workdir: tempHome },
+    exec,
+  );
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /WSL is outside the Windows file sandbox/);
+  assert.match(refused.error, /\/mnt/);
+
+  const approved = await tools.bg_start.execute(
+    {
+      command: 'node server.js',
+      workdir: tempHome,
+      sandbox_permissions: 'danger-full-access',
+      justification: 'run a WSL preview server',
+    },
+    exec,
+  );
+  assert.equal(approved.ok, true);
+  assert.equal(requests.length, 1);
+  assert.match(requests[0].justification, /WSL is outside the Windows file sandbox/);
+  assert.match(requests[0].justification, /\/mnt/);
+  assert.match(requests[0].justification, /不受 Windows 沙箱限制/);
 });
 
 test('bg_start hands the current execution to the resolver so shellEnv can be collected', async () => {
