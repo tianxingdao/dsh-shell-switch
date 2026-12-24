@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The plugin detail page in Plugins → Installed now shows a concise introduction (from `locale/*.json` `meta.detail` → `docs/detail.*.md`) followed by the same Shell settings section as Settings → Shell, instead of rendering the full README.
+
 - A fresh embedded-Niubash install now resolves the newest upstream release
   from the Releases API and downloads that version, so a new Niubash release no
   longer requires bumping a version constant in the plugin. When the lookup

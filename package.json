@@ -59,7 +59,9 @@
     "skills/",
     "CHANGELOG.md",
     "embedded.js",
-    "docs/screenshots/"
+    "docs/screenshots/",
+    "docs/detail.zh.md",
+    "docs/detail.en.md"
   ],
   "dsh": {
     "bundle": {

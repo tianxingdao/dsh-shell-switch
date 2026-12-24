@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "Shell 选择器",
-    "description": "选择 bash 工具实际调用的本机 shell（Niubash、Git Bash、MSYS2、pwsh、PowerShell、WSL 等），自带一份可在线安装、升级与回滚的 Niubash，后台任务会显示在官方会话面板中，并可在可选的侧栏（dsh-better-sidebar）中管理。"
+    "description": "选择 bash 工具实际调用的本机 shell（Niubash、Git Bash、MSYS2、pwsh、PowerShell、WSL 等），自带一份可在线安装、升级与回滚的 Niubash，后台任务会显示在官方会话面板中，并可在可选的侧栏（dsh-better-sidebar）中管理。",
+    "detail": "docs/detail.zh.md"
   }
 }

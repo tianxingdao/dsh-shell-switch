@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "Shell Selector",
-    "description": "Choose which local shell the bash tool runs in (Niubash, Git Bash, MSYS2, pwsh, PowerShell, WSL, …), with a bundled online-installable, upgradable and rollback-capable Niubash. Persistent background jobs appear in the official conversation panel and can be managed in the optional dsh-better-sidebar sidebar."
+    "description": "Choose which local shell the bash tool runs in (Niubash, Git Bash, MSYS2, pwsh, PowerShell, WSL, …), with a bundled online-installable, upgradable and rollback-capable Niubash. Persistent background jobs appear in the official conversation panel and can be managed in the optional dsh-better-sidebar sidebar.",
+    "detail": "docs/detail.en.md"
   }
 }

@@ -5286,6 +5286,15 @@ window.__ModuleLoader__.load({
           locale: NS,
           inject: () => ({ t }),
         }, ShellSection));
+        // The bundle's own page (Plugins → Installed → this plugin) shows the
+        // same Shell settings between the short description and the parts
+        // list, so the plugin page is useful without rendering the README.
+        ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+          name: 'plugins.bundle.config',
+          key: 'dsh-shell-switch',
+          locale: NS,
+          inject: () => ({ t }),
+        }, (slotProps) => h(ShellSection, { ...slotProps, compact: true })));
         // The shell a command runs in is a per-command choice, so it also gets a
         // compact switch in the composer tool row (conversation.input.left) —
         // next to the permission control, one click instead of a dialog path.
