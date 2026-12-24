@@ -2267,6 +2267,23 @@ async function shellSwitchExecutor() {
       // executed spec carries that payload; bash and WSL keep the command in
       // argv and leave stdin alone.
       const { shell } = await this.current();
+      // A stale mount: the offered tool (bash or pwsh) no longer matches the
+      // shell the selection resolves to, e.g. when shell-switch.json changed
+      // outside the Settings page after the step captured its tools. The
+      // command source is written in the offered tool's dialect, so running it
+      // under the other shell would only fail; refuse and let the next
+      // pre-step swap the tool (see reconcileShellTool).
+      const guardAgent = this.ownerAgent;
+      const guardBinding = guardAgent === undefined ? undefined : agentShellBindings.get(guardAgent);
+      if (guardBinding !== undefined
+        && guardBinding.toolFiber !== undefined
+        && guardBinding.toolIsPwsh !== isPowerShell(shell)) {
+        const wantLabel = guardBinding.toolIsPwsh === true ? 'bash' : 'PowerShell';
+        throw new Error(
+          `dsh-shell-switch: 设置里的 Shell 已改成「${shell.label}」，但这次调用用的还是之前的 ${guardBinding.toolLabel} 工具，命令没有执行。`
+          + `下一步开始前会自动换成 ${wantLabel} 工具，请按 ${wantLabel} 语法重新发起这条命令。`,
+        );
+      }
       // Preflight the working directory and command length before the sandbox
       // prepares anything or a process is spawned. The failure then names the
       // offending directory / command instead of surfacing a raw spawn ENOENT.
@@ -3601,6 +3618,33 @@ async function remountAgentShellTool(agent) {
   await binding.switching;
 }
 
+/**
+ * Re-align one Agent's mounted shell tool with the current selection.
+ *
+ * A selection usually changes through this plugin's Settings route, which
+ * swaps the mounted tool right away (see refilterTools). It can also change
+ * without us: shell-switch.json is edited by hand, a backup is copied over
+ * it, or another DSH host shares the same home. Execution resolves the store
+ * on every call, so a stale mount would offer `pwsh` while commands run in
+ * bash (or the reverse) until the Host restarts. Comparing the two and
+ * swapping only on a real mismatch keeps the offered tool and the shell that
+ * runs commands in agreement; called before each step it is a plain
+ * comparison when the two already agree.
+ * @param {object} agent - a live Agent.
+ */
+async function reconcileShellTool(agent) {
+  const binding = agentShellBindings.get(agent);
+  if (binding === undefined || !liveAgents.has(agent)) return;
+  let wantPwsh;
+  try {
+    wantPwsh = wantPowerShellTool(String(agent.id ?? ''));
+  } catch {
+    return;
+  }
+  if (binding.toolIsPwsh === wantPwsh) return;
+  await remountAgentShellTool(agent);
+}
+
 /** Remove one Agent's tool deny filter, if this plugin installed it. */
 function releasePwshPolicy(agent) {
   const dispose = pwshFilters.get(agent);
@@ -4015,6 +4059,20 @@ export function apply(ctx, config) {
         debug('detach-failed', String(error?.stack ?? error));
       });
     });
+    // The stored choice can also change without going through this plugin's
+    // Settings route (a hand-edited shell-switch.json, a restored backup, or
+    // another DSH host sharing the same home). Re-check the mounted tool right
+    // before every model step: this waterfall is awaited before the step
+    // captures its tool list, so a mismatch is swapped in time for the very
+    // request that would otherwise offer a tool for the wrong dialect.
+    const offPreStep = ctx.on('agent/pre-step', async ({ agent }, next) => {
+      try {
+        await reconcileShellTool(agent);
+      } catch (error) {
+        debug('tool-reconcile-failed', agent?.id ?? 'unknown', String(error?.stack ?? error));
+      }
+      return next();
+    });
     return async () => {
       try {
         offCreated?.();
@@ -4023,6 +4081,11 @@ export function apply(ctx, config) {
       }
       try {
         offDisposed?.();
+      } catch {
+        // already disposed
+      }
+      try {
+        offPreStep?.();
       } catch {
         // already disposed
       }

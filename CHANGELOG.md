@@ -4,12 +4,11 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.5.2] — 2026-12-24
 
 ### Added
 
 - The plugin detail page in Plugins → Installed now shows a concise introduction (from `locale/*.json` `meta.detail` → `docs/detail.*.md`) followed by the same Shell settings section as Settings → Shell, instead of rendering the full README.
-
 - A fresh embedded-Niubash install now resolves the newest upstream release
   from the Releases API and downloads that version, so a new Niubash release no
   longer requires bumping a version constant in the plugin. When the lookup
@@ -78,6 +77,18 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The shell tool offered to the model now follows the stored choice even when
+  it changes outside this plugin's Settings page (a hand-edited
+  `shell-switch.json`, a backup copied over it, or another DSH host sharing
+  the same home): the mounted dialect is re-checked before every model step
+  and swapped (`bash` ↔ `pwsh`) on a mismatch, so the offered tool no longer
+  stays `pwsh` while commands run in bash (or the reverse) until the Host
+  restarts. A command that arrives while the mount is still stale is refused
+  with a clear message instead of running in the wrong shell.
+- Opening a new conversation that had no saved background-job history no longer
+  triggers a React #185 (maximum update depth) crash in the UI; the official
+  job-history bridge now notifies subscribers only when history actually exists
+  or changes.
 - The job-registry suite passes on Node 20 and 22 as well as Node 24: while
   waiting for an `unref()`ed detached child to settle, the test now keeps a
   referenced timer in the race (also turning a real hang into a readable
