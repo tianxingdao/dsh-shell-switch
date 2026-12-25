@@ -338,6 +338,8 @@ window.__ModuleLoader__.load({
       bgNav: 'Background jobs',
       bgDescription: 'Persistent background processes started by the shell',
       bgDetail: 'Details',
+      bgDrawerJump: 'More',
+      bgDrawerJumpTitle: 'More: switch to the background jobs tab',
       bgViewLog: 'View',
       bgViewLogTitle: 'View the full log',
       bgOfficialCleanupConfirm: 'Clear finished background jobs in this conversation? Running jobs are kept.',
@@ -574,6 +576,8 @@ window.__ModuleLoader__.load({
       bgNav: '后台任务',
       bgDescription: '由 shell 启动的持久化后台进程',
       bgDetail: '详情',
+      bgDrawerJump: '更多',
+      bgDrawerJumpTitle: '更多：切换到后台任务页',
       bgViewLog: '查看',
       bgViewLogTitle: '查看完整日志',
       bgOfficialCleanupConfirm: '清理本会话已结束的后台任务？运行中的任务会保留。',
@@ -3976,7 +3980,7 @@ window.__ModuleLoader__.load({
         if (entry.loading || entry.disposed) return;
         entry.loading = true;
         try {
-          const data = await request(`/jobs?session=${encodeURIComponent(sessionId)}`);
+          const data = await request(`/jobs?session=${encodeURIComponent(sessionId)}&titles=0`);
           if (entry.disposed) return;
           const rawLimit = Number(data?.officialRetain);
           const limit = Number.isFinite(rawLimit) ? Math.max(0, Math.floor(rawLimit)) : 20;
@@ -4000,15 +4004,8 @@ window.__ModuleLoader__.load({
           entry.signature = signature;
           entry.jobs = jobs;
           entry.times = times;
-          for (const [id, value] of [...officialHistoryLookup]) {
-            if (value.sessionId === sessionId) officialHistoryLookup.delete(id);
-          }
-          for (const job of jobs) {
-            const ids = [job.id, ...(Array.isArray(job.registryIds) ? job.registryIds : [])];
-            for (const id of ids) {
-              if (typeof id === 'string' && id.length > 0) officialHistoryLookup.set(id, { sessionId, job });
-            }
-          }
+          indexHistory(sessionId, jobs);
+          writeCachedHistory(sessionId, jobs, times);
           // An empty roster on a fresh session changes nothing the official
           // store can see; notifying there only re-renders its subscribers.
           if (hadHistory || jobs.length > 0 || times.size > 0) publish();
@@ -4053,23 +4050,137 @@ window.__ModuleLoader__.load({
         cache = { base, version, snapshot };
         return snapshot;
       };
+      /** Cache one conversation's merged rows so a reload shows them at once. */
+      const HISTORY_CACHE_PREFIX = 'dsh-shell-switch:history:';
+      const HISTORY_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+      const readCachedHistory = (sessionId) => {
+        try {
+          const raw = window.sessionStorage.getItem(HISTORY_CACHE_PREFIX + sessionId);
+          if (raw === null) return null;
+          const parsed = JSON.parse(raw);
+          if (parsed === null || typeof parsed !== 'object') return null;
+          if (!Number.isFinite(parsed.at) || Date.now() - parsed.at > HISTORY_CACHE_TTL_MS) return null;
+          const jobs = Array.isArray(parsed.jobs)
+            ? parsed.jobs.filter((job) => job !== null && typeof job === 'object' && typeof job.id === 'string')
+            : [];
+          const times = new Map(Array.isArray(parsed.times)
+            ? parsed.times.filter((row) => Array.isArray(row) && row.length === 2 && typeof row[0] === 'string')
+            : []);
+          if (jobs.length === 0 && times.size === 0) return null;
+          return { jobs, times };
+        } catch {
+          return null;
+        }
+      };
+      const writeCachedHistory = (sessionId, jobs, times) => {
+        try {
+          window.sessionStorage.setItem(HISTORY_CACHE_PREFIX + sessionId, JSON.stringify({
+            at: Date.now(),
+            jobs,
+            times: [...times.entries()],
+          }));
+        } catch {
+          // Storage disabled or full: the cache is only a fast first paint.
+        }
+      };
+      /** Record a conversation's merged rows for the official click lookup. */
+      const indexHistory = (sessionId, jobs) => {
+        for (const [id, value] of [...officialHistoryLookup]) {
+          if (value.sessionId === sessionId) officialHistoryLookup.delete(id);
+        }
+        for (const job of jobs) {
+          const ids = [job.id, ...(Array.isArray(job.registryIds) ? job.registryIds : [])];
+          for (const id of ids) {
+            if (typeof id === 'string' && id.length > 0) officialHistoryLookup.set(id, { sessionId, job });
+          }
+        }
+      };
+
+      /** How long a conversation's merged history is kept after its watchers leave. */
+      const IDLE_KEEP_MS = 10 * 60 * 1000;
+      /** Parked conversations beyond this many are dropped oldest-first. */
+      const MAX_IDLE_SESSIONS = 12;
+      const LIVE_POLL_MS = 3000;
+      const IDLE_POLL_MS = 15000;
+
+      /** Stop polling one entry and time it out if nobody is watching. */
+      const pollEntry = (sid, entry, intervalMs) => {
+        if (entry.timer !== null) clearInterval(entry.timer);
+        entry.timer = setInterval(() => {
+          void refresh(sid, entry);
+          if (intervalMs > LIVE_POLL_MS) sweepIdle();
+        }, intervalMs);
+      };
+      /** Drop one conversation's merged rows and its id lookup entries. */
+      const dropSession = (sessionId) => {
+        const entry = sessions.get(sessionId);
+        if (entry === undefined) return false;
+        entry.disposed = true;
+        if (entry.timer !== null) {
+          clearInterval(entry.timer);
+          entry.timer = null;
+        }
+        sessions.delete(sessionId);
+        for (const [id, value] of [...officialHistoryLookup]) {
+          if (value.sessionId === sessionId) officialHistoryLookup.delete(id);
+        }
+        return entry.jobs.length > 0 || entry.times.size > 0;
+      };
+      /** Keep parked conversations bounded; idle ones expire after a while. */
+      const sweepIdle = () => {
+        const now = Date.now();
+        let dropped = false;
+        for (const [sessionId, entry] of [...sessions]) {
+          if (entry.refs === 0 && now - entry.idleSince > IDLE_KEEP_MS) {
+            dropped = dropSession(sessionId) || dropped;
+          }
+        }
+        const idle = [...sessions.entries()]
+          .filter(([, entry]) => entry.refs === 0)
+          .sort((left, right) => left[1].idleSince - right[1].idleSince);
+        while (idle.length > MAX_IDLE_SESSIONS) {
+          const [sessionId] = idle.shift();
+          dropped = dropSession(sessionId) || dropped;
+        }
+        if (dropped) publish();
+      };
+
       /**
-       * Follow the live roster exactly as before, and keep saved history alive
-       * for the same lifetime. Reference-counting matches the official
-       * service: closing the last panel for a conversation stops its polling
-       * and drops that conversation's history rows.
+       * Follow the live roster exactly as before, and keep saved history for
+       * the conversation. History is PARKED when the last watcher leaves
+       * instead of being dropped: the sidebar's drawer and the official panel
+       * release their watch on every tab switch, and a dropped roster made the
+       * drawer vanish until the next fetch settled. Parked rows are polled
+       * slowly and expire after a while, so deletions still show up.
        */
       const watchRowsWrapper = function (sessionId) {
         const sid = String(sessionId);
         let entry = sessions.get(sid);
         if (entry === undefined) {
-          entry = { refs: 0, jobs: [], times: new Map(), loading: false, disposed: false, signature: null, timer: null };
+          // Paint last time's rows at once (a reload's fresh fetch can take a
+          // moment); the poll below replaces them with the live answer.
+          const cached = readCachedHistory(sid);
+          entry = {
+            refs: 0,
+            jobs: cached?.jobs ?? [],
+            times: cached?.times ?? new Map(),
+            loading: false,
+            disposed: false,
+            signature: null,
+            timer: null,
+            idleSince: 0,
+          };
           sessions.set(sid, entry);
+          if (entry.jobs.length > 0 || entry.times.size > 0) {
+            indexHistory(sid, entry.jobs);
+            publish();
+          }
         }
         entry.refs += 1;
-        if (entry.timer === null) {
+        if (entry.idleSince !== 0 || entry.timer === null) {
+          entry.idleSince = 0;
           void refresh(sid, entry);
-          entry.timer = setInterval(() => { void refresh(sid, entry); }, 3000);
+          pollEntry(sid, entry, LIVE_POLL_MS);
         }
         const releaseLive = originalWatchRows.call(service, sessionId);
         let released = false;
@@ -4077,26 +4188,17 @@ window.__ModuleLoader__.load({
           if (released) return;
           released = true;
           try { releaseLive(); } catch { /* already released */ }
-          entry.refs -= 1;
-          if (entry.refs > 0) return;
-          entry.disposed = true;
-          if (entry.timer !== null) {
-            clearInterval(entry.timer);
-            entry.timer = null;
-          }
-          const hadHistory = entry.jobs.length > 0 || entry.times.size > 0
-            || [...officialHistoryLookup].some(([, value]) => value.sessionId === sid);
-          sessions.delete(sid);
-          for (const [id, value] of [...officialHistoryLookup]) {
-            if (value.sessionId === sid) officialHistoryLookup.delete(id);
-          }
-          if (hadHistory) publish();
+          entry.refs = Math.max(0, entry.refs - 1);
+          if (entry.refs > 0 || entry.disposed) return;
+          entry.idleSince = Date.now();
+          pollEntry(sid, entry, IDLE_POLL_MS);
         };
       };
       state.getSnapshot = getSnapshotWrapper;
       service.watchRows = watchRowsWrapper;
       return () => {
-        for (const entry of sessions.values()) {
+        for (const sessionId of [...sessions.keys()]) {
+          const entry = sessions.get(sessionId);
           entry.disposed = true;
           if (entry.timer !== null) clearInterval(entry.timer);
           entry.timer = null;
@@ -4169,7 +4271,7 @@ window.__ModuleLoader__.load({
       const refresh = async () => {
         const seq = ++refreshSeq;
         try {
-          const data = await request('/jobs?all=1');
+          const data = await request('/jobs?all=1&titles=0');
           if (seq !== refreshSeq) return;
           const next = new Map();
           for (const job of Array.isArray(data?.jobs) ? data.jobs : []) {
@@ -4541,6 +4643,301 @@ window.__ModuleLoader__.load({
         if (poll !== null) clearInterval(poll);
         if (style !== null) style.remove();
         closeConfirm();
+        closeOverlay();
+      };
+    }
+
+    /**
+     * Enhance dsh-better-sidebar's "任务管理 → 后台任务" drawer:
+     *  - clicking a row opens this plugin's fullscreen log for jobs it owns, so
+     *    jobs whose output the host observer cannot read still show their logs;
+     *  - a small "Details" button in the drawer bar jumps to this plugin's
+     *    dedicated 后台任务 tab for the same conversation.
+     *
+     * Native jobs keep better-sidebar's own output window. CSS-module class
+     * suffixes are matched instead of full hashed names so a rebuild of the
+     * other plugin does not break this enhancement.
+     */
+    function installBetterSidebarDrawerEnhancement(t, getOfficialJobs) {
+      if (typeof document === 'undefined' || document.body === null) return () => {};
+      const canOpenLog = ReactDOMClient !== null && typeof ReactDOMClient.createRoot === 'function';
+      const JUMP_ATTR = 'data-dsh-sw-drawer-jump';
+      let overlay = null;
+      let observer = null;
+      let poll = null;
+      let refreshTimer = null;
+      let refreshSeq = 0;
+      const byLabel = new Map();
+      const byId = new Map();
+
+      const normalize = (value) => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '');
+      const classEnds = (el, suffix) => el instanceof Element
+        && typeof el.className === 'string'
+        && el.className.split(/\s+/).some((name) => name.endsWith(suffix));
+      /**
+       * Every mounted jobs drawer. The workbench keeps an inactive tab's pane
+       * in the DOM (hidden), so more than one drawer can exist at a time; each
+       * of them gets the jump button so whichever becomes visible has it.
+       */
+      const findDrawers = () => {
+        const root = document.querySelector('[data-dsh-better-sidebar]');
+        if (root === null) return [];
+        const found = [];
+        for (const section of root.querySelectorAll('section')) {
+          const label = (section.getAttribute('aria-label') ?? '').trim();
+          if (classEnds(section, '_jobsDrawer') || /^(后台任务|Background jobs|Jobs)$/.test(label)) found.push(section);
+        }
+        return found;
+      };
+      const findDrawer = () => findDrawers()[0] ?? null;
+      const drawerOf = (el) => {
+        if (!(el instanceof Element)) return null;
+        if (el.matches('[data-dsh-better-sidebar]')) return findDrawer();
+        const root = el.closest('[data-dsh-better-sidebar]');
+        if (root === null) return null;
+        const label = (el.getAttribute('aria-label') ?? '').trim();
+        return classEnds(el, '_jobsDrawer') || /^(后台任务|Background jobs|Jobs)$/.test(label) ? el : null;
+      };
+      const matchJob = (label) => byLabel.get(normalize(label));
+      const matchRow = (button) => {
+        const exact = matchJob(button.getAttribute('title') ?? '');
+        if (exact !== undefined) return exact;
+        const aria = normalize(button.getAttribute('aria-label') ?? '');
+        if (aria === '') return undefined;
+        for (const [key, job] of byLabel) {
+          if (aria === key || aria.startsWith(`${key} `)) return job;
+        }
+        return undefined;
+      };
+      /**
+       * The official job id behind one drawer row. This plugin merges its own
+       * saved history into the official roster, so a row whose record only
+       * lives here still carries an official id; looking that id up is more
+       * reliable than matching the command text alone.
+       */
+      const officialJobIdOf = (button) => {
+        const service = typeof getOfficialJobs === 'function' ? getOfficialJobs() : undefined;
+        let snapshot;
+        try {
+          snapshot = service?.state?.getSnapshot?.();
+        } catch {
+          return '';
+        }
+        const rows = snapshot?.rows;
+        if (rows === null || typeof rows !== 'object') return '';
+        const aria = normalize(button.getAttribute('aria-label') ?? '');
+        if (aria === '') return '';
+        for (const list of Object.values(rows)) {
+          if (!Array.isArray(list)) continue;
+          for (const row of list) {
+            const label = normalize(row?.label);
+            if (label === '' || typeof row?.id !== 'string') continue;
+            if (aria === label || aria.startsWith(`${label} `)) return row.id;
+          }
+        }
+        return '';
+      };
+      /** Resolve one drawer row to this plugin's job record, when it owns it. */
+      const resolveRow = (button) => matchRow(button) ?? byId.get(officialJobIdOf(button));
+      const closeOverlay = () => {
+        if (overlay === null) return;
+        const current = overlay;
+        overlay = null;
+        try { current.root.unmount(); } catch { /* already gone */ }
+        current.container.remove();
+      };
+      const openOverlay = (job) => {
+        if (!canOpenLog) return;
+        closeOverlay();
+        const container = document.createElement('div');
+        container.setAttribute('data-dsh-sw-drawer-log', '');
+        document.body.appendChild(container);
+        const root = ReactDOMClient.createRoot(container);
+        overlay = { container, root };
+        root.render(h(OfficialJobLogOverlay, { job, t, onClose: closeOverlay }));
+      };
+      const sessionIdOfDrawer = (section) => {
+        for (const button of section.querySelectorAll('button')) {
+          if (!classEnds(button, '_jobsRowMain')) continue;
+          const job = resolveRow(button);
+          if (job !== undefined && typeof job.sessionId === 'string' && job.sessionId !== '') return job.sessionId;
+        }
+        const surface = section.closest('[data-sidebar-surface]');
+        const header = surface?.querySelector('[class*="subagentHeader"]')?.textContent ?? '';
+        const sep = header.indexOf('·');
+        const title = sep >= 0 ? header.slice(sep + 1).trim() : '';
+        if (title !== '') {
+          for (const job of byId.values()) {
+            if (job.sessionTitle === title && typeof job.sessionId === 'string' && job.sessionId !== '') return job.sessionId;
+          }
+        }
+        return '';
+      };
+      /** The workbench tab button for this plugin's jobs page, while it is open. */
+      const findWorkbenchJobsTab = () => {
+        const root = document.querySelector('[data-dsh-better-sidebar]');
+        if (root === null) return null;
+        for (const tab of root.querySelectorAll('[role="tab"]')) {
+          const id = tab.getAttribute('id') ?? '';
+          const controls = tab.getAttribute('aria-controls') ?? '';
+          if (id.includes(JOBS_TAB_ID) || controls.includes(JOBS_TAB_ID)) return tab;
+        }
+        return null;
+      };
+      const jumpToTab = (section) => {
+        const sessionId = sessionIdOfDrawer(section);
+        if (sessionId !== '') {
+          window.dispatchEvent(new CustomEvent('dsh-shell-switch:show-session-jobs', { detail: { sessionId } }));
+        }
+        // The Tasks page lives in better-sidebar's workbench; switch to the
+        // jobs tab sitting in that same strip when it is already open.
+        const tab = findWorkbenchJobsTab();
+        if (tab !== null) {
+          if (tab.getAttribute('aria-selected') !== 'true') tab.click();
+          return;
+        }
+        const service = betterSidebarService;
+        if (service === null || typeof service.openTab !== 'function') return;
+        try {
+          // Nothing to switch to yet: open it in the same strip (target
+          // 'bottom'), not the host's right sidebar.
+          service.openTab({ type: JOBS_TAB_ID, target: 'bottom' }, sessionId === '' ? {} : { sessionId });
+        } catch (error) {
+          try { console.error('[dsh-shell-switch] open jobs sidebar failed:', error); } catch { /* ignore */ }
+        }
+      };
+      const sync = () => {
+        const drawers = findDrawers();
+        if (drawers.length === 0) return;
+        const label = t('bgDrawerJump');
+        const title = t('bgDrawerJumpTitle');
+        for (const section of drawers) {
+          if (getComputedStyle(section).position === 'static') section.style.position = 'relative';
+          let jump = section.querySelector(`[${JUMP_ATTR}]`);
+          if (jump === null) {
+            jump = document.createElement('button');
+            jump.type = 'button';
+            jump.setAttribute(JUMP_ATTR, '');
+            jump.addEventListener('click', (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              event.stopImmediatePropagation();
+              jumpToTab(jump.parentElement);
+            });
+          }
+          if (jump.parentNode !== section) section.appendChild(jump);
+          if (jump.textContent !== label) jump.textContent = label;
+          if (jump.title !== title) jump.title = title;
+          if (jump.getAttribute('aria-label') !== title) jump.setAttribute('aria-label', title);
+          const width = Math.round(jump.getBoundingClientRect().width);
+          if (width > 0 && section.style.getPropertyValue('--dsh-sw-jump-w') !== `${width}px`) {
+            section.style.setProperty('--dsh-sw-jump-w', `${width}px`);
+          }
+        }
+      };
+      const refresh = async () => {
+        const seq = ++refreshSeq;
+        try {
+          const data = await request('/jobs?all=1');
+          if (seq !== refreshSeq) return;
+          byLabel.clear();
+          byId.clear();
+          for (const job of Array.isArray(data?.jobs) ? data.jobs : []) {
+            if (typeof job?.id !== 'string' || job.id.length === 0) continue;
+            byId.set(job.id, job);
+            for (const alias of Array.isArray(job.registryIds) ? job.registryIds : []) {
+              if (typeof alias === 'string' && alias.length > 0) byId.set(alias, job);
+            }
+            // Better-sidebar shows the raw command from the official registry,
+            // while this plugin may give the same job a human-friendly label.
+            for (const key of [job.command, job.label]) {
+              const label = normalize(key);
+              if (label !== '' && !byLabel.has(label)) byLabel.set(label, job);
+            }
+          }
+          sync();
+        } catch {
+          // Keep the last known jobs; the next poll will retry.
+        }
+      };
+      const scheduleRefresh = () => {
+        if (refreshTimer !== null) return;
+        refreshTimer = setTimeout(() => {
+          refreshTimer = null;
+          void refresh();
+        }, 300);
+      };
+      const onClick = (event) => {
+        if (!canOpenLog) return;
+        const target = event.target instanceof Element ? event.target : null;
+        if (target === null) return;
+        const jump = target.closest(`[${JUMP_ATTR}]`);
+        if (jump !== null) {
+          event.preventDefault();
+          event.stopPropagation();
+          event.stopImmediatePropagation();
+          jumpToTab(jump.parentElement);
+          return;
+        }
+        const main = target.closest('button');
+        if (main === null || !classEnds(main, '_jobsRowMain')) return;
+        const section = main.closest('section');
+        if (section === null || drawerOf(section) !== section) return;
+        const job = resolveRow(main);
+        if (job === undefined) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        openOverlay(job);
+      };
+      const relevant = (mutations) => {
+        for (const mutation of mutations) {
+          const target = mutation.target instanceof Element
+            ? mutation.target
+            : (mutation.target.parentElement ?? null);
+          if (target !== null && drawerOf(target) !== null) return true;
+          for (const node of [...mutation.addedNodes, ...mutation.removedNodes]) {
+            if (!(node instanceof Element)) continue;
+            if (node.hasAttribute('data-dsh-better-sidebar') || drawerOf(node) !== null) return true;
+          }
+        }
+        return false;
+      };
+      const style = document.createElement('style');
+      style.setAttribute('data-dsh-sw-drawer-enhancement', '');
+      style.textContent = `[${JUMP_ATTR}] { position: absolute; right: 8px; top: 0; z-index: 6;`
+        + ' display: inline-flex; flex: none; align-items: center; height: 28px; padding: 0 6px;'
+        + ' border: 0; border-radius: var(--dsw-radius-xs, 4px); background: transparent;'
+        + ' color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 11px; line-height: 28px; cursor: pointer; }'
+        + `[${JUMP_ATTR}]:hover { color: var(--dsw-alias-label-primary);`
+        + ' background: color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent); }'
+        + `[${JUMP_ATTR}]:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid`
+        + ' var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 1px; }'
+        + '[data-dsh-better-sidebar] section:has(>[data-dsh-sw-drawer-jump]) > [aria-expanded]'
+        + ' { padding-right: calc(var(--dsh-sw-jump-w, 48px) + 18px); }';
+      document.head.appendChild(style);
+      document.addEventListener('click', onClick, true);
+      presenceListeners.add(sync);
+      observer = new MutationObserver((mutations) => {
+        if (!relevant(mutations)) return;
+        sync();
+        scheduleRefresh();
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+      sync();
+      void refresh();
+      poll = setInterval(() => {
+        sync();
+        if (document.querySelector('[data-dsh-better-sidebar]') !== null) void refresh();
+      }, 3000);
+
+      return () => {
+        document.removeEventListener('click', onClick, true);
+        presenceListeners.delete(sync);
+        if (observer !== null) observer.disconnect();
+        if (refreshTimer !== null) clearTimeout(refreshTimer);
+        if (poll !== null) clearInterval(poll);
+        style.remove();
         closeOverlay();
       };
     }
@@ -5272,10 +5669,23 @@ window.__ModuleLoader__.load({
         // plugin's rows in the sidebar's fullscreen log instead of the inline
         // drawer. Guarded so an older/incompatible panel markup is untouched.
         ctx.effect(() => installOfficialPanelEnhancement(t), 'dsh-shell-switch: official panel enhancements');
+        // Better-sidebar's Tasks page folds a compact jobs drawer into the same
+        // view; make its logs readable and add a jump to this plugin's jobs tab.
+        let officialJobsClient = null;
+        ctx.effect(
+          () => installBetterSidebarDrawerEnhancement(t, () => officialJobsClient),
+          'dsh-shell-switch: better-sidebar jobs drawer',
+        );
         // The official background-jobs section only reads the live registry;
         // merge this plugin's saved finished jobs so reopening a conversation
         // shows the same history there as in the sidebar.
         ctx.inject(['jobs'], (jobsCtx) => {
+          jobsCtx.effect(() => {
+            officialJobsClient = jobsCtx.jobs
+              ?? (typeof jobsCtx.get === 'function' ? jobsCtx.get('jobs') : undefined)
+              ?? null;
+            return () => { officialJobsClient = null; };
+          }, 'dsh-shell-switch: official jobs client');
           jobsCtx.effect(() => installOfficialJobHistory(jobsCtx), 'dsh-shell-switch: official job history');
         });
         ctx.slots.inject('settings.section', () => ctx.slots.register({

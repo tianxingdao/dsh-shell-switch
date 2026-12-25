@@ -2770,7 +2770,75 @@ async function statePayload(ctx, config, refresh, settle = false, cachedShells =
 
 /** Register the Settings page's HTTP surface. */
 /** Attach the DSH conversation title to job views (best effort; no sessionQuery = no title). */
-async function withSessionTitles(ctx, payload) {
+/** Session title lookups are a display nicety; cache them so polls stay fast. */
+const SESSION_TITLE_TTL_MS = 60_000;
+const SESSION_TITLE_CACHE_MAX = 200;
+/** sessionId → { title, at }; an empty title caches a session that has none. */
+const sessionTitleCache = new Map();
+/** In-flight per-session lookups, so concurrent polls share one read. */
+const sessionTitlePending = new Map();
+
+/**
+ * Read the titles missing from the cache, batching what no other caller is
+ * already reading. Failures resolve to an empty map: titles never break /jobs.
+ * @param {object} query - the host session query service.
+ * @param {string[]} ids - session ids to read.
+ * @returns {Promise<Map<string, string>>} resolved titles (empty title = none).
+ */
+async function readSessionTitles(query, ids) {
+  const out = new Map();
+  const shared = [];
+  const waits = [];
+  for (const id of ids) {
+    const pending = sessionTitlePending.get(id);
+    if (pending !== undefined) waits.push(pending.then((title) => { out.set(id, title); }));
+    else shared.push(id);
+  }
+  if (shared.length > 0) {
+    const batch = (async () => {
+      const found = new Map();
+      try {
+        const results = await query.readTitleSnapshots(shared);
+        for (const result of results ?? []) {
+          if (result?.status !== 'fulfilled') continue;
+          const id = String(result.sessionId ?? '');
+          if (id.length === 0) continue;
+          const title = result.value?.title?.title;
+          const text = typeof title === 'string' ? title : '';
+          found.set(id, text);
+          sessionTitleCache.delete(id);
+          sessionTitleCache.set(id, { title: text, at: Date.now() });
+          if (sessionTitleCache.size > SESSION_TITLE_CACHE_MAX) {
+            const oldest = sessionTitleCache.keys().next().value;
+            if (oldest !== undefined) sessionTitleCache.delete(oldest);
+          }
+        }
+      } catch {
+        // Titles are optional; retry on the next poll.
+      }
+      return found;
+    })();
+    for (const id of shared) {
+      const perId = batch.then((found) => found.get(id) ?? '');
+      sessionTitlePending.set(id, perId);
+      waits.push(perId.then((title) => { out.set(id, title); }));
+      void perId.finally(() => {
+        if (sessionTitlePending.get(id) === perId) sessionTitlePending.delete(id);
+      });
+    }
+  }
+  if (waits.length > 0) await Promise.all(waits);
+  return out;
+}
+
+/**
+ * Decorate a `/jobs` payload with conversation titles.
+ * @param {object} ctx - plugin context.
+ * @param {object} payload - response body.
+ * @param {{ fetch?: boolean }} [options] - fetch=false only applies cached titles.
+ * @returns {Promise<object>} the same payload, titles applied.
+ */
+async function withSessionTitles(ctx, payload, options = {}) {
   try {
     const query = ctx.get?.('sessionQuery') ?? ctx.sessionQuery;
     if (query === undefined || query === null || typeof query.readTitleSnapshots !== 'function') return payload;
@@ -2787,12 +2855,22 @@ async function withSessionTitles(ctx, payload) {
       }
     }
     if (ids.size === 0) return payload;
-    const results = await query.readTitleSnapshots([...ids]);
+    const now = Date.now();
     const titles = new Map();
-    for (const result of results ?? []) {
-      if (result?.status !== 'fulfilled') continue;
-      const title = result.value?.title?.title;
-      if (typeof title === 'string' && title.length > 0) titles.set(result.sessionId, title);
+    const missing = [];
+    for (const id of ids) {
+      const cached = sessionTitleCache.get(id);
+      if (cached !== undefined && now - cached.at < SESSION_TITLE_TTL_MS) {
+        if (cached.title.length > 0) titles.set(id, cached.title);
+      } else {
+        missing.push(id);
+      }
+    }
+    if (options.fetch !== false && missing.length > 0) {
+      const fresh = await readSessionTitles(query, missing);
+      for (const [id, title] of fresh) {
+        if (title.length > 0) titles.set(id, title);
+      }
     }
     const apply = (job) => {
       const title = titles.get(job?.sessionId);
@@ -3254,20 +3332,23 @@ function registerRoutes(ctx, config) {
           adoptRunningJobsForSession(ctx, active);
           const auto = { enabled: backgroundSessions.autoCleanup, keep: backgroundSessions.autoCleanupKeep };
           const officialRetain = backgroundJobBridge?.retain ?? backgroundConfig(config).officialRetain;
+          // `titles=0` skips the (sometimes slow) title lookup for callers that
+          // only match commands, such as the sidebar's drawer bridge.
+          const titles = { fetch: url.searchParams.get('titles') !== '0' };
           if (all) {
             return json(res, 200, await withSessionTitles(ctx, {
               ok: true,
               jobs: backgroundSessions.list(),
               autoCleanup: auto,
               officialRetain,
-            }));
+            }, titles));
           }
           return json(res, 200, await withSessionTitles(ctx, {
             ok: true,
             ...backgroundSessions.grouped(active),
             autoCleanup: auto,
             officialRetain,
-          }));
+          }, titles));
         }
         const logMatch = /^\/jobs\/([^/]+)\/log$/.exec(tail);
         if (req.method === 'GET' && logMatch !== null) {
