@@ -28,6 +28,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   backgroundShellEnv,
+  isCmd,
   isNiu,
   isPowerShell,
   isWslLauncher,
@@ -54,6 +55,8 @@ import { registerTroubleshootingSkill } from './skill.js';
 import { ForegroundLive, isShellToolName } from './foreground-live.js';
 import { installTerminalIntegration, terminalPathForShell } from './terminal.js';
 import { diagnoseShellPath, diagnoseWorkdir, formatCheckedPaths } from './preflight.js';
+import { busyboxDescriptor, classifyPosixBinary, CMD_NOTE, NU_NOTE, orderShells, posixShells } from './posix-shells.js';
+import { DIALECT_SECTION_NAME, shellGuidance } from './shell-guidance.js';
 import { createSessionSelectionStore } from './session-selection.js';
 import {
   assetFor as embeddedAssetFor,
@@ -95,9 +98,22 @@ const MAX_QUICK_SUCCESS_SECONDS = 3600;
  */
 function dshRequire() {
   const anchors = [];
-  if (process.argv[1] !== undefined) anchors.push(process.argv[1]);
-  if (process.env.DSH_INSTALL !== undefined) anchors.push(path.join(process.env.DSH_INSTALL, 'package.json'));
-  anchors.push(path.join(process.cwd(), 'package.json'));
+  // A global install starts through a symlink (npm: bin/dsh -> lib/bin.js, and
+  // pnpm's Linux shim does the same), so the link's own directory has no
+  // node_modules. Probe both the given path and its real path.
+  const addAnchor = (candidate) => {
+    if (candidate === undefined || candidate === '') return;
+    anchors.push(candidate);
+    try {
+      const real = fs.realpathSync(candidate);
+      if (real !== candidate) anchors.push(real);
+    } catch {
+      // Missing paths still produce a useful probe message below.
+    }
+  };
+  if (process.argv[1] !== undefined) addAnchor(process.argv[1]);
+  if (process.env.DSH_INSTALL !== undefined) addAnchor(path.join(process.env.DSH_INSTALL, 'package.json'));
+  addAnchor(path.join(process.cwd(), 'package.json'));
   const probes = [];
   for (const anchor of anchors) {
     try {
@@ -481,6 +497,36 @@ const writeSelection = (shellPath, distro) =>
 const clearSelection = () => writeStore({ shell: null });
 
 /**
+ * Move a saved default selection that still points at an older bundled-Niubash
+ * directory to the currently active install, so upgrading Niubash carries the
+ * choice along instead of leaving it pinned to a version that may be pruned.
+ * @param {Record<string, unknown> | undefined} entry - the discovered embedded entry.
+ * @returns {boolean} true when the stored selection was rewritten.
+ */
+function migrateEmbeddedSelection(entry) {
+  if (entry === undefined || entry.installed === false || typeof entry.path !== 'string') return false;
+  const selected = readSelection();
+  if (selected === null || typeof selected.path !== 'string') return false;
+  if (selected.path === entry.path || !isEmbeddedShellPath(selected.path)) return false;
+  writeStore({ shell: { ...selected, path: entry.path } });
+  debug('selection-migrated', selected.path, '->', entry.path);
+  return true;
+}
+
+/**
+ * Move a saved selection to the currently active bundled-Niubash install.
+ * Runs immediately after an install, upgrade or rollback flips the active
+ * version (and as a fallback on every discovery for a hand-edited store).
+ * @returns {boolean} true when the stored selection was rewritten.
+ */
+function migrateEmbeddedSelectionToActive() {
+  if (!embeddedInstalled()) return false;
+  const exe = resolveEmbeddedExe();
+  if (typeof exe !== 'string') return false;
+  return migrateEmbeddedSelection({ id: 'embedded-niu', path: exe, installed: true });
+}
+
+/**
  * Per-conversation overrides kept in memory only. A conversation without an
  * entry follows the global selection above; closing it or reloading the Host
  * drops the override. The composer switch writes here instead of changing the
@@ -842,8 +888,12 @@ async function probeDistroBash(distro) {
   return distro.bash;
 }
 
-/** Well-known shell executables on Windows. */
+/**
+ * Well-known shell executables on Windows. POSIX hosts have no registry or
+ * fixed install roots; their shells come from `posixShells()` (see `pathShells`).
+ */
 function knownShells() {
+  if (!isWin) return [];
   const t0 = Date.now();
   const env = process.env;
   const winRoot = env.SystemRoot ?? 'C:\\Windows';
@@ -1013,12 +1063,25 @@ function knownShells() {
     compatible: true,
     source: 'well-known',
   });
-  add(path.join(winRoot, 'System32', 'cmd.exe'), { id: 'cmd', label: 'cmd.exe', kind: 'cmd', compatible: false, source: 'well-known' });
+  // cmd.exe is selectable but non-native: its syntax is not bash, and the
+  // model gets a cmd-specific note in the system prompt (see shell-guidance).
+  add(path.join(winRoot, 'System32', 'cmd.exe'), {
+    id: 'cmd',
+    label: 'cmd.exe（按 cmd 语法）',
+    kind: 'cmd',
+    family: 'cmd',
+    dialect: 'cmd',
+    compatible: true,
+    native: false,
+    source: 'well-known',
+    note: CMD_NOTE,
+  });
   return entries;
 }
 
-/** Executables named on PATH. */
+/** Executables named on PATH (POSIX hosts delegate to `posixShells`). */
 function pathShells() {
+  if (!isWin) return posixShells();
   const entries = [];
   for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter((item) => item.length > 0)) {
     const base = path.basename(dir);
@@ -1066,7 +1129,18 @@ function pathShells() {
           note: /\\windows\\system32/i.test(dir) ? 'runs inside WSL: Windows paths are translated to /mnt/<drive>/...' : undefined,
         });
       } else if (exe === 'nu.exe') {
-        entries.push({ path: candidate, id: 'nushell', label: 'Nushell', kind: 'nu', compatible: false, source: 'path' });
+        entries.push({
+          path: candidate,
+          id: 'nushell',
+          label: 'Nushell（按 Nushell 语法）',
+          kind: 'nu',
+          family: 'nu',
+          dialect: 'nu',
+          compatible: true,
+          native: false,
+          source: 'path',
+          note: NU_NOTE,
+        });
       } else {
         // PowerShell is the second shell dialect this plugin can drive (see
         // `powershellCommand`), not a bash shell, so it has its own group.
@@ -1272,13 +1346,18 @@ async function discoverShells(refresh = false) {
     if (seen.has(key)) continue;
     seen.add(key);
     shells.push({
-      path: real,
+      // A BusyBox shell is reached through its applet symlink (`/bin/sh`):
+      // running `/bin/busybox -c ...` would treat `-c` as an applet name.
+      path: entry.keepPath === true ? entry.path : real,
       id: entry.id,
       ...entry.distro === undefined ? {} : { distro: entry.distro },
       ...entry.dialect === undefined ? {} : { dialect: entry.dialect },
+      ...entry.family === undefined ? {} : { family: entry.family },
+      ...entry.login === true ? { login: true } : {},
       label: entry.label,
       kind: entry.kind,
       compatible: entry.compatible === true,
+      ...entry.native === false ? { native: false } : {},
       source: entry.source ?? '',
       ...entry.note === undefined ? {} : { note: entry.note },
       version: '',
@@ -1295,15 +1374,11 @@ async function discoverShells(refresh = false) {
   // within a tier, raw installs before linked/duplicated ones, then by label.
   // The first compatible entry is what `auto` picks, so this order decides the
   // default — a native bash (Git Bash, Niubash) beats a WSL launcher.
-  const tier = (shell) => (shell.id === 'embedded-niu' ? 0 : isPowerShell(shell) ? 3 : isWslLauncher(shell) ? 2 : 1);
-  // `usr\bin` is the real bash; `bin` is the shim Git for Windows puts first on
-  // PATH. Prefer the real one when both resolve, so `auto` picks the same binary.
-  const shim = (shell) => (/[\\/]bin[\\/]bash\.exe$/i.test(shell.path) && !/[\\/]usr[\\/]bin[\\/]/i.test(shell.path) ? 1 : 0);
-  shells.sort((a, b) =>
-    Number(b.compatible) - Number(a.compatible)
-    || tier(a) - tier(b)
-    || shim(a) - shim(b)
-    || a.label.localeCompare(b.label, undefined, { numeric: true }));
+  // Order: compatible first, then embedded Niubash, native POSIX-family (login
+  // shell, bash, zsh, ksh, POSIX sh), WSL, PowerShell, and non-native dialects
+  // (fish, cmd.exe, Nushell) last. The first compatible entry is what `auto`
+  // picks (see `orderShells` in posix-shells.js).
+  orderShells(shells);
   // One row per *install*, not per file. A single installation ships two
   // `bash.exe` files: `<root>\usr\bin\bash.exe` (the real one) and
   // `<root>\bin\bash.exe` (a launcher shim, or a plain copy as Niubash does).
@@ -1375,17 +1450,21 @@ async function discoverShells(refresh = false) {
     }
     const real = diagnosis.path;
     if (knownPaths.has(String(real).toLowerCase())) continue;
-    const entry = classifyManualShell(real);
-    if (entry === undefined) {
+    const classified = classifyManualShell(real, path.resolve(rawPath));
+    if (classified.entry === undefined) {
       const checked = [...new Set([rawPath, real])];
+      const suffix = `（${formatCheckedPaths(checked)}）`;
       customPathDiagnostics.push({
         path: rawPath,
-        code: 'not-shell',
-        message: `手动添加的路径存在，但不是可用的 Shell（不是 bash 方言，也不是 PowerShell）：${real}（${formatCheckedPaths(checked)}）`,
+        code: classified.code ?? 'not-shell',
+        message: classified.code === 'not-shell' || classified.code === undefined
+          ? `${classified.message ?? `文件存在，但不是可用的 Shell：${real}`}${suffix}`
+          : classified.message,
         checked,
       });
       continue;
     }
+    const entry = classified.entry;
     entry.manual = true;
     shells.push(entry);
     knownPaths.add(String(real).toLowerCase());
@@ -1400,6 +1479,9 @@ async function discoverShells(refresh = false) {
     if (advanced.hidden === true) shell.hidden = true;
     shell.advanced = advanced;
   }
+  // A saved selection that still points at an older bundled-Niubash directory
+  // follows the upgrade: rewrite it to the active install before resolving.
+  migrateEmbeddedSelection(shells.find((shell) => shell.id === 'embedded-niu'));
   discovery = { at: Date.now(), shells, customPathDiagnostics };
   lastDiscoveredShells = shells;
   return shells;
@@ -1526,15 +1608,6 @@ async function probeVersion(shell) {
         const matched = /([0-9]+\.[0-9]+(?:\.[0-9]+)?)/.exec(text)?.[1];
         if (matched) { version = matched; break; }
       }
-    } else if (shell.kind === 'bash') {
-      const { ok, stdout } = await runFile(shell.path, ['--version'], {
-        encoding: 'utf8',
-        timeout: 1200,
-        maxBuffer: 64 * 1024,
-      });
-      if (ok && typeof stdout === 'string') {
-        version = /version\s+([0-9][^\s(]*)/i.exec(stdout)?.[1] ?? (stdout.split(/\r?\n/)[0] ?? '').trim();
-      }
     } else if (isPowerShell(shell)) {
       const { ok, stdout } = await runFile(
         shell.path,
@@ -1542,6 +1615,25 @@ async function probeVersion(shell) {
         { encoding: 'utf8', timeout: 4000, maxBuffer: 64 * 1024 },
       );
       if (ok && typeof stdout === 'string') version = stdout.trim().split(/\r?\n/).pop() ?? '';
+    } else if (isNiu(shell)) {
+      // The embedded entry carries its version in the label already.
+      version = '';
+    } else if (isCmd(shell)) {
+      // cmd.exe has no `--version`; leave the version empty.
+      version = '';
+    } else {
+      // bash / zsh / ksh / nushell answer `--version`; dash and plain sh
+      // do not, and an empty version simply stays hidden next to the label.
+      const { ok, stdout } = await runFile(shell.path, ['--version'], {
+        encoding: 'utf8',
+        timeout: 1200,
+        maxBuffer: 64 * 1024,
+      });
+      if (ok && typeof stdout === 'string') {
+        version = /version\s+([0-9][^\s(]*)/i.exec(stdout)?.[1]
+          ?? /(\d+\.\d+(?:\.\d+)?)/.exec(stdout)?.[1]
+          ?? (stdout.split(/\r?\n/)[0] ?? '').trim();
+      }
     }
   } catch {
     version = '';
@@ -1608,6 +1700,18 @@ function withVersions(shells) {
 }
 
 /** Does this path name one of the detected shells? */
+/**
+ * Is this path one of the plugin's bundled Niubash executables (any installed
+ * version under the embedded root), rather than an unrelated file?
+ * @param {string} realPath - resolved absolute path.
+ * @returns {boolean} true for the bundled `niu.exe` / `niu` inside embeddedRoot().
+ */
+function isEmbeddedShellPath(realPath) {
+  const rel = path.relative(embeddedRoot(), realPath);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
+    && /(^|[\\/])niu(\.exe)?$/i.test(realPath);
+}
+
 function findByPath(shells, candidate, distro) {
   if (typeof candidate !== 'string' || candidate.length === 0) return undefined;
   const sameDistro = (shell) => String(shell.distro ?? '') === String(distro ?? '');
@@ -1626,10 +1730,28 @@ function findByPath(shells, candidate, distro) {
   // WSL distribution disappeared; the resolution diagnostic explains that.
   const sameBinary = shells.find((shell) => shell.path.toLowerCase() === real.toLowerCase());
   if (sameBinary !== undefined && sameBinary.distro !== undefined && !sameDistro(sameBinary)) return undefined;
+  // A saved selection pointing at an older bundled-Niubash directory keeps
+  // following the bundled shell after an upgrade: return the current embedded
+  // entry when it is installed. Without one, label the existing binary as the
+  // bundled shell instead of reducing it to its file name (`niu.exe`).
+  if (isEmbeddedShellPath(real)) {
+    const embedded = shells.find((shell) => shell.id === 'embedded-niu' && shell.installed !== false);
+    if (embedded !== undefined) return embedded;
+  }
   // Manual path not among discovered shells: validate it is a real file and
   // classify its dialect (bash-family vs PowerShell) so a non-shell or a
   // non-bash binary is not silently accepted.
-  return classifyManualShell(real);
+  const classified = classifyManualShell(real);
+  if (classified.entry !== undefined && isEmbeddedShellPath(real)) {
+    const version = String(classified.entry.version ?? '').trim();
+    return {
+      ...classified.entry,
+      id: 'embedded-niu',
+      source: 'embedded',
+      label: version.length > 0 ? `内置 Niubash ${version}` : '内置 Niubash',
+    };
+  }
+  return classified.entry;
 }
 
 /** Memo for `classifyManualShell`, keyed by path plus file stamp. */
@@ -1640,46 +1762,101 @@ const manualClassCache = new Map();
  *
  * A manual path bypasses auto-detection, so it must be validated: the file must
  * exist, and it must be a runnable shell. The dialect is inferred from the
- * executable name and a cheap `--version` probe, so a `cmd.exe` or a random
- * binary is rejected rather than treated as bash. Returns a synthetic shell
- * entry (source `custom`) or `undefined` when the path is not usable.
+ * executable name and a cheap `--version` probe, so a `cmd.exe`, a Nushell or a
+ * random binary is rejected with a reason instead of being treated as bash.
+ *
+ * Returns `{ entry }` with a synthetic shell entry (source `custom`), or
+ * `{ code, message }` explaining why the path cannot be used.
  *
  * The probe spawns the candidate (60 ms for niubash, 600 ms for PowerShell), and
  * this runs on the discovery path, i.e. on every Settings page load. Its result
  * is therefore memoised against the file's mtime and size: replacing the binary
  * re-probes, a page refresh does not.
- * @param {string} realPath - an existing absolute path.
- * @returns {Record<string, unknown> | undefined} a shell entry, or undefined.
+ * @param {string} realPath - an existing absolute path (realpath-resolved).
+ * @param {string} [originalPath] - the path the user typed, needed for BusyBox applet symlinks.
+ * @returns {{ entry: Record<string, unknown> } | { code: string, message: string }} the classification.
  */
-function classifyManualShell(realPath) {
+function classifyManualShell(realPath, originalPath = '') {
   const base = path.basename(realPath).toLowerCase();
-  const isPs = /^(pwsh|powershell)(\.exe)?$/.test(base);
+  const name = base.replace(/\.exe$/, '');
+  const isPs = /^(pwsh|powershell)$/.test(name);
   const looksBash = /(bash|sh|niu)(\.exe)?$/.test(base);
+  const notShell = { code: 'not-shell', message: `文件存在，但不是可用的 Shell（不是 bash、zsh、ksh、POSIX sh、fish、cmd.exe、Nushell，也不是 PowerShell）：${realPath}` };
   // Hard-reject known non-shells even if a probe happens to "succeed".
-  if (/^(cmd|notepad|bash\.exe\.bak)(\.exe)?$/.test(base)) return undefined;
+  if (/^(notepad|bash\.exe\.bak)$/.test(name)) return { ...notShell };
   let stamp = 'missing';
   try {
     const stat = fs.statSync(realPath);
     // `fs.statSync` follows symlinks: a directory or special file is not a
     // runnable shell, even when its name looks like `bash`.
-    if (!stat.isFile()) return undefined;
+    if (!stat.isFile()) return { ...notShell };
     stamp = `${stat.mtimeMs}:${stat.size}`;
   } catch (error) {
     // Store app-execution aliases may refuse a stat; only a real miss rules the
     // path out up front. Other errors keep the probe fallback.
-    if (error?.code !== 'EACCES' && error?.code !== 'EPERM') return undefined;
+    if (error?.code !== 'EACCES' && error?.code !== 'EPERM') return { ...notShell };
   }
-  const cacheKey = `${realPath.toLowerCase()}#${stamp}`;
+  // BusyBox dispatches on argv[0], so the invoked name belongs in the key: a
+  // rejected `/bin/busybox` must not make a later `/tmp/ash -> busybox` (or
+  // another applet symlink to the same binary) look invalid.
+  const callerName = path.basename(String(originalPath ?? '')).toLowerCase();
+  const cacheKey = `${realPath.toLowerCase()}#${callerName}#${stamp}`;
   if (manualClassCache.has(cacheKey)) {
     const cached = manualClassCache.get(cacheKey);
-    return cached === null ? undefined : { ...cached };
+    return cached.entry === undefined ? { ...cached } : { entry: { ...cached.entry } };
   }
-  /** Remember one outcome (including "not a shell") and return it. */
-  const remember = (entry) => {
+  /** Remember one outcome (including "not a shell") and return a fresh copy. */
+  const remember = (outcome) => {
     if (manualClassCache.size > 32) manualClassCache.clear();
-    manualClassCache.set(cacheKey, entry ?? null);
-    return entry;
+    const stored = outcome.entry === undefined ? { ...outcome } : { entry: { ...outcome.entry } };
+    manualClassCache.set(cacheKey, stored);
+    return outcome.entry === undefined ? { ...stored } : { entry: { ...stored.entry } };
   };
+  // BusyBox dispatches on argv[0]: only a sh/ash symlink can run `-c`.
+  if (name === 'busybox') {
+    if (callerName !== 'sh' && callerName !== 'ash') {
+      return remember({
+        code: 'busybox-applet',
+        message: `BusyBox 需要以 sh 或 ash 的名字调用（例如 /bin/sh、/bin/ash）；直接用 ${realPath} 不能执行 -c 命令`,
+      });
+    }
+    const descriptor = busyboxDescriptor();
+    const execPath = path.isAbsolute(String(originalPath)) ? path.normalize(String(originalPath)) : realPath;
+    return remember({
+      entry: {
+        path: execPath,
+        id: 'custom',
+        label: path.basename(execPath),
+        kind: descriptor.kind,
+        family: descriptor.family,
+        compatible: true,
+        source: 'custom',
+        note: descriptor.note,
+        version: '',
+      },
+    });
+  }
+  // cmd.exe is selectable on Windows (non-native: cmd syntax, not bash).
+  // On other hosts a file named `cmd` is not a usable shell.
+  if (name === 'cmd') {
+    if (!isWin) return { ...notShell };
+    return remember({
+      entry: {
+        path: realPath,
+        id: 'cmd',
+        label: base,
+        kind: 'cmd',
+        family: 'cmd',
+        dialect: 'cmd',
+        compatible: true,
+        native: false,
+        source: 'custom',
+        note: CMD_NOTE,
+        version: '',
+      },
+    });
+  }
+  const posix = classifyPosixBinary(name);
   // Probe a version to confirm it really runs (guards against a bogus binary).
   let version = '';
   let probedVersion = false;
@@ -1699,17 +1876,37 @@ function classifyManualShell(realPath) {
       else version = (out.split(/\r?\n/)[0] ?? '').trim();
     }
   } catch {
-    // If the name does not look like a shell AND the probe failed, refuse it.
-    if (!isPs && !looksBash) return remember(undefined);
+    // dash/ash/sh do not implement `--version`; a recognised name is still a shell.
+    if (!isPs && !looksBash && posix === undefined) return remember({ ...notShell });
   }
   if (isPs) {
-    return remember({ path: realPath, id: 'custom-pwsh', label: base, kind: 'powershell', dialect: 'powershell', compatible: true, source: 'custom', version });
+    return remember({
+      entry: { path: realPath, id: 'custom-pwsh', label: base, kind: 'powershell', dialect: 'powershell', compatible: true, source: 'custom', version },
+    });
+  }
+  if (posix !== undefined) {
+    return remember({
+      entry: {
+        path: realPath,
+        id: 'custom',
+        label: base,
+        kind: posix.kind,
+        family: posix.family,
+        compatible: true,
+        ...posix.native === false ? { native: false } : {},
+        source: 'custom',
+        ...posix.note === undefined ? {} : { note: posix.note },
+        version,
+      },
+    });
   }
   // bash-family: accept a bash-ish NAME, or a binary whose --version had a
   // real version number. A random binary that neither looks like bash nor
   // reports a version is refused.
-  if (!looksBash && !probedVersion) return remember(undefined);
-  return remember({ path: realPath, id: 'custom', label: base, kind: 'bash', compatible: true, source: 'custom', version });
+  if (!looksBash && !probedVersion) return remember({ ...notShell });
+  return remember({
+    entry: { path: realPath, id: 'custom', label: base, kind: 'bash', compatible: true, source: 'custom', version },
+  });
 }
 
 /**
@@ -1744,7 +1941,7 @@ function shellPathDiagnostic(candidate, shells, distro) {
   return {
     path: candidate,
     code: 'not-shell',
-    message: `文件存在，但不是可用的 Shell（不是 bash 方言，也不是 PowerShell）：${candidate}（${formatCheckedPaths(checked)}）`,
+    message: `文件存在，但不是可用的 Shell（不是 bash、zsh、ksh、POSIX sh、fish、cmd.exe、Nushell，也不是 PowerShell）：${candidate}（${formatCheckedPaths(checked)}）`,
     checked,
   };
 }
@@ -1877,10 +2074,10 @@ async function resolveShellArgv(config, command, workdir, dshEnv = {}, sessionId
   const decision = resolveShell(config, await discoverShells(), sessionId);
   const shell = decision.shell;
   if (shell === undefined) {
-    throw new Error('没有可用的 shell；请在 设置 → Shell 选择器 中选择，或安装 Niubash / Git Bash / MSYS2');
+    throw new Error('没有可用的 shell；请在 设置 → Shell 选择器 中选择，或安装 Niubash / Git Bash / MSYS2，或手动添加 shell 路径');
   }
   if (shell.compatible === false) {
-    throw new Error(`${shell.label} 不是可用的 shell（既不是 bash 方言，也不是 PowerShell）`);
+    throw new Error(`${shell.label} 不能执行 bash 命令（语法不兼容）：${String(shell.note ?? '') || '请改选其它 shell'}`);
   }
   if (isNiu(shell) && shell.installed === false) {
     throw new Error('内置 Niubash 尚未安装；请在 设置 → Shell 选择器 点「安装内置 bash」或「重新扫描」下载');
@@ -1996,9 +2193,15 @@ function expiredHandle(timeoutMs) {
 
 /**
  * The result the model sees for a promoted command: what it produced so far,
- * then the job id and how to reach it. The trailing notice is what makes the
- * promotion actionable — without it the model would read the output and assume
- * the command died at the deadline.
+ * then the official marker line `[still running after <n>ms; moved to
+ * background job <id>]` as the very last line. DSH's client
+ * (`PROMOTED_MARKER` in dsh-client-ui-tool) and this plugin's card both key
+ * on that final line to decide the result has no exit status; anything after
+ * it (an extra hint line, a late shell marker, a truncation notice appended by
+ * the stock renderer) would hide the promotion and make the card claim a
+ * finished `exit 0`. That is why stderr and the truncation notice are folded
+ * in before the marker here, `stdout.truncated` stays false, and the shell /
+ * consent markers are inserted before the marker by `appendStdoutMarkers`.
  * @param {string} jobId - the adopted background job.
  * @param {number} timeoutMs - the expired deadline.
  * @param {object} [out] - the stdout ring contents so far.
@@ -2006,29 +2209,45 @@ function expiredHandle(timeoutMs) {
  * @returns {object} a shell result carrying the notice.
  */
 function promotedResult(jobId, timeoutMs, out, err) {
-  const notice = `[still running after ${timeoutMs}ms; moved to background job ${jobId}]\n`
-    + `[read it with bg_output ${jobId} · stop it with bg_kill ${jobId}]\n`
-    + '[the output above was returned here; the job log continues from this point]';
-  const body = String(out?.text ?? '');
-  const text = body.length === 0 ? notice : `${body}${body.endsWith('\n') ? '' : '\n'}${notice}`;
+  const marker = `[still running after ${timeoutMs}ms; moved to background job ${jobId}]`;
+  const outText = String(out?.text ?? '');
+  const errText = String(err?.text ?? '');
+  const lines = [];
+  if (outText.length > 0) lines.push(outText.endsWith('\n') ? outText.slice(0, -1) : outText);
+  if (errText.length > 0) lines.push(`[stderr]\n${errText.endsWith('\n') ? errText.slice(0, -1) : errText}`);
+  if (out?.lossy === true) lines.push(`[output truncated; full output: ${out?.spillPath ?? '(unavailable)'}]`);
+  if (err?.lossy === true) lines.push(`[output truncated; full output: ${err?.spillPath ?? '(unavailable)'}]`);
+  lines.push(marker);
   return {
     exitCode: 0,
     signal: null,
     timedOut: false,
     aborted: false,
     timeoutMs,
-    stdout: {
-      text,
-      truncated: out?.lossy === true,
-      ...out?.spillPath === undefined ? {} : { spillPath: out.spillPath },
-    },
-    stderr: {
-      text: String(err?.text ?? ''),
-      truncated: err?.lossy === true,
-      ...err?.spillPath === undefined ? {} : { spillPath: err.spillPath },
-    },
+    stdout: { text: lines.join('\n'), truncated: false },
+    stderr: { text: '', truncated: false },
     sandbox: { mode: 'danger-full-access', denied: false },
   };
+}
+
+/**
+ * Append result facts (shell identity, session consent) after the output, but
+ * keep a trailing promoted-job marker the very last line: DSH's client only
+ * recognises `[still running after …ms; moved to background job <id>]` at the
+ * end of the text. When the output is such a promoted result the facts go
+ * right before that line; otherwise they are appended as usual.
+ * @param {string} text - stdout text so far.
+ * @param {string} marker - newline-separated fact lines to add.
+ * @returns {string} the text with the facts placed correctly.
+ */
+function appendStdoutMarkers(text, marker) {
+  const promoted = /(?:^|\n)(\[still running after [^;\n]+ms; moved to background job [^\]\n]+\])$/.exec(text);
+  if (promoted === null) {
+    return text.length === 0 ? marker : `${text}${text.endsWith('\n') ? '' : '\n'}${marker}`;
+  }
+  const before = text.slice(0, promoted.index);
+  const body = before.endsWith('\n') ? before.slice(0, -1) : before;
+  return body.length === 0 ? `${marker}\n${promoted[1]}` : `${body}\n${marker}\n${promoted[1]}`;
 }
 
 /**
@@ -2042,12 +2261,11 @@ function markExecutionShell(result, shell) {
   const label = String(shell?.label ?? shell?.path ?? 'shell').replace(/[\]\r\n]/g, ' ');
   const shellPath = String(shell?.path ?? '').replace(/[\]\r\n]/g, ' ');
   const marker = `[shell: ${label}]\n[shell-path: ${shellPath}]`;
-  const text = String(result.stdout?.text ?? '');
   return {
     ...result,
     stdout: {
       ...result.stdout,
-      text: text.length === 0 ? marker : `${text}${text.endsWith('\n') ? '' : '\n'}${marker}`,
+      text: appendStdoutMarkers(String(result.stdout?.text ?? ''), marker),
     },
   };
 }
@@ -2059,12 +2277,11 @@ function markExecutionShell(result, shell) {
  */
 function markSessionConsent(result, kind) {
   const marker = sessionConsentMarker(kind);
-  const text = String(result.stdout?.text ?? '');
   return {
     ...result,
     stdout: {
       ...result.stdout,
-      text: text.length === 0 ? marker : `${text}${text.endsWith('\n') ? '' : '\n'}${marker}`,
+      text: appendStdoutMarkers(String(result.stdout?.text ?? ''), marker),
     },
   };
 }
@@ -2174,10 +2391,10 @@ async function shellSwitchExecutor() {
     async current() {
       const decision = resolveShell(this.config, await discoverShells(), String(this.ownerAgent?.id ?? ''));
       if (decision.shell === undefined) {
-        throw new Error('dsh-shell-switch: 没有可用的 bash shell；请在 设置 → Shell 选择器 中选择，或安装 Niubash / Git Bash / MSYS2');
+        throw new Error('dsh-shell-switch: 没有可用的 shell；请在 设置 → Shell 选择器 中选择，或安装 Niubash / Git Bash / MSYS2，或手动添加 shell 路径');
       }
       if (decision.shell.compatible === false) {
-        throw new Error(`dsh-shell-switch: ${decision.shell.label} 不是可用的 shell（既不是 bash 方言，也不是 PowerShell）`);
+        throw new Error(`dsh-shell-switch: ${decision.shell.label} 不能执行 bash 命令（语法不兼容）：${String(decision.shell.note ?? '') || '请改选其它 shell'}`);
       }
       return decision;
     }
@@ -3005,6 +3222,7 @@ function registerRoutes(ctx, config) {
               embeddedRememberSource(result.source);
               discovery = { at: 0, shells: [] };
               embeddedUpdateState = { status: 'unknown', at: Date.now() };
+              migrateEmbeddedSelectionToActive();
             }
           } finally {
             finishEmbeddedJob(job, result ?? { ok: false, error: 'install aborted' });
@@ -3074,6 +3292,7 @@ function registerRoutes(ctx, config) {
               embeddedRememberSource(result.source);
               discovery = { at: 0, shells: [] };
               embeddedUpdateState = { status: 'up-to-date', current: result.version, latest: result.version, at: Date.now() };
+              migrateEmbeddedSelectionToActive();
             }
             return json(res, result.ok ? 200 : 500, result);
           } finally {
@@ -3090,7 +3309,11 @@ function registerRoutes(ctx, config) {
           let body = {};
           try { body = await readJson(req); } catch { body = {}; }
           const result = rollbackEmbedded(typeof body?.tag === 'string' ? body.tag : undefined);
-          if (result.ok) { discovery = { at: 0, shells: [] }; embeddedUpdateState = { status: 'unknown', current: result.version, at: Date.now() }; }
+          if (result.ok) {
+            discovery = { at: 0, shells: [] };
+            embeddedUpdateState = { status: 'unknown', current: result.version, at: Date.now() };
+            migrateEmbeddedSelectionToActive();
+          }
           return json(res, result.ok ? 200 : 400, result);
         }
         if (req.method === 'POST' && tail === '/embedded/remove') {
@@ -3153,7 +3376,7 @@ function registerRoutes(ctx, config) {
             });
           }
           if (hit.compatible !== true) {
-            return json(res, 400, { ok: false, error: `${hit.label} 不是 bash 方言，无法执行 bash 命令` });
+            return json(res, 400, { ok: false, error: `${hit.label} 无法执行 bash 命令（语法不兼容）：${String(hit.note ?? '请改选其它 shell')}` });
           }
           if (sessionId.length > 0) writeSessionSelection(sessionId, hit.path, hit.distro);
           else writeSelection(hit.path, hit.distro);
@@ -3188,16 +3411,22 @@ function registerRoutes(ctx, config) {
             });
           }
           const real = diagnosis.path;
-          const entry = classifyManualShell(real);
-          if (entry === undefined) {
+          const classified = classifyManualShell(real, path.resolve(rawPath));
+          if (classified.entry === undefined) {
+            const checked = [...new Set([rawPath, real])];
+            const message = classified.code === 'not-shell' || classified.code === undefined
+              ? `${classified.message ?? `文件存在，但不是可用的 Shell：${real}`}（${formatCheckedPaths(checked)}）`
+              : classified.message;
             return json(res, 400, {
               ok: false,
-              error: `文件存在，但不是可用的 Shell（不是 bash 方言，也不是 PowerShell）：${real}（${formatCheckedPaths(diagnosis.checked)}）`,
-              code: 'not-shell',
-              checked: diagnosis.checked,
+              error: message,
+              code: classified.code ?? 'not-shell',
+              checked,
             });
           }
-          addCustomPath(real);
+          // A BusyBox shell must stay reachable through its applet symlink
+          // (`/bin/sh`): storing the realpath `/bin/busybox` would break `-c`.
+          addCustomPath(classified.entry.path);
           discovery = { at: 0, shells: [] }; // force re-discovery so it appears
           return json(res, 200, await statePayload(ctx, config, true));
         }
@@ -3820,6 +4049,47 @@ function attachAgent(ctx, config, agent) {
           switching: Promise.resolve(),
         };
         agentShellBindings.set(agent, binding);
+        // Model-facing dialect note. The mounted `bash`/`pwsh` tool describes
+        // bash / PowerShell 7, so a different dialect (zsh, ksh, POSIX sh, fish, cmd.exe, Nushell, or legacy PowerShell 5.1)
+        // or Windows PowerShell 5.1 would otherwise be handed syntax it
+        // rejects. The provider runs on every prompt assembly against the
+        // selection in force, so a switch updates the note without remounting
+        // the tool, and an empty string withdraws the section (plain bash or
+        // PowerShell 7 adds nothing). A missing systemPrompt service only
+        // drops the note — it must never block the shell tool itself.
+        try {
+          inner.plugin({
+            name: 'shell-switch-guidance',
+            inject: ['systemPrompt'],
+            apply(guidance) {
+              try {
+                const base = guidance.systemPrompt.getSectionOrder('TOOL_BASH');
+                guidance.systemPrompt.section({
+                  name: DIALECT_SECTION_NAME,
+                  order: (Number.isFinite(base) ? base : 1000) + 5,
+                  text: () => {
+                    try {
+                      const decision = resolveShell(config, discovery.shells, String(agent.id ?? ''));
+                      return shellGuidance(decision.shell);
+                    } catch {
+                      return '';
+                    }
+                  },
+                  interpolate: false,
+                  retirement: 'The selected shell dialect note no longer applies.',
+                });
+              } catch (error) {
+                debug('guidance-failed', String(error?.message ?? error));
+              }
+            },
+          });
+        } catch (error) {
+          debug('guidance-failed', String(error?.message ?? error));
+        }
+        // Fill the discovery cache the note reads from, so the first prompt of
+        // an Agent attached before the settings page was opened already knows
+        // the dialect.
+        void discoverShells().catch((error) => debug('guidance-discover-failed', String(error?.message ?? error)));
         const mounted = [];
         const initialWantPwsh = wantPowerShellTool(String(agent.id ?? ''));
         const initialTool = (async () => {
@@ -4048,6 +4318,7 @@ export function apply(ctx, config) {
               embeddedRememberSource(r.source);
               discovery = { at: 0, shells: [] };
               debug('embedded-installed', r.path ?? '');
+              migrateEmbeddedSelectionToActive();
             } else if (!r.skipped) {
               debug('embedded-install-failed', r.error ?? '');
             }

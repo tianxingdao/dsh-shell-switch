@@ -132,6 +132,24 @@ function outcomeOf(job) {
 }
 
 /**
+ * Human-readable heading for the official job panel. DSH 0.4 separates the
+ * model-facing title (`label`, the raw command) from `description`, which the
+ * panel shows when present; older registries simply ignore the extra field.
+ * Only a short label that adds information over the command is forwarded, so
+ * the panel keeps its own fallback when the model gave no label.
+ * @param {unknown} label - short label stored on the manager job.
+ * @param {unknown} command - raw command source.
+ * @returns {string | undefined} trimmed one-line description, or undefined to omit it.
+ */
+export function jobDescription(label, command) {
+  const text = String(label ?? '').replace(/\s+/g, ' ').trim();
+  if (text.length === 0) return undefined;
+  const source = String(command ?? '').replace(/\s+/g, ' ').trim();
+  if (text === source) return undefined;
+  return text;
+}
+
+/**
  * Registers detached jobs with `ctx.jobs`, watches their settlement, and
  * maps registry ids back to the manager's records.
  */
@@ -230,9 +248,11 @@ export class BackgroundJobBridge {
     let registryId;
     let registerError;
     try {
+      const description = jobDescription(input.label, input.command);
       registryId = this.jobs.start({
         kind,
         label: String(input.command ?? input.label ?? 'background job'),
+        ...(description === undefined ? {} : { description }),
         owner,
         output: [{
           read: (fromByte) => this.readSource(bgId, fromByte),
@@ -304,9 +324,11 @@ export class BackgroundJobBridge {
     });
     let registryId;
     try {
+      const description = jobDescription(job.label, job.command);
       registryId = this.jobs.start({
         kind: kind ?? registryJobKindForJob(job),
         label: String(job.command ?? job.label ?? 'background job'),
+        ...(description === undefined ? {} : { description }),
         owner,
         output: [{
           read: (fromByte) => this.readSource(managerId, fromByte),

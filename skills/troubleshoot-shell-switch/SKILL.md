@@ -68,13 +68,21 @@ description: '排查 dsh-shell-switch 的 Shell 选择、启动预检、手动�
 
 - 后台任务（`bg_start`）仍按任务逐次审批，不受前台会话授权影响；前台 Git Bash / MSYS2 / Cygwin / WSL 的会话授权只覆盖前台命令，见问题二。
 - **受限模式下 `bg_start` 被拒**：这是设计行为。后台进程是脱离沙箱的持久进程，`read-only` / `workspace-write` 下必须先由用户逐次同意。向用户解释原因；用户同意后，原样重试同一次调用，并带 `sandbox_permissions: "danger-full-access"` 和用户语言的 `justification`。用户拒绝或宿主没有审批服务时不会启动；同意只对当次有效，不能批量或提前批准。
-- 前台 `bash` 超时（默认 120 秒）会转成后台任务继续跑；这类任务随 DSH 关闭而结束，需要跨重启请一开始就用 `bg_start`。不想要超时转后台时，可让用户在配置把 `promoteOnTimeout` 设为 `false` 并重载 Host。
+- 前台 `bash` 超时（默认 120 秒）会转成后台任务继续跑，返回结果的最后一行固定是 `[still running after <毫秒>ms; moved to background job <id>]`（与 DSH 官方格式一致，界面按“超时接管”呈现，不显示退出码）；接着用 `bg_output <id>` 读、`bg_kill <id>` 停。这类任务随 DSH 关闭而结束，需要跨重启请一开始就用 `bg_start`。不想要超时转后台时，可让用户在配置把 `promoteOnTimeout` 设为 `false` 并重载 Host。
 - 任务和日志在 `%DSH_HOME%\shell-switch-jobs\`（默认 `%USERPROFILE%\.dsh\shell-switch-jobs\`）：`index.json` 是任务记录，每个任务是 `<id>.log`，旁边可能有 `.sh` / `.cmd` / `.ps1` / `.pid` 辅助文件。用 `bg_list` 返回的任务 id 和 `logPath`，不要自己猜 id 或手动改 `index.json`。
 - 用 `bg_output` 读增量日志，等待用 `follow` 和 `timeout_ms`，不要用循环睡眠轮询；停止用 `bg_kill`（会结束整棵进程树）。任务 id 在接入官方任务面板后可能变成官方 id，但 `bg_list` / `bg_output` 都能用。
 - **任务看不到**：停止时完全没有写过日志的任务会被移除，不会出现在列表里（刚返回的 id 短时间内仍能查询）；成功且默认 15 秒内结束的任务算“快速结束”（`quickSuccessSeconds`，0 关闭），侧栏可以隐藏，官方会话面板不保留它们，失败且有输出的任务会保留。一次性命令（构建、测试、echo、git）不要用 `bg_start`，用前台 `bash`。
 - 官方会话面板只登记宿主提供官方任务服务时的任务；每个会话默认只保留最近 20 个已结束任务（设置项 `officialRetain`，0 表示不保留）。没有安装 `dsh-better-sidebar` 时没有侧栏任务标签；这是可选项。
 - DSH 重启后仍活着的旧任务会显示为已接管（adopted），仍可用 `bg_kill` 停止。自动清理默认只保留最近 50 个已结束任务，日志上限 8 MB；超限会裁掉旧内容。不要通过清空整个任务目录来“修复”，先看日志和清理设置。
 - **日志为空或乱码**：Host 会按行尝试 UTF-8 和 GB18030 解码。仍有乱码时，先确认 Host 已重载到当前代码，再让用户提供任务日志和调试日志；不要靠改 `chcp` 解决子进程自己的编码问题。
+
+## Linux / macOS 上的 Shell
+
+- 插件在 Linux / macOS 上扫描 PATH 和常见 bin 目录（`/bin`、`/usr/bin`、`/usr/local/bin`、`/opt/homebrew/bin` 等），自动发现 bash、zsh、ksh、mksh、dash、ash、sh（含 BusyBox sh）和 `pwsh`，按真实路径去重（`/bin/sh` 指向 dash 时只有一个 dash 条目）。`auto` 优先 `$SHELL` 指定的登录 shell，其次 bash、zsh、ksh，最后是 POSIX sh。
+- 只有 `sh` / dash / ash / BusyBox 的机器也能用，但这些 shell 只有 POSIX 语法：命令里出现 bash 专有写法（数组、`[[ ]]`、`source`、`set -o pipefail` 等）会报语法错误。遇到这类报错把命令改写成 POSIX 写法，或让用户在设置里改用 bash / 启用内置 Niubash（Linux / macOS 有安装包，默认关闭，需在配置里设 `embedded.enabled: true`）。
+- fish、cmd.exe、Nushell 属于「其它 Shell」组：可以选中并执行，但插件挂的仍是官方 bash 工具，模型靠注入的方言提示按对应语法写命令（fish 用 `--no-config`，不加载 `~/.config/fish/config.fish`，除非高级里开了 `loadProfile`）；模型偶尔写错时按报错引导它改写，不要因为报语法错就判定 shell 不可用。
+- BusyBox 条目通过 `/bin/sh` 或 `/bin/ash` 这样的 applet 软链接调用；不要把路径改成 `/bin/busybox`，那样 `-c` 会被当成 applet 名。
+- 选中 zsh、ksh、POSIX sh、fish、cmd.exe、Nushell 或 Windows PowerShell 5.1 时，插件会在系统提示里注入一段方言说明（段落名 `tool:shell-switch-dialect`），告诉模型当前方言、哪些 bash / PowerShell 7 写法会失败，以及遇到语法报错要改写而不是原样重试。模型偶尔仍可能写出不兼容写法，按报错引导它改写即可；这是模型习惯问题，不是插件故障。不要因为看到模型写出 `[[ ]]` 就改去切换 shell 配置。
 
 ## PowerShell 与 WSL 的差异
 
@@ -97,6 +105,9 @@ description: '排查 dsh-shell-switch 的 Shell 选择、启动预检、手动�
 | `bg_start` 被拒 | 会话在受限模式 | 先解释，用户同意后带理由重试一次 |
 | 后台任务不在列表 | 没有输出已被移除、太快且成功被隐藏/不保留，或超过保留数量 | 看 `bg_list`、`index.json`、官方保留设置 |
 | 后台日志乱码 | 旧 Host 未重载，或子进程编码特殊 | 重载 Host，收集日志；不要改 `chcp` |
+| Linux 上 Shell 列表为空 | Host 仍是旧版本，或 PATH 与常见 bin 目录里确实没有可用 shell | 升级并重载 Host；确认 PATH 有 bash/zsh/sh；仍缺就手动添加 `/bin/sh` |
+| 选了 sh / dash 后命令报语法错误 | POSIX sh 不支持 bash 专有语法 | 把命令改成 POSIX 写法，或改用 bash；需要完整 bash 时可启用内置 Niubash |
+| fish / cmd.exe / Nushell 报语法错 | 属于「其它 Shell」组，模型这一轮写成了 bash 写法 | 按报错引导模型用该 shell 语法改写；无法改写就切回 bash / zsh |
 
 ## 边界
 

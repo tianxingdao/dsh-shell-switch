@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.3] — 2026-12-31
+
+### Changed
+
+- Timeout promotion now presents the way DSH 0.4's own bash tool does. The result text ends with the shipped marker line `[still running after <n>ms; moved to background job <id>]` as its last line; partial stderr, any truncation notice and the `[shell: …]`/`[shell-path: …]` identity markers are folded in before it, so both DSH's own `PROMOTED_MARKER` check and the plugin's card recognise the result as having no exit status. The shell card shows the "超时接管 / took over on timeout" badge (tooltip: job id) instead of a misleading `exit 0`, and `bg_output`/`bg_kill` descriptions and the troubleshooting skill explain how to continue from the job id.
+- Background jobs now forward the model's short `label` to DSH 0.4's job record as `description`, so the official session panel shows that heading instead of the raw command. This applies both to jobs started with `bg_start` and to jobs re-registered after adoption or a reload; a missing label, or one identical to the command, is omitted so the panel keeps its own fallback. Covered by `test/job-registry.test.mjs`.
+
+### Added
+
+- Shells with their own syntax are now selectable instead of hidden as "not selectable": fish (Linux/macOS), cmd.exe (Windows) and Nushell are grouped under **Other shells**, run in their own dialect (`fish --no-config -c`, `cmd.exe /d /s /c`, `nu -c`), tagged in the picker and in the status payload (`native: false`), and `auto` still prefers native shells. `cmd.exe` can also be added manually on Windows. Their syntax is the model's job: each gets its own dialect note (see below).
+- `dsh-better-sidebar` integration for its **任务管理 / Task Manager** drawer: rows merged from this plugin's jobs (matched by official job id or by command) open the plugin's own full-screen log instead of the sidebar viewer, and merged history survives panel switches and reloads. A 「更多 / More」 button sits at the right of the drawer header, immediately left of the collapse chevron, and switches to — or opens — the Background jobs tab inside the same tab strip. The enhancement applies to both Task Manager instances (right split pane and bottom workbench). The `/jobs` endpoint can skip the title lookup and caches titles.
+- Model-facing dialect guidance: when the selected shell is zsh, ksh, POSIX sh (dash/ash/BusyBox), fish, cmd.exe, Nushell or Windows PowerShell 5.1, the plugin registers a dynamic system-prompt section (`tool:shell-switch-dialect`) naming the dialect and the bash-only / PowerShell 7-only syntax that fails, so the model rewrites commands instead of retrying them verbatim. The text is evaluated on every prompt assembly against the conversation's current selection (global or per-session) and is empty — withdrawn — for plain bash and PowerShell 7. It depends only on the dialect, so switching between two copies of the same shell does not churn the prompt. Covered by `test/shell-guidance.test.mjs`.
+- Linux and macOS now have real shell discovery instead of an empty picker: `posix-shells.js` scans PATH and common bin directories (`/bin`, `/usr/bin`, `/usr/local/bin`, `/opt/homebrew/bin`, …) for bash, zsh, ksh, mksh, dash, ash, sh, PowerShell 7 (`pwsh`), fish and Nushell, de-duplicating by real path so `/bin/sh -> dash` is one row. `auto` prefers the login shell named by `$SHELL`, then bash, zsh, ksh and plain POSIX sh; a minimal host that only ships `sh`/dash or BusyBox still gets a usable entry (BusyBox keeps its applet symlink path, since `/bin/busybox -c` is not a shell call). fish and Nushell are detected as selectable entries in the **Other shells** group (see above); POSIX sh entries carry a syntax caveat shown beside the selector. Shell versions are probed for zsh and ksh too, and the picker group is renamed **Bash 系列**.
+
+### Fixed
+
+- The plugin now finds the running DSH installation when `dsh` is started through a global-install symlink (the normal layout of `npm i -g` and pnpm on Linux/macOS, where `bin/dsh` points at `lib/bin.js`). `dshRequire()` probes both `process.argv[1]` and its resolved real path, instead of failing with “cannot locate the DeepSeek Harness installation”.
+- Manually adding a BusyBox applet symlink (for example `/tmp/ash -> /bin/busybox`) is no longer rejected after `/bin/busybox` was refused in the same session: the manual-shell classification cache key now includes the invoked name, since BusyBox dispatches on `argv[0]`.
+- A saved default shell that points at an older bundled-Niubash directory now follows the active install: an install, upgrade or rollback rewrites the stored selection to the new path immediately when the active version changes (shell discovery does the same as a fallback for an edited store). Resolution also returns the current embedded entry when a stale path is still in memory. Settings, job terminal labels and transcript markers show the new version instead of a bare `niu.exe`.
+
 ## [0.5.2] — 2026-12-24
 
 ### Added

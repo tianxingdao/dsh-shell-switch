@@ -90,7 +90,7 @@ export function buildBackgroundTools(deps) {
       + 'Do NOT use it for one-shot commands that finish on their own (git, npm install, builds, tests, echo, curl, file edits): run those with `bash`, '
       + 'which returns their output directly. A command that ends within seconds pollutes the background list and gives you nothing that a foreground run would not; '
       + 'a job that stops without having written a single log byte is discarded and will not be listed. '
-      + 'The command runs through the shell currently selected in Settings (bash-family, WSL, or PowerShell syntax accordingly). '
+      + 'The command runs through the shell currently selected in Settings (bash-family, WSL, PowerShell, or another shell such as fish / cmd.exe / Nushell that needs its own syntax, not bash). '
       + 'Read its output with bg_output and stop it with bg_kill. '
       + 'NOTE: the process is detached and runs with your user privileges outside the session sandbox; in a restricted sandbox mode it is refused unless the user approves this one run. '
       + (canEscalate
@@ -353,11 +353,11 @@ export function buildBackgroundTools(deps) {
   const bgOutput = defineTool({
     name: 'bg_output',
     description:
-      'Read a background job\'s output incrementally. Each call returns output since the previous read (pass the returned offset back to continue). '
+      'Read a background job\'s output incrementally. The job may have been started with bg_start or have moved to the background after a foreground command timed out. Each call returns output since the previous read (pass the returned offset back to continue). '
       + 'With follow:true it waits up to timeout_ms for new output or the process to finish, then returns — it does not block indefinitely. '
       + 'Ends with a status line.',
     parameters: {
-      job_id: { type: 'string', required: true, description: 'The job id returned by bg_start.' },
+      job_id: { type: 'string', required: true, description: 'The job id returned by bg_start, or the id in a timed-out command\'s \'[still running after …ms; moved to background job <id>]\' marker.' },
       offset: { type: 'number', description: 'Byte offset to read from; omit to start at 0, or pass a previous read\'s offset to continue.' },
       follow: { type: 'boolean', description: 'Wait for new output or process exit instead of returning immediately.' },
       timeout_ms: { type: 'number', description: 'With follow:true, how long to wait (default 20000, capped at 60000).' },
@@ -486,7 +486,7 @@ export function buildBackgroundTools(deps) {
   const bgKill = defineTool({
     name: 'bg_kill',
     description:
-      'Stop a background job started with bg_start and its whole process tree. Returns once the cancellation is requested; '
+      'Stop a background job (started with bg_start or moved to the background after a foreground timeout) and its whole process tree. Returns once the cancellation is requested; '
       + 'a job that already finished reports already_finished.',
     parameters: {
       job_id: { type: 'string', required: true, description: 'The job id to stop.' },

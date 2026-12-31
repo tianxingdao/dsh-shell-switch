@@ -1,6 +1,6 @@
 {
   "name": "dsh-shell-switch",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "Choose which local shell (Niubash, Git Bash, MSYS2, pwsh, PowerShell, WSL, etc.) runs bash commands, with a bundled online-updatable Niubash and persistent background jobs shown in the official conversation panel or the optional dsh-better-sidebar sidebar.",
   "license": "MIT",
   "author": "tianxingdao",
@@ -28,7 +28,11 @@
     "msys2",
     "wsl",
     "background-jobs",
-    "windows"
+    "windows",
+    "linux",
+    "macos",
+    "zsh",
+    "fish"
   ],
   "type": "module",
   "main": "index.js",
@@ -52,6 +56,8 @@
     "foreground-live.js",
     "terminal.js",
     "preflight.js",
+    "posix-shells.js",
+    "shell-guidance.js",
     "shell-consent.js",
     "session-selection.js",
     "acl-hint.js",
@@ -101,8 +107,8 @@
     }
   },
   "scripts": {
-    "check": "node --check index.js && node --check client.js && node --check background.js && node --check background-jobs.js && node --check background-tools.js && node --check debug-log.js && node --check foreground-live.js && node --check terminal.js && node --check preflight.js && node --check shell-consent.js && node --check session-selection.js && node --check acl-hint.js && node --check skill.js && node scripts/verify-package-files.mjs && npm test",
-    "test": "node test/background.test.mjs && node test/maintenance.test.mjs && node test/foreground-live.test.mjs && node test/bg-approval.test.mjs && node test/job-registry.test.mjs && node test/preflight.test.mjs && node test/shell-consent.test.mjs && node test/session-selection.test.mjs && node test/skill.test.mjs && node test/matrix.test.mjs && node test/embedded.test.mjs && node test/client-ansi.test.mjs && node test/client-duration.test.mjs",
+    "check": "node --check index.js && node --check client.js && node --check background.js && node --check background-jobs.js && node --check background-tools.js && node --check debug-log.js && node --check foreground-live.js && node --check terminal.js && node --check preflight.js && node --check posix-shells.js && node --check shell-guidance.js && node --check shell-consent.js && node --check session-selection.js && node --check acl-hint.js && node --check skill.js && node scripts/verify-package-files.mjs && npm test",
+    "test": "node test/background.test.mjs && node test/maintenance.test.mjs && node test/foreground-live.test.mjs && node test/bg-approval.test.mjs && node test/job-registry.test.mjs && node test/preflight.test.mjs && node test/posix-shells.test.mjs && node test/shell-guidance.test.mjs && node test/shell-consent.test.mjs && node test/session-selection.test.mjs && node test/skill.test.mjs && node test/matrix.test.mjs && node test/embedded.test.mjs && node test/client-ansi.test.mjs && node test/client-duration.test.mjs && node test/promoted-presentation.test.mjs",
     "prepublishOnly": "npm run check"
   },
   "publishConfig": {

@@ -222,9 +222,14 @@ window.__ModuleLoader__.load({
       nav: 'Shell',
       title: 'Shell selector',
       shell: 'Shell choice',
-      compatible: 'Bash-compatible',
+      compatible: 'Bash series',
       powershell: 'PowerShell series',
-      other: 'Detected, not bash-compatible',
+      nonNative: 'Other shells',
+      syntaxTagFish: 'fish syntax',
+      syntaxTagCmd: 'cmd syntax',
+      syntaxTagNu: 'Nushell syntax',
+      syntaxTagOther: 'own syntax',
+      other: 'Detected, not selectable (incompatible syntax)',
       detected: 'Detected shells',
       effective: 'In effect now',
       selected: 'Saved choice',
@@ -460,9 +465,14 @@ window.__ModuleLoader__.load({
       nav: 'Shell',
       title: 'Shell 选择器',
       shell: 'Shell 选择',
-      compatible: '可用于 bash',
+      compatible: 'Bash 系列',
       powershell: 'PowerShell系列',
-      other: '已检测到，但不是 bash 方言',
+      nonNative: '其它 Shell',
+      syntaxTagFish: '按 fish 语法',
+      syntaxTagCmd: '按 cmd 语法',
+      syntaxTagNu: '按 Nushell 语法',
+      syntaxTagOther: '按各自语法',
+      other: '已检测到，但不可选（语法不兼容）',
       detected: '检测到的 shell',
       effective: '当前生效',
       selected: '已保存的选择',
@@ -688,6 +698,12 @@ window.__ModuleLoader__.load({
      * @param {{ path?: string, distro?: string }} shell - a detected shell.
      * @returns {string} the encoded option value.
      */
+    /** Friendly terminal name for older records that stored a bare `niu.exe`. */
+    function shellDisplayLabel(label) {
+      const text = String(label ?? '').trim();
+      if (/^niu(\.exe)?$/i.test(text)) return '内置 Niubash';
+      return text;
+    }
     function optionValue(shell) {
       const base = String(shell?.path ?? '');
       return typeof shell?.distro === 'string' && shell.distro.length > 0 ? `${base}#${shell.distro}` : base;
@@ -1764,7 +1780,9 @@ window.__ModuleLoader__.load({
       // bash gets a separate group. Manually-added paths get their own group.
       const manual = shells.filter((shell) => isManual(shell) && shell.compatible === true);
       const manualIssues = Array.isArray(state?.customPathDiagnostics) ? state.customPathDiagnostics : [];
-      const compatible = shells.filter((shell) => shell.compatible === true && !isPs(shell) && !isEmbedded(shell) && !isManual(shell));
+      const isNonNative = (shell) => shell.native === false;
+      const compatible = shells.filter((shell) => shell.compatible === true && !isNonNative(shell) && !isPs(shell) && !isEmbedded(shell) && !isManual(shell));
+      const nonNative = shells.filter((shell) => shell.compatible === true && isNonNative(shell) && !isManual(shell));
       const powershell = shells.filter((shell) => shell.compatible === true && isPs(shell) && !isManual(shell));
       const others = shells.filter((shell) => shell.compatible !== true);
       const activeShell = all.find((shell) => optionValue(shell) === activeValue) ?? null;
@@ -1777,7 +1795,14 @@ window.__ModuleLoader__.load({
       // label already carries the version.
       const optionLabel = (shell) => {
         const version = typeof shell.version === 'string' ? shell.version : '';
-        return `${shell.label}${version !== '' && version.length <= 16 ? ` · ${version}` : ''}${shell.hidden === true ? `（${t('advHiddenTag')}）` : ''}`;
+        let syntaxTag = '';
+        if (shell.native === false) {
+          const family = shell.family ?? shell.kind;
+          const key = family === 'fish' ? 'syntaxTagFish' : family === 'cmd' ? 'syntaxTagCmd' : family === 'nu' ? 'syntaxTagNu' : 'syntaxTagOther';
+          const tag = `（${t(key)}）`;
+          if (!String(shell.label).includes(tag)) syntaxTag = tag;
+        }
+        return `${shell.label}${version !== '' && version.length <= 16 ? ` · ${version}` : ''}${syntaxTag}${shell.hidden === true ? `（${t('advHiddenTag')}）` : ''}`;
       };
 
       const groups = [];
@@ -1798,6 +1823,11 @@ window.__ModuleLoader__.load({
           optionLabel(shell)))));
       if (powershell.length > 0) groups.push(h('optgroup', { key: 'powershell', label: t('powershell') },
         powershell.map((shell) => h('option', { key: shell.path, value: optionValue(shell) },
+          optionLabel(shell)))));
+      // Non-native dialects stay selectable, but are told apart from the
+      // native groups so nobody expects bash-compatible behaviour.
+      if (nonNative.length > 0) groups.push(h('optgroup', { key: 'nonNative', label: t('nonNative') },
+        nonNative.map((shell) => h('option', { key: shell.path, value: optionValue(shell) },
           optionLabel(shell)))));
       if (others.length > 0) groups.push(h('optgroup', { key: 'others', label: t('other') },
         others.map((shell) => h('option', { key: shell.path, value: optionValue(shell), disabled: true },
@@ -1927,9 +1957,17 @@ window.__ModuleLoader__.load({
 
       // Behaviour caveats: kept next to the control they qualify (the Shell
       // selector) rather than as a wall of text at the bottom of the page.
+      // A POSIX sh (dash/ash/BusyBox) runs plain commands but not bash-only
+      // syntax; say so next to the selector while it is the pick.
+      const picked = all.find((shell) => optionValue(shell) === (draft === '' ? currentValue : draft));
+      const dialectNote = typeof picked?.note === 'string' && picked.note.length > 0
+        && (picked.family === 'posix' || picked.native === false)
+        ? picked.note
+        : null;
       const caveats = [
         t('sandboxHint'),
         state.pwsh?.hidden === true ? t('pwshHiddenNote') : null,
+        dialectNote,
         t('limitsNote'),
       ].filter(Boolean).join(t('caveatJoin'));
 
@@ -2614,6 +2652,20 @@ window.__ModuleLoader__.load({
       return { output: text, signal: undefined, exitCode: settled && !isError ? 0 : undefined };
     }
 
+    /**
+     * The official DSH 0.4 marker for a foreground command that outlived its
+     * timeout and continues as a background job (same literal as
+     * `PROMOTED_MARKER` in dsh-client-ui-tool). A result ending with it has no
+     * exit status: the card must not invent `exit 0` or show an exit badge.
+     */
+    const promotedNotice = /(?:^|\n)\[still running after [^;\n]+ms; moved to background job ([^\]\n]+)\]\s*$/;
+
+    /** Job id of a promoted result, or null for a normal result. */
+    function promotedJobOf(text) {
+      const match = promotedNotice.exec(String(text ?? ''));
+      return match === null ? null : match[1];
+    }
+
     function cardDisplayCwd(workdir, sessionCwd) {
       const base = workdir || sessionCwd || '';
       if (!workdir || !sessionCwd || /^(?:[A-Za-z]:|[/\\])/.test(workdir)) return base;
@@ -2715,7 +2767,12 @@ window.__ModuleLoader__.load({
       const raw = (block.content ?? []).map((part) => part.type === 'text' ? part.text : '').filter(Boolean).join('\n');
       const facts = executionFacts(raw);
       const isError = block.isError === true || block.error !== undefined;
-      const tail = executionExit(stripExecutionFacts(raw), settled, isError);
+      const strippedRaw = stripExecutionFacts(raw);
+      // A promoted result ends with the official marker, not an exit status.
+      const promotedJob = settled && !isError ? promotedJobOf(strippedRaw) : null;
+      const tail = promotedJob !== null
+        ? { output: strippedRaw, signal: undefined, exitCode: undefined }
+        : executionExit(strippedRaw, settled, isError);
       const cwd = cardDisplayCwd(argView.workdir, props.cwd);
       const disclosure = props.useDisclosure();
       const [fallbackOpen, setFallbackOpen] = React.useState(false);
@@ -2736,7 +2793,7 @@ window.__ModuleLoader__.load({
       const shellBadge = facts.label || facts.sessionConsent
         ? h(React.Fragment, null,
           facts.label
-            ? h('span', { key: 'shell', style: toolCardStyles.badge, title: facts.path || facts.label }, facts.label)
+            ? h('span', { key: 'shell', style: toolCardStyles.badge, title: facts.path || facts.label }, shellDisplayLabel(facts.label))
             : null,
           facts.sessionConsent
             ? h('span', {
@@ -2796,7 +2853,9 @@ window.__ModuleLoader__.load({
           shellBadge,
           h('span', { style: { ...toolCardStyles.summary, ...(failed ? { color: 'var(--dsw-alias-state-error-primary)' } : {}) } },
             description || (!settled ? t('cardRunning') : command)),
-          exitLabel ? h('span', { style: { ...toolCardStyles.exit, color: failed ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-label-secondary)' } }, exitLabel) : null),
+          promotedJob !== null
+            ? h('span', { key: 'promoted', style: { ...toolCardStyles.badge, marginLeft: '4px' }, title: promotedJob }, t('bgPromoted'))
+            : exitLabel ? h('span', { style: { ...toolCardStyles.exit, color: failed ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-label-secondary)' } }, exitLabel) : null),
         open
           ? h('div', { style: toolCardStyles.body },
             h('div', { style: toolCardStyles.meta },
@@ -3178,7 +3237,7 @@ window.__ModuleLoader__.load({
       const failed = statusFailed;
       const shellLabel = job?.shellLabel || start.shellLabel || '';
       const shellBadge = shellLabel !== ''
-        ? h('span', { key: 'shell', style: toolCardStyles.badge, title: shellLabel }, shellLabel)
+        ? h('span', { key: 'shell', style: toolCardStyles.badge, title: shellLabel }, shellDisplayLabel(shellLabel))
         : null;
       const cwd = job?.cwd || start.cwd || cardDisplayCwd(argView.workdir, props.cwd);
       const pid = job?.pid !== undefined && job?.pid !== null ? String(job.pid) : start.pid;
@@ -3836,7 +3895,7 @@ window.__ModuleLoader__.load({
                     props.job ? h('span', { style: { color: jobStatusTone(props.job) } }, jobStatusLabel(props.job, t)) : null,
                     props.job ? h('span', null, elapsed(props.job.startedAt, props.job.endedAt, t)) : null),
                   h('div', { style: jobStyles.fullMetaRight },
-                    props.job?.shellLabel ? h('span', { style: { whiteSpace: 'nowrap', flex: '0 0 auto' } }, `${t('bgTerminalMeta')}：${props.job.shellLabel}`) : null,
+                    props.job?.shellLabel ? h('span', { style: { whiteSpace: 'nowrap', flex: '0 0 auto' } }, `${t('bgTerminalMeta')}：${shellDisplayLabel(props.job.shellLabel)}`) : null,
                     props.job?.cwd ? h('span', { style: { ...jobStyles.fullMetaItem, flex: '0 1 auto', minWidth: 0 }, title: props.job.cwd }, `${t('bgExecPath')}：${props.job.cwd}`) : null,
                     props.job?.startedAt ? h('span', { style: { whiteSpace: 'nowrap', flex: '0 0 auto' } }, `${t('bgStarted')}：${formatDateTime(props.job.startedAt)}`) : null)),
                 toolbar(true),
@@ -4679,24 +4738,25 @@ window.__ModuleLoader__.load({
        * in the DOM (hidden), so more than one drawer can exist at a time; each
        * of them gets the jump button so whichever becomes visible has it.
        */
+      const isJobsDrawer = (el) => el instanceof Element
+        && (classEnds(el, '_jobsDrawer') || /^(后台任务|Background jobs|Jobs)$/.test((el.getAttribute('aria-label') ?? '').trim()));
+      // The workbench can render its panes in separate roots (a tab opened in a
+      // split pane is not nested in the sidebar's [data-dsh-better-sidebar]
+      // element), so look for the drawer sections document-wide.
       const findDrawers = () => {
-        const root = document.querySelector('[data-dsh-better-sidebar]');
-        if (root === null) return [];
         const found = [];
-        for (const section of root.querySelectorAll('section')) {
-          const label = (section.getAttribute('aria-label') ?? '').trim();
-          if (classEnds(section, '_jobsDrawer') || /^(后台任务|Background jobs|Jobs)$/.test(label)) found.push(section);
+        for (const section of document.querySelectorAll('section')) {
+          if (isJobsDrawer(section)) found.push(section);
         }
         return found;
       };
       const findDrawer = () => findDrawers()[0] ?? null;
       const drawerOf = (el) => {
         if (!(el instanceof Element)) return null;
+        if (isJobsDrawer(el)) return el;
         if (el.matches('[data-dsh-better-sidebar]')) return findDrawer();
-        const root = el.closest('[data-dsh-better-sidebar]');
-        if (root === null) return null;
-        const label = (el.getAttribute('aria-label') ?? '').trim();
-        return classEnds(el, '_jobsDrawer') || /^(后台任务|Background jobs|Jobs)$/.test(label) ? el : null;
+        const section = el.closest('section');
+        return section !== null && isJobsDrawer(section) ? section : null;
       };
       const matchJob = (label) => byLabel.get(normalize(label));
       const matchRow = (button) => {
@@ -4773,34 +4833,66 @@ window.__ModuleLoader__.load({
         }
         return '';
       };
-      /** The workbench tab button for this plugin's jobs page, while it is open. */
-      const findWorkbenchJobsTab = () => {
-        const root = document.querySelector('[data-dsh-better-sidebar]');
-        if (root === null) return null;
-        for (const tab of root.querySelectorAll('[role="tab"]')) {
-          const id = tab.getAttribute('id') ?? '';
-          const controls = tab.getAttribute('aria-controls') ?? '';
-          if (id.includes(JOBS_TAB_ID) || controls.includes(JOBS_TAB_ID)) return tab;
+      /** The tab-bar ancestor that hosts the clicked drawer's pane, if any. */
+      const owningTabHost = (section) => {
+        let node = section instanceof Element ? section.parentElement : null;
+        for (let depth = 0; node !== null && depth < 16; depth += 1, node = node.parentElement) {
+          if (node.querySelector('[role="tab"]') !== null) return node;
         }
         return null;
+      };
+      /**
+       * Whether a tab button is this plugin's jobs page. Native right-sidebar
+       * tabs carry neither an id nor aria-controls (only data-dockkit-tab), so
+       * fall back to the title this plugin registered for the tab.
+       */
+      const isJobsTab = (tab) => {
+        const id = tab.getAttribute('id') ?? '';
+        const controls = tab.getAttribute('aria-controls') ?? '';
+        if (id.includes(JOBS_TAB_ID) || controls.includes(JOBS_TAB_ID)) return true;
+        const expected = normalize(t('bgNav'));
+        if (expected === '') return false;
+        const title = normalize(tab.textContent ?? '').replace(/^[^\p{L}\p{N}]+/u, '');
+        return title === expected;
       };
       const jumpToTab = (section) => {
         const sessionId = sessionIdOfDrawer(section);
         if (sessionId !== '') {
           window.dispatchEvent(new CustomEvent('dsh-shell-switch:show-session-jobs', { detail: { sessionId } }));
         }
-        // The Tasks page lives in better-sidebar's workbench; switch to the
-        // jobs tab sitting in that same strip when it is already open.
-        const tab = findWorkbenchJobsTab();
-        if (tab !== null) {
-          if (tab.getAttribute('aria-selected') !== 'true') tab.click();
+        // Stay inside the strip that owns this drawer's pane. Clicking a jobs
+        // tab in another strip (the bottom workbench while the user is in the
+        // right sidebar, say) would pop a second panel — that must not happen.
+        const host = owningTabHost(section);
+        if (host !== null) {
+          const tab = [...host.querySelectorAll('[role="tab"]')].find(isJobsTab) ?? null;
+          if (tab !== null) {
+            if (tab.getAttribute('aria-selected') !== 'true') tab.click();
+            return;
+          }
+          const service = betterSidebarService;
+          if (service === null || typeof service.openTab !== 'function') return;
+          // Not open in this strip yet: open it in the same surface. DSH's
+          // native right sidebar (dockkit) hosts its own strip; the plugin's
+          // bottom workbench is the other surface.
+          const target = host.querySelector('[data-dockkit-strip-tabs]') !== null ? 'right' : 'bottom';
+          try {
+            service.openTab({ type: JOBS_TAB_ID, target }, sessionId === '' ? {} : { sessionId });
+          } catch (error) {
+            try { console.error('[dsh-shell-switch] open jobs sidebar failed:', error); } catch { /* ignore */ }
+          }
+          return;
+        }
+        // No owning strip found (detached pane): use any open jobs tab, else
+        // open the bottom workbench tab.
+        const loose = [...document.querySelectorAll('[role="tab"]')].find(isJobsTab) ?? null;
+        if (loose !== null) {
+          if (loose.getAttribute('aria-selected') !== 'true') loose.click();
           return;
         }
         const service = betterSidebarService;
         if (service === null || typeof service.openTab !== 'function') return;
         try {
-          // Nothing to switch to yet: open it in the same strip (target
-          // 'bottom'), not the host's right sidebar.
           service.openTab({ type: JOBS_TAB_ID, target: 'bottom' }, sessionId === '' ? {} : { sessionId });
         } catch (error) {
           try { console.error('[dsh-shell-switch] open jobs sidebar failed:', error); } catch { /* ignore */ }
@@ -4832,6 +4924,24 @@ window.__ModuleLoader__.load({
           const width = Math.round(jump.getBoundingClientRect().width);
           if (width > 0 && section.style.getPropertyValue('--dsh-sw-jump-w') !== `${width}px`) {
             section.style.setProperty('--dsh-sw-jump-w', `${width}px`);
+          }
+          // Sit the button on the right, immediately left of the collapse
+          // chevron the drawer bar ends with. A missing chevron falls back to
+          // the right edge of the pane.
+          const bar = section.querySelector('[class*="_jobsDrawerBar"]');
+          const chevron = section.querySelector('[class*="_jobsDrawerChev"]');
+          if (bar !== null) {
+            const sectionRect = section.getBoundingClientRect();
+            const barRect = bar.getBoundingClientRect();
+            const chevRect = chevron === null ? null : chevron.getBoundingClientRect();
+            const jumpRect = jump.getBoundingClientRect();
+            const jumpHeight = Math.round(jumpRect.height) || 24;
+            const right = chevRect !== null && chevRect.width > 0
+              ? Math.max(8, Math.round(sectionRect.right - chevRect.left + 8))
+              : 8;
+            jump.style.left = 'auto';
+            jump.style.right = `${right}px`;
+            jump.style.top = `${Math.round(barRect.top - sectionRect.top + (barRect.height - jumpHeight) / 2)}px`;
           }
         }
       };
@@ -4899,6 +5009,14 @@ window.__ModuleLoader__.load({
           for (const node of [...mutation.addedNodes, ...mutation.removedNodes]) {
             if (!(node instanceof Element)) continue;
             if (node.hasAttribute('data-dsh-better-sidebar') || drawerOf(node) !== null) return true;
+            // React mounts a whole tasks pane in one insertion: the jobs drawer
+            // sits inside the added subtree, not at its root. Without this the
+            // 更多 button and row interception would wait for the 3 s poll.
+            if (node.querySelector?.('section') !== null) {
+              for (const section of node.querySelectorAll('section')) {
+                if (isJobsDrawer(section)) return true;
+              }
+            }
           }
         }
         return false;
@@ -4906,15 +5024,15 @@ window.__ModuleLoader__.load({
       const style = document.createElement('style');
       style.setAttribute('data-dsh-sw-drawer-enhancement', '');
       style.textContent = `[${JUMP_ATTR}] { position: absolute; right: 8px; top: 0; z-index: 6;`
-        + ' display: inline-flex; flex: none; align-items: center; height: 28px; padding: 0 6px;'
-        + ' border: 0; border-radius: var(--dsw-radius-xs, 4px); background: transparent;'
-        + ' color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 11px; line-height: 28px; cursor: pointer; }'
+        + ' display: inline-flex; flex: none; align-items: center; height: 24px; padding: 0 9px;'
+        + ' border: 1px solid color-mix(in srgb, currentColor 24%, transparent); border-radius: 12px; background: transparent;'
+        + ' color: var(--dsw-alias-label-tertiary); font: inherit; font-size: 11px; line-height: 22px; cursor: pointer; }'
         + `[${JUMP_ATTR}]:hover { color: var(--dsw-alias-label-primary);`
         + ' background: color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent); }'
         + `[${JUMP_ATTR}]:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid`
         + ' var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 1px; }'
-        + '[data-dsh-better-sidebar] section:has(>[data-dsh-sw-drawer-jump]) > [aria-expanded]'
-        + ' { padding-right: calc(var(--dsh-sw-jump-w, 48px) + 18px); }';
+        + 'section:has(>[data-dsh-sw-drawer-jump]) > [aria-expanded]'
+        + ' { padding-right: calc(var(--dsh-sw-jump-w, 48px) + 34px); }';
       document.head.appendChild(style);
       document.addEventListener('click', onClick, true);
       presenceListeners.add(sync);
@@ -4924,6 +5042,9 @@ window.__ModuleLoader__.load({
         scheduleRefresh();
       });
       observer.observe(document.body, { childList: true, subtree: true });
+      const onResize = () => sync();
+      window.addEventListener('resize', onResize);
+      window.addEventListener('scroll', onResize, true);
       sync();
       void refresh();
       poll = setInterval(() => {
@@ -4933,6 +5054,8 @@ window.__ModuleLoader__.load({
 
       return () => {
         document.removeEventListener('click', onClick, true);
+        window.removeEventListener('resize', onResize);
+        window.removeEventListener('scroll', onResize, true);
         presenceListeners.delete(sync);
         if (observer !== null) observer.disconnect();
         if (refreshTimer !== null) clearTimeout(refreshTimer);

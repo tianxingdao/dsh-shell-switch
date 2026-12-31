@@ -236,7 +236,7 @@ function defaultWslDistro(launcher) {
  * @param {string} [dialect] - 'bash' | 'wsl' | 'powershell' | undefined.
  * @returns {string[]} a new argv with self-redirection appended.
  */
-function buildSelfRedirectArgv(argv, logPath, dialect) {
+export function buildSelfRedirectArgv(argv, logPath, dialect) {
   const out = [...argv];
   const cmd = out[out.length - 1] ?? '';
   if (dialect === 'powershell') {
@@ -1060,7 +1060,7 @@ export class BackgroundSessions {
           // Replace the final (command) argument with one that redirects its own
           // output to the log file. argv shapes: bash `[exe,-c,cmd]` — the
           // command source is the last element.
-          spawnArgv = buildSelfRedirectArgv(input.argv, logPath, input.shellDialect);
+          spawnArgv = buildSelfRedirectArgv(input.argv, logPath, input.shellDialect ?? input.dialect);
         }
         // windowsHide keeps a console from flashing; detached puts the child in
         // its own process group so closing the parent (or the harness) leaves it

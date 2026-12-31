@@ -77,6 +77,21 @@ export function isNiubashShell(shell) {
   return isNiu(shell) || shell?.id === 'niubash';
 }
 
+/** Is this fish? Selectable, but non-native: the model gets a fish syntax note. */
+export function isFish(shell) {
+  return shell?.family === 'fish' || shell?.kind === 'fish' || shell?.dialect === 'fish';
+}
+
+/** Is this cmd.exe? Selectable, but non-native: cmd syntax differs from bash. */
+export function isCmd(shell) {
+  return shell?.family === 'cmd' || shell?.kind === 'cmd' || shell?.dialect === 'cmd';
+}
+
+/** Is this Nushell? Selectable, but non-native: nu syntax differs from bash. */
+export function isNu(shell) {
+  return shell?.family === 'nu' || shell?.kind === 'nu' || shell?.dialect === 'nu';
+}
+
 /**
  * Is this a Git Bash / MSYS2 / Cygwin shell that carries the MSYS2/Cygwin
  * runtime? That runtime cannot start under DSH's Windows restricted-token
@@ -403,6 +418,32 @@ export function shellArgv(shell, command, options = {}) {
     const exe = typeof options.niuExe === 'string' && options.niuExe.length > 0 ? options.niuExe : shell.path;
     // Bundled Niu reliably writes to an inherited detached fd — no self-redirect.
     return { argv: niuCommand(exe, command, advanced.args), dialect: 'niu', selfRedirect: false };
+  }
+  if (isCmd(shell)) {
+    // cmd.exe takes the command after `/d /s /c`; the model writes cmd syntax.
+    // cmd writes to inherited handles, so a detached job needs no self-redirect.
+    return {
+      argv: [shell.path, '/d', '/s', ...advanced.args, '/c', command],
+      dialect: 'cmd',
+      selfRedirect: false,
+    };
+  }
+  if (isFish(shell)) {
+    // fish reads ~/.config/fish/config.fish even for `-c`; skip it unless the
+    // user explicitly asked for their profile (same contract as PowerShell).
+    const noConfig = options.loadProfile === true ? [] : ['--no-config'];
+    return {
+      argv: [shell.path, ...advanced.args, ...noConfig, '-c', command],
+      dialect: 'fish',
+      selfRedirect: false,
+    };
+  }
+  if (isNu(shell)) {
+    return {
+      argv: [shell.path, ...advanced.args, '-c', command],
+      dialect: 'nu',
+      selfRedirect: false,
+    };
   }
   // Plain bash-family (Git Bash / MSYS2 / Cygwin). These need self-redirect
   // (they don't write to an inherited detached fd), and a detached Git Bash

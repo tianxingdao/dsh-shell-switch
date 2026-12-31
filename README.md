@@ -8,7 +8,7 @@
 
 ## 截图
 
-**设置 → Shell 选择器**：一个下拉框列出本机的 shell，按「内置 bash / 可用于 bash / PowerShell 系列 / 已检测到但不可选」分组，并显示版本和路径。
+**设置 → Shell 选择器**：一个下拉框列出本机的 shell，按「内置 bash / 手动添加 / Bash 系列 / PowerShell 系列 / 其它 Shell / 已检测到但不可选」分组，并显示版本和路径。
 
 ![Shell 选择器](docs/screenshots/shell-picker.png)
 
@@ -39,10 +39,10 @@
 
 | 项目 | 要求 |
 |---|---|
-| 操作系统 | Windows 10/11；Linux、macOS 也可以使用 |
+| 操作系统 | Windows 10/11；Linux、macOS 同样支持（自动检测 bash、zsh、ksh、POSIX sh、PowerShell；fish、cmd.exe、Nushell 按各自语法支持） |
 | DSH | `>=0.2.1-rc.2` |
 | Node | `>=20`（DSH 自带，无需单独安装） |
-| 本机 shell | 至少有一个 bash 兼容的 shell（内置 Niubash、Git Bash、MSYS2、Cygwin、WSL 等），或 pwsh / Windows PowerShell |
+| 本机 shell | Windows：至少有一个 bash 兼容的 shell（内置 Niubash、Git Bash、MSYS2、Cygwin、WSL 等），或 pwsh / Windows PowerShell；Linux、macOS：PATH 或常见 bin 目录里有 bash、zsh、ksh、POSIX sh（dash、ash、BusyBox sh）之一即可，pwsh 也可用。fish、cmd.exe、Nushell 可选，按各自语法执行 |
 
 ## 安装
 
@@ -64,9 +64,11 @@ plugin_manager install_bundle  target = dsh-shell-switch
 
 打开 **设置 → Shell → Shell 选择器**，选一个 shell 并保存，下一条命令就会使用它。
 
-- 下拉列表按类型分组：**内置 bash**、**手动添加**、**可用于 bash**（Niubash、Git Bash、MSYS2、Cygwin、WSL bash）、**PowerShell 系列**（`pwsh.exe`、Microsoft Store 别名、Windows PowerShell 5.1）和**已检测到但不可选**（`cmd.exe`、Niubash 的 `winuxsh.exe`、没有 bash 的 WSL 发行版）。
+- 下拉列表按类型分组：**内置 bash**、**手动添加**、**Bash 系列**（Windows 上是 Niubash、Git Bash、MSYS2、Cygwin、WSL bash；Linux / macOS 上是 bash、zsh、ksh、dash、ash、sh）、**PowerShell 系列**（`pwsh.exe`、Microsoft Store 别名、Windows PowerShell 5.1；Linux / macOS 上的 `pwsh`）、**其它 Shell**（fish、cmd.exe、Nushell：可以选中，命令按该 shell 自己的语法执行，模型会收到对应的方言提示）和**已检测到但不可选**（Niubash 的 `winuxsh.exe`、没有 bash 的 WSL 发行版）。
+- Linux、macOS 上按 PATH 和常见 bin 目录（`/bin`、`/usr/bin`、`/usr/local/bin`、`/opt/homebrew/bin` 等）自动发现 shell，按真实路径去重（`/bin/sh` 指向 dash 时只列出一条 dash）；`auto` 优先用 `$SHELL` 指定的登录 shell，其次 bash、zsh、ksh、POSIX sh。选中 POSIX sh（dash、ash、BusyBox sh）时命令仍以 `-c` 执行，但只能跑 POSIX 语法，bash 专有写法（数组、`[[ ]]`、`source`、`set -o pipefail` 等）会报错；选择器旁会显示这条提示。fish 和 Nushell 会出现在「其它 Shell」组里：可以选中，命令按各自语法执行（fish 默认用 `--no-config`，不加载 `~/.config/fish/config.fish`，需要时可在高级里打开 `loadProfile`），插件仍是 bash 工具，模型依靠方言提示按 fish / Nushell 语法写命令，偶尔写错时按报错改写即可。Windows 上的 `cmd.exe` 同样在「其它 Shell」组里，按 cmd 语法执行。
 - 自动检测找不到某个 shell 时，点「手动添加」填入路径；校验通过后它会出现在下拉框里。路径不存在、是文件夹、含有未展开的变量（如 `%USERPROFILE%`、`$HOME`、`~`）或不是 shell 时会直接说明原因并列出检查过的位置；后来失效的手动项会留在列表里标出原因，可直接移除。
 - 点「高级」可以为当前下拉框里的 shell 单独设置显示名、是否隐藏、附加参数、环境变量和 PATH 前缀，各 shell 互不影响。
+- 选中的 shell 不是普通 bash 时，插件会给模型的系统提示补一段方言说明：zsh（未匹配的通配符会报错、数组从 1 开始、不读 `~/.zshrc` 等）、ksh、POSIX sh（只能写 POSIX 语法，`[[ ]]`、数组、`source`、`set -o pipefail` 等都不行）和 Windows PowerShell 5.1（不能用 PowerShell 7 的 `&&`、`??`、三元运算等）。说明按会话当前选择的 shell 每轮更新；选普通 bash 或 PowerShell 7 时不加任何内容。
 - 选择 PowerShell 系列后，模型可用的工具会从 `bash` 换成官方 `pwsh`；此时命令需要是 PowerShell 语法。选回 bash 系列会换回来。切换时插件会直接更换已挂载的工具，不需要新开会话；PowerShell 的前台命令同样有实时输出，超时也会转后台。
 - 设置页里的 Shell 选择是所有会话的全局默认，保存到 `shell-switch.json`。对话输入框工具行的选择器只改当前会话：选一个 Shell 只影响这个会话，选「跟随全局」就恢复跟随全局。会话覆盖只记在内存里，关闭会话或重载 Host 后自动回到全局默认；后台任务、Shell 环境变量和侧栏终端跟随也会按当前会话的选择解析。不想要这个选择器时可以从工具行菜单里隐藏，之后在设置里重新打开。
 - 安装了 `dsh-better-sidebar` 时，设置里还会出现「新建侧边终端跟随这里的 Shell 选择」开关（默认开启）；它只影响之后新建的终端，已有终端保持原样。
@@ -80,7 +82,7 @@ Windows 上 DSH 默认没有 bash，插件自带一份 [Niubash](https://github.
 - 下载源默认是 **自动**：首次下载前会同时测速 GitHub 官方和国内加速（gh-proxy.com），选快的那个并记住为默认下载源，之后安装、更新检查、升级和校验都直接走它；如果选中的源下载失败或校验不通过，会自动换另一个源重试。也可以在设置里手动固定 **GitHub 官方** 或 **国内加速**。国内加速通过第三方代理访问 GitHub；插件配置里填写了 `embedded.baseUrl` / `embedded.releasesApi` 时以配置为准。
 - 升级会校验下载内容并做安装自检，失败时旧版本继续可用；不会把已安装的新版本降级。
 - 启动时可以自动检查更新，但只做提示，不会自动下载或切换版本。
-- Linux / macOS 默认不启用（系统一般已有 bash），需要时可以在配置里设置 `embedded.enabled: true`。
+- Linux / macOS 默认不启用（系统 shell 会被自动发现）；如果机器上只有 sh 且想要完整 bash，可以在配置里设置 `embedded.enabled: true`，安装包同样提供 Linux / macOS 版本。
 
 > 内置的 `niu.exe` 目前没有代码签名，个别环境首次运行可能看到 SmartScreen 提示。
 
@@ -98,7 +100,7 @@ Windows 上 DSH 默认没有 bash，插件自带一份 [Niubash](https://github.
 - **后台常驻**：进程以 detached 方式启动，输出写到 `%DSH_HOME%\shell-switch-jobs\<id>.log`。工具调用结束、DSH 重启后进程仍在运行；重启后仍然存活的任务会标成 `orphan`，仍可停止。选 PowerShell 时后台入口也统一为 `bg_start` / `bg_output` / `bg_list` / `bg_kill`，官方 `pwsh` 自带的 `run_in_background` 已关闭，避免出现两套任务列表。
 - **自动清理**：所有会话合计只保留最近 50 个已结束任务；单个任务日志上限 8 MB，任务总数上限 50 个。停止时仍然没有任何日志的任务会被丢弃，不会出现在列表里。
 - **启动前预检**：工作目录不存在、不是文件夹、路径含有未展开的变量或 `~` 时，前台 `bash` 和 `bg_start` 会在启动前给出明确原因（`bg_start` 的相对路径按会话工作区解析）。Windows 上 Niubash 命令经 Base64 传递后还会变长，接近约 32K 字符的命令行上限时会提前提示把长命令写成脚本文件再执行；Windows PowerShell 5.1 和后台方式启动的 PowerShell 命令也会检查同样的上限。
-- **超时转后台**：前台命令运行超过 `timeoutMs`（默认 120 秒）时不会被直接杀掉，而是转成一个后台任务继续运行，工具会返回任务 id；之后用 `bg_output` 读输出，或用 `bg_kill` 停止。不想这样可以在配置里关闭 `promoteOnTimeout`。被接管的进程由 DSH 托管，DSH 重启时会结束；要跨重启请直接用 `bg_start`。
+- **超时转后台**：前台命令运行超过 `timeoutMs`（默认 120 秒）时不会被直接杀掉，而是转成一个后台任务继续运行，结果最后一行是 `[still running after <毫秒>ms; moved to background job <id>]`（与 DSH 0.4 官方格式一致，界面显示“超时接管”而不显示退出码）；之后用 `bg_output` 读输出，或用 `bg_kill` 停止。不想这样可以在配置里关闭 `promoteOnTimeout`。被接管的进程由 DSH 托管，DSH 重启时会结束；要跨重启请直接用 `bg_start`。
 - **沙箱与一次性授权**：受限模式（`read-only` / `workspace-write`）下 `bg_start` 默认拒绝——detached 进程无法被文件沙箱包裹。确需持久后台进程时，模型可带 `sandbox_permissions: "danger-full-access"` 和 `justification` 重试同一调用，由 DSH 弹出审批；用户同意后才以当前用户权限启动，不受会话沙箱限制，并在 `bg_start` 结果、`bg_list` 和侧栏任务行标记「经授权免沙箱」；拒绝或宿主无审批通道时不启动。每次 `bg_start` 单独授权，不落盘。前台 `bash` 默认遵守会话沙箱策略；如果 Windows 文件夹权限导致沙箱准备失败，错误信息会说明具体原因，并在宿主支持审批时提示模型原样重试同一条命令、带上 `sandbox_permissions: "danger-full-access"` 和 `justification`，由 DSH 弹窗确认后只放行这一次。Git Bash / MSYS2 / Cygwin 和 WSL 无法在 Windows 受限沙箱里启动；受限会话首次用它们时，DSH 会直接弹一次会话授权，同意后当场执行，不用模型再重试。同意后本会话内该 Shell 后续命令都不再询问、也不再套 Windows 沙箱，结果标记「本会话未套沙箱」；授权只记在内存里，关闭会话或重载 Host 后失效。拒绝则不执行。WSL 的提示会写明它可通过 `/mnt` 访问 Windows 文件。Niubash 和 PowerShell 不受影响，正常命令仍在沙箱里跑、无需审批。超时提升的进程仍遵守会话沙箱策略。
 
 #### 官方会话面板

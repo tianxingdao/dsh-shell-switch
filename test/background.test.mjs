@@ -18,7 +18,7 @@ import test from 'node:test';
 const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-shell-switch-test-'));
 process.env.DSH_HOME = tempHome;
 
-const { BackgroundSessions, decodeLogBuffer } = await import('../background.js');
+const { BackgroundSessions, buildSelfRedirectArgv, decodeLogBuffer } = await import('../background.js');
 
 /** A stream reader over an append-only string buffer, read by byte offset. */
 function bufferReader() {

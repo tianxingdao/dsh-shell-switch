@@ -18,7 +18,7 @@ const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-shell-switch-registr
 process.env.DSH_HOME = tempHome;
 
 const { BackgroundSessions } = await import('../background.js');
-const { BackgroundJobBridge, formatJobLimitError, isJobLimitError, registryJobKind } = await import('../background-jobs.js');
+const { BackgroundJobBridge, formatJobLimitError, isJobLimitError, jobDescription, registryJobKind } = await import('../background-jobs.js');
 const { buildBackgroundTools } = await import('../background-tools.js');
 
 /** True while the OS process exists (Windows EPERM still means alive). */
@@ -302,6 +302,7 @@ test('bridge.start registers with the registry id and streams the manager log', 
     assert.equal(record.spec.kind, 'bash');
     assert.equal(record.spec.owner, 'session-a');
     assert.equal(record.spec.label, 'node long-running.js');
+    assert.equal(record.spec.description, '问候任务', 'the model label becomes the panel description');
     assert.equal(record.spec.output.length, 1);
     await waitFor(() => bridge.readSource(id, 0).text.includes('hello from bg'), { message: 'job output in log' });
     const source = bridge.readSource(id, 0);
@@ -351,6 +352,7 @@ test('owner teardown settles only the registry record and the job is adopted on 
   try {
     const first = bridge.start({ kind: 'bash', owner: 'session-a', input: longRunningNode() });
     currentId = first.id;
+    assert.equal(jobs.records.get(first.id)?.spec.description, '测试后台任务');
     const running = await waitFor(() => {
       const current = sessions.get(currentId);
       return current?.pid !== undefined ? current : undefined;
@@ -368,6 +370,8 @@ test('owner teardown settles only the registry record and the job is adopted on 
     assert.equal(reopened.length, 1);
     currentId = reopened[0].id;
     assert.notEqual(currentId, first.id);
+    assert.equal(reopened[0].spec.label, 'node long-running.js');
+    assert.equal(reopened[0].spec.description, '测试后台任务', 're-registration keeps the description');
     assert.equal(sessions.get(currentId)?.id, currentId, 'the reopened registry id is used for display');
     assert.equal(sessions.get(first.id)?.id, currentId, 'the old manager id still resolves to the same job');
     assert.equal(sessions.read(first.id, 0, 4096).ok, true);
@@ -398,6 +402,7 @@ test('bg_start returns the registry id and bg_kill accepts the same id', async (
     assert.equal(started.ok, true);
     id = started.jobId;
     assert.equal(jobs.records.has(id), true, 'the id is the registry-issued one');
+    assert.equal(jobs.records.get(id)?.spec.description, '统一 id', 'bg_start label becomes the panel description');
     assert.equal(sessions.get(id)?.id, id);
     assert.equal(Number.isInteger(started.pid), true);
 
@@ -1051,6 +1056,39 @@ test('clearFinished also handles plugin rows that only remain in an on-disk inde
     assert.deepEqual(remaining.jobs.filter((job) => job.sessionId === owner), [],
       'index.json no longer lists the cleared task');
   } finally {
+    bridge.dispose();
+    sessions.dispose();
+  }
+});
+
+test('jobDescription forwards only a short label that adds information over the command', () => {
+  assert.equal(jobDescription('预览服务器 8097', 'node server.js --port 8097'), '预览服务器 8097');
+  assert.equal(jobDescription('  two   spaces\nnewline ', 'npm run dev'), 'two spaces newline');
+  assert.equal(jobDescription('node long-running.js', 'node long-running.js'), undefined, 'identical label adds nothing');
+  assert.equal(jobDescription('  node   long-running.js ', 'node long-running.js'), undefined, 'whitespace-only differences still match');
+  assert.equal(jobDescription(undefined, 'npm run dev'), undefined);
+  assert.equal(jobDescription('   ', 'npm run dev'), undefined);
+  assert.equal(jobDescription(null, undefined), undefined);
+});
+
+test('jobs without a distinct label omit the description field entirely', async () => {
+  const sessions = new BackgroundSessions({ debug: () => {} });
+  const jobs = new FakeJobs();
+  const bridge = new BackgroundJobBridge({ sessions, jobs, debug: () => {} });
+  let id;
+  try {
+    const input = longRunningNode('no label');
+    delete input.label;
+    const job = bridge.start({ kind: 'bash', owner: 'session-a', input });
+    id = job.id;
+    const record = jobs.records.get(id);
+    assert.equal(record.spec.label, 'node long-running.js');
+    assert.equal(Object.hasOwn(record.spec, 'description'), false, 'no description key when the label is absent');
+    jobs.kill(id, 'test', 'cleanup');
+    await jobs.settled(id);
+    id = undefined;
+  } finally {
+    if (id !== undefined) sessions.kill(id, 'cleanup', 'call');
     bridge.dispose();
     sessions.dispose();
   }

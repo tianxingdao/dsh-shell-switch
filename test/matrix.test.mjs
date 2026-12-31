@@ -26,8 +26,11 @@ import test from 'node:test';
 import {
   backgroundShellEnv,
   bashExtraPath,
+  isCmd,
   isCygwinFamily,
+  isFish,
   isNiu,
+  isNu,
   isPowerShell,
   isWslLauncher,
   isEmptyShellConfig,
@@ -103,7 +106,11 @@ const POWERSHELL51 = shellOf({
   label: 'windows powershell',
 });
 
-const SHELLS = [EMBEDDED, LOCAL_NIU, GIT_BASH, WSL, PWSH7, POWERSHELL51];
+const FISH = shellOf({ path: '/usr/bin/fish', id: 'fish', kind: 'fish', family: 'fish', native: false, label: 'fish', version: '3.7.0' });
+const CMD = shellOf({ path: 'C:\\Windows\\System32\\cmd.exe', id: 'cmd', kind: 'cmd', family: 'cmd', dialect: 'cmd', native: false, label: 'cmd.exe' });
+const NUSHELL = shellOf({ path: '/usr/bin/nu', id: 'nushell', kind: 'nu', family: 'nu', native: false, label: 'Nushell' });
+
+const SHELLS = [EMBEDDED, LOCAL_NIU, GIT_BASH, WSL, PWSH7, POWERSHELL51, FISH, CMD, NUSHELL];
 const MODES = ['read-only', 'workspace-write', 'danger-full-access'];
 const PATHS = ['foreground', 'detached'];
 
@@ -138,6 +145,16 @@ test('every shell carries the command verbatim on both execution paths', () => {
         assert.ok(script.includes('-lc') === false, 'WSL flags go to bash, not the launcher');
         assert.ok(script.includes("printf '%s"), `${shell.label}: command reaches the distro`);
         assert.ok(!/[A-Za-z]:\\\\/.test(script.replace(/cd ".*?"/, '')), `${shell.label}: no Windows path survives`);
+      } else if (isFish(shell) || isCmd(shell) || isNu(shell)) {
+        assert.equal(invocation.argv.at(-1), command, `${shell.label}: command verbatim`);
+        assert.equal(invocation.selfRedirect, false, `${shell.label}: writes to an inherited fd`);
+        if (isFish(shell)) {
+          assert.deepEqual(invocation.argv.slice(-3, -1), ['--no-config', '-c'], 'fish skips config by default');
+        } else if (isCmd(shell)) {
+          assert.deepEqual(invocation.argv.slice(1, 4), ['/d', '/s', '/c'], 'cmd uses /d /s /c');
+        } else {
+          assert.equal(invocation.argv.at(-2), '-c', 'nu uses -c');
+        }
       } else {
         assert.equal(invocation.argv.at(-2), '-c', `${shell.label}: command follows -c`);
         assert.equal(invocation.argv.at(-1), command, `${shell.label}: command verbatim`);
